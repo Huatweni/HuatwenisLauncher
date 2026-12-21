@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+
+
+# Huatweni build output
+/target-alderlake/
+/presence/out/
+/presence/lib/*.lib
+/presence/lib/*.exp
+# Superseded by git history on the huatweni branch
+/huatweni-rebrand.patch

@@ -1,0 +1,226 @@
+//! The changelog page: what changed in each version of Huatweni's Launcher, newest first.
+use super::paint::{AMBER, CYAN, GRAD, LINE, PANEL, PINK, SUB, WHITE, label};
+use super::*;
+
+pub(crate) const CHANGELOG: u32 = 1070;
+
+/// (version, date, changes), newest first. The first entry is this build's version.
+pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
+    (
+        "1.6.3",
+        "21 Dec 2026",
+        &[
+            "DLSS sharpening can now use RCAS, like VODKA, next to CAS and NIS. Pick it in Graphics or F10.",
+            "Plain texture samplers are read correctly, a fix taken from the upstream project.",
+            "Optional pacing trials for 30, 40 or 45 real fps with frame generation: start the launcher with --play --profile pace-30, pace-40 or pace-45. Your settings stay as they are unless you use one.",
+            "An optional guard (LARP_KEEP_LOCKED_BLOBS=1) keeps the shader cache safe when Windows has it locked. Off by default.",
+        ],
+    ),
+    (
+        "1.6.2",
+        "20 Dec 2026",
+        &[
+            "Controls lets you put Drop carried item on a separate key while keeping Jump and Pickup on Space.",
+            "Tools > Performance flags sustained video memory pressure and GPU timeouts. Saved reports include focused readings and engine details.",
+            "The engine tracks texture uploads with less CPU work and briefly keeps recently released detail when memory allows.",
+            "The Huatweni and For my love presets turn off depth of field and heatwave when selected. Existing settings stay yours.",
+        ],
+    ),
+    (
+        "1.6.1",
+        "20 Dec 2026",
+        &[
+            "Smoother driving: texture cleanup no longer stalls the game (a 12-minute drive had no slow frames, against 178 before). By Astra.",
+            "Tools → Performance: fps, stutter, video memory and frame generation of your last session, in plain words, compared with the one before.",
+            "In the game's F10 menu, the upscaler, its quality, ray reconstruction mode and DLSS preset now apply at the next start: changing them while playing could leave the game at 10 fps until a restart.",
+            "Picking a preset also clears leftover debugging switches, one of which slowed every frame.",
+            "Tools → NVIDIA shader heap works on PCs where it was never set (it said \"Condition failed\").",
+            "Discord shows who you play as: Driving as Jason, Exploring as Lucia.",
+        ],
+    ),
+    (
+        "1.6.0",
+        "19 Dec 2026",
+        &[
+            "Huatweni and For my love presets rebuilt like VODKA: Series S, 30 fps doubled by frame generation, 80% draw distance, game defaults otherwise. Fits 8 GB cards (no more 10 fps lock).",
+            "Crowd and traffic density (Graphics → Visuals), 25% to 150%. Both presets use 75%.",
+            "Audio → Game volume, 0% to 300%, for games that are too quiet. Music, speech and effects are set in the game's own Audio menu.",
+            "Controls: GTA V and RDR2 keyboard layouts, and your saved layouts, under Layout.",
+            "Save import works with VODKA, LMB and other ports: an imported save goes in as the newest version (before, the game kept its own and deleted it). VODKA's saves are found on their own.",
+            "The Compiling shaders bar sits at the top of the screen, and the game ignores clicks and keys until it's done.",
+        ],
+    ),
+    (
+        "1.5.5",
+        "19 Dec 2026",
+        &[
+            "DLSS frame generation checks window focus and retries after a prolonged stall.",
+            "The play log distinguishes focus changes, missing inputs and frames without generation.",
+        ],
+    ),
+    (
+        "1.5.4",
+        "19 Dec 2026",
+        &["NVIDIA shader fix for flickering trees and foliage."],
+    ),
+    (
+        "1.5.3",
+        "19 Dec 2026",
+        &[
+            "Cleaner shadows: soft shadows at the console's High and no sun screen-space shadows, which made shadows grainy at DLSS Balanced.",
+            "No ray-traced shadows of moving objects: they flickered on boats and cars and slowed the busiest scenes. Their regular shadows stay.",
+        ],
+    ),
+    (
+        "1.5.2",
+        "19 Dec 2026",
+        &[
+            "Fixes from larp-more-better v0.7.0 hotfix 1 and 2:",
+            "Frame generation no longer gets stuck \"paused\" during play because of the Settings screen.",
+            "Less memory flooding on 10 GB cards (no more grainy roads or black dots for a few seconds), and the memory trimmer stops releasing empty heaps over and over.",
+            "Sand and beach flicker fixed: split-thread lighting is off unless you turn it on.",
+            "L3 + R3 first person is off by default, so Focus / Special Ability works on a controller.",
+            "Bug reports include the game logs again (private paths and names removed) and your GPU, memory and driver.",
+            "Performance overlay: \"compact\" no longer opens the detailed view, and \"detail\" / \"full\" are understood.",
+            "Graphics > Advanced: the frame gen backend's other choice is now named NVIDIA NGX (it never was Skodar).",
+            "Intel XeSS frame generation gets its 2x-4x multiplier.",
+        ],
+    ),
+    (
+        "1.5.1",
+        "19 Dec 2026",
+        &[
+            "Less flicker on cars, trees and windows: the Huatweni preset uses the game's own ray-tracing smoothing instead of the faster \"crisp\" tuning, and normal texture sharpness instead of NVIDIA's extra-sharp curve.",
+            "Huatweni preset: DLSS Balanced instead of Quality.",
+            "Tools: \"Skip the intro\" (on skips it), and the Discord switch has three stops you can click: Off, Game (the game only) and Full (what you are doing too).",
+        ],
+    ),
+    (
+        "1.5.0",
+        "19 Dec 2026",
+        &[
+            "Controls and Hotkeys are one tab: keybinds with Save, Import and Export, plus mouse, aiming and vehicle sensitivity and invert Y (live in a running game).",
+            "New Audio tab: crackle protection and the controller speaker.",
+            "Tools: turn the Rockstar intro back on, and choose what Discord shows (everything, the game only, or nothing).",
+            "Smaller F9 HUD in one accent colour; the mod menu is 18% smaller.",
+            "\"Compiling shaders\" screen in Montserrat, with an animated bar and light rays at its edge.",
+        ],
+    ),
+    (
+        "1.4.0",
+        "19 Dec 2026",
+        &[
+            "New \"For my love\" preset, tuned for a Ryzen 5 7600X and RTX 3060 Ti at 1440p 180 Hz: DLSS Balanced, 2× DLSS frame generation to a steady 60.",
+            "Frame generation is called DLSS everywhere, as in VODKA: F10 and the launcher offer 2× to 6×.",
+            "Smaller F9 HUD; the detailed view names the graphics card.",
+        ],
+    ),
+    (
+        "1.3.0",
+        "19 Dec 2026",
+        &[
+            "New performance HUD (F9) in the F10 overlay's liquid glass: frame-gen and native FPS apart, CPU and GPU use, and what fills the video memory.",
+            "Huatweni's Menu: rebuilt from source as our own, in the F10 look; the other themes and the Christmas takeover are gone.",
+            "Sharper textures with DLSS: NVIDIA's own texture-detail guide (LARP_TEXTURE_BIAS=nvidia).",
+            "From VODKA 0.8.0: tire and footprint trails no longer drop out (one dispatch past the GPU's limit).",
+        ],
+    ),
+    (
+        "1.2.0",
+        "19 Dec 2026",
+        &[
+            "New Hotkeys tab: a full keyboard and mouse to see every binding and move any game action to another key.",
+            "New Changelog page, above the version in the sidebar.",
+            "Huatweni preset: DLSS Quality, 2× frame generation at 60 fps (30 real), Ultra soft shadows, distant terrain shadows at max.",
+            "Huatweni's Menu redesigned: dark glass, the launcher's Inter font, rounded cards; selected by default instead of the Christmas theme.",
+            "Launcher folder cleaned: old backups, logs and installers removed.",
+        ],
+    ),
+    (
+        "1.1.0",
+        "19 Dec 2026",
+        &[
+            "Keyboard and mouse through truekeys: V horn, G camera view in vehicles, M map.",
+            "Discord Rich Presence: Grand Theft Auto VI with where you are and what you're doing.",
+            "New launcher design: sidebar from the top-left corner, Home in a grid, the GTA VI icon.",
+            "The mod menu became Huatweni's Menu, in the launcher's colours.",
+            "The pipeline bar shows real progress instead of filling early.",
+            "Fewer lag spikes (4400 MiB texture budget); sharper reflections (High + Crisp).",
+        ],
+    ),
+    (
+        "1.0.0",
+        "Dec 2026",
+        &[
+            "Huatweni's Launcher: Larp More Better rebranded and built from source.",
+            "The Huatweni preset, tuned for the i7-14700KF and RTX 3080 at 1440p 180 Hz.",
+            "DLSS frame generation working, 2 GB shader heap, G-Sync off, even frame pacing.",
+            "Performance HUD and pipeline loading bar; an Alder Lake build of the engine.",
+        ],
+    ),
+];
+
+/// This build's version, as the sidebar and the changelog show it.
+pub(crate) const VERSION: &str = CHANGES[0].0;
+
+impl AppState {
+    pub(crate) fn changelog(&mut self, p: &mut Painter, x: f32, y: f32) {
+        let body = TypeToken {
+            size: 15.,
+            line: 22.,
+            semibold: false,
+        };
+        label(p, "Changelog", x + 48., y + 56., 28., WHITE);
+        p.text(
+            "What changed in each version of Huatweni's Launcher, newest first.",
+            x + 48.,
+            y + 84.,
+            body,
+            SUB,
+            false,
+        );
+        // Two columns, newest top left; each row as tall as its taller card.
+        let (gap, first) = (14., y + 110.);
+        let w = (1184. - gap) / 2.;
+        let heights: Vec<f32> = CHANGES
+            .iter()
+            .map(|(_, _, items)| {
+                102. + items.iter().map(|it| p.wrapped_height(it, w - 58., body) + 10.).sum::<f32>()
+            })
+            .collect();
+        let row_h: Vec<f32> = heights.chunks(2).map(|c| c.iter().copied().fold(0., f32::max)).collect();
+        // Older versions sit below the window: the mouse wheel scrolls them in.
+        let bottom = y + 784.;
+        let total = row_h.iter().map(|h| h + gap).sum::<f32>() - gap;
+        self.scroll_max = (first + total - bottom).max(0.);
+        self.scroll = self.scroll.clamp(0., self.scroll_max);
+        p.push_clip(Rect::new(x, first - 4., 1300., bottom - first + 4.));
+        for (i, (version, date, items)) in CHANGES.iter().enumerate() {
+            let cx = x + 48. + (i % 2) as f32 * (w + gap);
+            let top = first - self.scroll + row_h[..i / 2].iter().map(|h| h + gap).sum::<f32>();
+            let latest = i == 0;
+            let r = Rect::new(cx, top, w, row_h[i / 2]);
+            p.rect(r, PANEL.alpha(0.92), 16.);
+            p.border(r, if latest { CYAN.alpha(0.7) } else { LINE }, if latest { 1.5 } else { 1. }, 16., None);
+            if latest {
+                p.gradient(Rect::new(cx + 22., top + 50., 64., 3.), GRAD, 0., 2.);
+            }
+            label(p, &format!("v{}", version.replace('-', " ")), cx + 22., top + 40., 24., WHITE);
+            let tag = if latest { "LATEST" } else { "" };
+            if !tag.is_empty() {
+                let tw = p.measure(tag, body, false) + 20.;
+                let tr = Rect::new(r.right() - tw - 18., top + 22., tw, 26.);
+                p.rect(tr, AMBER.alpha(0.18), 13.);
+                p.text_center(tag, tr.x + tw * 0.5, tr.y + 18., body, AMBER);
+            }
+            p.text(date, cx + 22., top + 76., body, SUB.alpha(0.7), false);
+            let mut ty = top + 108.;
+            for item in items.iter() {
+                p.rect(Rect::new(cx + 24., ty - 9., 6., 6.), if latest { PINK } else { LINE }, 3.);
+                let end = p.wrap(item, cx + 40., ty, w - 58., body, WHITE);
+                ty = end + 32.;
+            }
+        }
+        p.pop_clip();
+    }
+}
