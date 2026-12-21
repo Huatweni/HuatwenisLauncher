@@ -860,7 +860,8 @@ fn recomplauncher_suppresses_the_startup_update_check() -> Result<()> {
     a.passive_update_check(Some(OsStr::new("1")));
     assert!(a.update_job.is_none());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    // Personal build: the upstream check never starts, whatever the updater env says.
+    assert_eq!(a.cfg.ui.update_feed, "github:Huatweni/HuatwenisLauncher");
+    a.cfg.ui.update_feed.clear();
     for allowed in [Some(OsStr::new("0")), None] {
         a.passive_update_check(allowed);
         assert!(a.update_job.is_none());
@@ -1254,6 +1255,7 @@ fn migration_tree_and_quarantine_banners() -> Result<()> {
 fn upstream_update_banner_is_never_shown() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
+    a.cfg.ui.update_feed.clear();
     a.update = Some(updater::ReleaseInfo {
         tag: "v0.7.1".into(),
         version: "0.7.1".into(),

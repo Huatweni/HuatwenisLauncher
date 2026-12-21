@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "about": "Frame generation component used by Huatweni-Launcher-Setup.exe. The setup embeds this file at build time; it is the single source of truth for which GPUs get which frame generation path. Mirrors VODKA 0.7.1 scripts/get-runtimes.ps1 (MFG entry) and the engine rules in apps/larp/src/mods.rs (mfg_candidates, should_use_builtin_unlocker).",
+  "rules": [
+    {
+      "id": "rtx20-30",
+      "match": { "vendor_id": "0x10DE", "rtx_series": [20, 30] },
+      "path": "mfg-unlocker-download",
+      "summary": "RTX 20/30 (Turing/Ampere): DLSS frame generation runs through Streamline with MFG Unlocker. The setup downloads MFG Unlocker from its author and places it in bin\\mfg.",
+      "default_on": true
+    },
+    {
+      "id": "rtx40-50",
+      "match": { "vendor_id": "0x10DE", "rtx_series": [40, 50] },
+      "path": "builtin",
+      "summary": "RTX 40/50: the engine's built-in unlocker and native DLSS frame generation are used. Nothing is downloaded.",
+      "default_on": false
+    },
+    {
+      "id": "other",
+      "match": {},
+      "path": "fsr",
+      "summary": "Other GPUs (AMD, Intel, GTX, unknown): AMD FSR frame generation, already included in the download.",
+      "default_on": false
+    }
+  ],
+  "download": {
+    "label": "MFG Unlocker 1.7.3 by dashdogy",
+    "project": "https://github.com/dashdogy/MFG-Unlocker",
+    "release_page": "https://github.com/dashdogy/MFG-Unlocker/releases/tag/v1.7.3",
+    "archive_url": "https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/MFGUnlocker-v1.7.3.zip",
+    "archive_sha256": "004A22747FD00AA0EA906B5D9A6F2F7EF35578631B7F3849DA73CBA811CD1222",
+    "file": "MFGUnlocker.dll",
+    "file_sha256": "AE31D1D40AD47C017E7A61C94B40EE828475EBC544BF4A84711C70B7FA46DB7C",
+    "install_to": "bin/mfg/MFGUnlocker.dll",
+    "copy_also": ["LICENSE", "LICENSE.txt", "LICENSE.md", "README.md", "README.txt"],
+    "max_bytes": 104857600
+  },
+  "legacy": {
+    "about": "Older installs (and upstream larp) kept the same DLL as bin\\winmm.dll. If its hash matches file_sha256 it is moved to install_to (a copy goes to settings-backup first), so the unlocker is not loaded twice. A bin\\winmm.dll with any other hash is left alone.",
+    "path": "bin/winmm.dll"
+  },
+  "licensing": "MFG Unlocker has no redistribution licence grant we can rely on, so it is never bundled in our downloads. The setup fetches it from the author's GitHub release, checks both the archive hash and the DLL hash, and refuses anything that does not match.",
+  "manual_steps": [
+    "Download MFGUnlocker-v1.7.3.zip from https://github.com/dashdogy/MFG-Unlocker/releases/tag/v1.7.3",
+    "Open the zip and copy MFGUnlocker.dll into <install folder>\\bin\\mfg\\ (make the mfg folder if it is not there)",
+    "Start the launcher and turn on frame generation"
+  ]
+}

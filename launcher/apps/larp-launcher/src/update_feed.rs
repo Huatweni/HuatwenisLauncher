@@ -196,7 +196,7 @@ pub fn fetch_package(url: &str, http: &dyn HttpClient) -> Result<Vec<u8>> {
 // GitHub Releases source: `[ui] update_feed = "github:OWNER/REPO"` (or a github.com repo URL).
 //
 // A normal release is stable; a prerelease is a TEST build. Drafts are ignored. Each release
-// needs a `Huatweni-Launcher-<version>.zip` asset and a SHA-256, taken from the asset's
+// needs a setup executable or legacy update ZIP and a SHA-256, taken from the asset's
 // `digest` field when GitHub provides it, otherwise from a `SHA256SUMS` asset
 // (`<hex>  <file name>` lines). Releases without both are skipped, never installed. The
 // repository must be public: the launcher sends no token and stores none.
@@ -258,6 +258,11 @@ struct GhRelease {
     sums_url: Option<String>,
 }
 
+pub fn is_setup(url: &str, version: &str) -> bool {
+    url.starts_with("https://github.com/")
+        && url.ends_with(&format!("/Huatweni-Launcher-Setup-{version}.exe"))
+}
+
 fn gh_releases(bytes: &[u8]) -> Result<Vec<GhRelease>> {
     let v: serde_json::Value =
         serde_json::from_slice(bytes).context("GitHub releases answer is not valid JSON")?;
@@ -274,10 +279,13 @@ fn gh_releases(bytes: &[u8]) -> Result<Vec<GhRelease>> {
             continue;
         }
         let assets = r.get("assets").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+        let setup = format!("Huatweni-Launcher-Setup-{version}.exe");
         let zip = assets.iter().find(|a| {
+            s(a, "name") == setup && is_setup(&s(a, "browser_download_url"), &version)
+        }).or_else(|| assets.iter().find(|a| {
             let n = s(a, "name").to_ascii_lowercase();
             n == format!("{ASSET_PREFIX}{}.zip", version.to_ascii_lowercase())
-        });
+        }));
         let Some(zip) = zip else { continue };
         let zip_url = s(zip, "browser_download_url");
         if !zip_url.to_ascii_lowercase().starts_with("https://") {
@@ -367,7 +375,11 @@ pub fn check(
             tag: e.version.clone(),
             version: e.version.clone(),
             notes: e.notes.clone(),
-            asset_name: Some(format!("Huatweni-Launcher-{}.zip", e.version)),
+            asset_name: Some(if is_setup(&e.url, &e.version) {
+                format!("Huatweni-Launcher-Setup-{}.exe", e.version)
+            } else {
+                format!("Huatweni-Launcher-{}.zip", e.version)
+            }),
             asset_url: Some(resolve(feed_src, &e.url)),
             asset_sha256: Some(e.sha256.clone()),
         }),
@@ -413,6 +425,25 @@ mod tests {
     use super::*;
 
     const H: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[test]
+    fn setup_precedes_zip_and_requires_its_own_hash() {
+        let name = "Huatweni-Launcher-Setup-1.6.5-TEST8.exe";
+        let url = format!("https://github.com/o/r/releases/download/v1.6.5-TEST8/{name}");
+        let mut releases = serde_json::json!([{
+            "tag_name":"v1.6.5-TEST8", "prerelease":true, "assets":[
+                {"name":"Huatweni-Launcher-1.6.5-TEST8.zip","browser_download_url":"https://example.org/a.zip","digest":format!("sha256:{H}")},
+                {"name":name,"browser_download_url":url}
+            ]
+        }]);
+        let parse = |v: &serde_json::Value| parse_github(v.to_string().as_bytes(), &|_| unreachable!()).unwrap();
+        assert!(parse(&releases).test.is_none());
+        releases[0]["assets"][1]["digest"] = format!("sha256:{H}").into();
+        let feed = parse(&releases);
+        assert_eq!(choose(&feed, Channel::Test, "1.6.5-TEST7").unwrap().url, url);
+        assert!(choose(&feed, Channel::Stable, "1.6.5-TEST7").is_none());
+        assert!(!is_setup(&url, "1.6.5-TEST7"));
+    }
 
     fn feed(stable: Option<&str>, test: Option<&str>) -> Feed {
         let e = |v: &str| FeedEntry {

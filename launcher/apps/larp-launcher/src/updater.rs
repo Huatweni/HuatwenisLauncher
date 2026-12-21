@@ -35,6 +35,25 @@ pub struct UpdateApplyReport {
     pub preserved_paths: Vec<String>,
 }
 
+pub fn start_setup(root: &Path, bytes: &[u8], expected: &str) -> Result<()> {
+    ensure!(format!("{:x}", Sha256::digest(bytes)) == expected, "Setup SHA-256 mismatch");
+    let dir = tempfile::Builder::new().prefix("Huatweni-Update-").tempdir()?;
+    let exe = dir.path().join("Setup.exe");
+    fs::write(&exe, bytes)?;
+    let mut target = std::ffi::OsString::from("/DIR=");
+    target.push(root);
+    std::process::Command::new(&exe)
+        .current_dir(dir.path())
+        .arg(target)
+        .arg(format!("/WAITPID={}", std::process::id()))
+        .arg("/UPDATE")
+        .spawn()
+        .context("Could not start setup")?;
+    // The installer waits for this process to exit before replacing the launcher.
+    let _ = dir.keep();
+    Ok(())
+}
+
 pub trait HttpClient {
     fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>>;
 }
@@ -791,6 +810,12 @@ mod tests {
                 .starts_with(".update-failed-")
         }));
         Ok(())
+    }
+
+    #[test]
+    fn setup_rejects_bad_hash_before_launch() {
+        let error = start_setup(Path::new("."), b"invalid", &"0".repeat(64)).unwrap_err();
+        assert!(error.to_string().contains("SHA-256 mismatch"));
     }
 
     #[test]

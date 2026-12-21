@@ -2,71 +2,80 @@
 
 Huatweni's Launcher combines [larp-more-better](https://github.com/larp-more-better/larp-more-better) and [VODKA](https://github.com/skuza-oss/vodka) to run Xbox Series (GDK) builds on Windows. The goal is a steady frame rate with a console-like picture.
 
-**Both downloads require a working larp-more-better installation.** Even the `-full.zip` leaves out the runtime support DLLs and data files. If you're starting from scratch, follow [First install](#first-install).
+**[Download TEST7 for Windows](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v1.6.5-TEST7)** and choose the setup EXE for a new installation or an upgrade. TEST7 is an experimental prerelease.
 
-## Choose a download
-
-- [v1.6.3 stable](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v1.6.3) is the default choice.
-- [v1.6.5-TEST6 prerelease](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v1.6.5-TEST6) adds GitHub update checks and experimental performance changes. Try it in a copy of your working installation.
-
-Under **Assets**, download `SHA256SUMS` and choose one ZIP.
-
-| Filename ending | Contents |
-| --- | --- |
-| `1.6.3.zip` or `1.6.5-TEST6.zip` | Launcher, both engines (`bin\larp.exe` and `bin\larp-alderlake.exe`) and `bin\version.json` |
-| `-full.zip` | Everything above plus Discord Rich Presence. The plugin ships with a blank client ID. |
-| `-source.zip` | Source code for developers only |
+The older [stable v1.6.3](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v1.6.3) and [TEST6](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v1.6.5-TEST6) ZIPs require an existing runtime. Follow the instructions on their release pages.
 
 ## First install
 
-You'll need 64-bit Windows, a DirectX 12 GPU with a current driver and your own legally obtained Xbox Series (GDK) game files. No game files are included.
+Use 64-bit Windows with a DirectX 12 GPU, a current graphics driver and your own legally obtained Xbox Series (GDK) game files. Setup installs the launcher, engines and runtime support files. You don't need separate larp-more-better or VODKA downloads. No game files are included.
 
-1. Install a compatible Windows runtime from [larp-more-better releases](https://github.com/larp-more-better/larp-more-better/releases) in a writable folder separate from your game. Follow its setup instructions and confirm it works before continuing.
-2. Follow the [update steps](#install-or-update-the-launcher) below to add Huatweni's Launcher to that folder. You don't need a separate VODKA install.
+1. Open [TEST7](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v1.6.5-TEST7) and expand **Assets**. Download `Huatweni-Launcher-Setup-1.6.5-TEST7.exe` and `SHA256SUMS`. You can skip the ZIPs.
+2. Open PowerShell in your download folder and run the command below. Compare the result with the line for the installer in `SHA256SUMS`. Stop if they differ.
 
-## Install or update the launcher
+   ```powershell
+   Get-FileHash .\Huatweni-Launcher-Setup-1.6.5-TEST7.exe -Algorithm SHA256
+   ```
 
-1. Close the game and launcher. Back up the runtime folder, including `lmb.toml` and `mods\HuatweniPresence.ini` if present.
-2. In your downloads folder, run `Get-FileHash .\Huatweni-Launcher-*.zip -Algorithm SHA256` in PowerShell. Compare your ZIP's hash with its exact filename in the same release's `SHA256SUMS`. Stop if they differ.
-3. Extract the ZIP into the existing runtime folder. Merge the two `bin` folders and replace matching files. Keep the other runtime files in place. If you installed the Discord plugin, restore your custom INI settings.
-4. Open `huatweni-launcher.exe` beside `bin` and select your game folder. Start with frame generation off.
+3. Run setup and accept `%LOCALAPPDATA%\Programs\Huatweni Launcher` or choose another writable folder separate from your game files.
+4. Check **Game folder** in setup. If detection fails, click **Browse** and choose the folder containing `MicrosoftGame.config`. You can also select it later in the launcher.
+5. Finish setup and open `huatweni-launcher.exe`. Try one launch with frame generation off before enabling optional features.
 
-## Frame generation (optional, manual step)
+## Update an existing installation
 
-The launcher runs without MFG Unlocker 1.7.3 by dashdogy. Modes that require the unlocker stay unavailable without it. Native frame generation depends on your hardware and driver.
+Close the game and back up your launcher folder, including `lmb.toml` and `mods`.
 
-We omit `bin\winmm.dll` because we haven't verified redistribution rights for the [embedded Intel XeSS shader data](https://github.com/dashdogy/MFG-Unlocker/blob/v1.7.3/NOTICE.md).
+- **From an older release or for a manual update**, close the launcher. Download and verify the newer installer using its own release's filename and checksum. Run it and choose the existing folder containing `huatweni-launcher.exe`, one level above `bin`. Setup backs up settings under `settings-backup` and keeps `lmb.toml`, keybinds and mod INI files. It replaces `mods\HuatweniPresence.ini` only if the existing application ID is missing or blank and the new package supplies one.
+- **From TEST7 onward**, turn on **Test builds** if you want prereleases. When a newer build appears, click **Update**. The launcher verifies the installer and closes so setup can update the same folder. Wait for setup to finish before launching a game.
 
-1. If you need the unlocker, use a trusted personal copy. The upstream larp-more-better v0.8.1 launcher offers it as a separate install. Its ZIP omits the DLL.
-2. From the runtime folder in PowerShell, run `Get-FileHash .\bin\mfg\MFGUnlocker.dll -Algorithm SHA256` for the upstream install. If your copy is named `winmm.dll`, run `Get-FileHash .\winmm.dll -Algorithm SHA256` from its folder instead. For the version used here the expected hash is
+To restore startup checks, close the launcher and edit these keys under `[ui]` in `lmb.toml`. Add the heading only if it's missing.
+
+```toml
+[ui]
+check_updates = true
+update_feed = "github:Huatweni/HuatwenisLauncher"
+```
+
+Setting `check_updates = false` stops startup checks. An explicitly empty `update_feed = ""` disables manual checks too.
+
+## Frame generation
+
+- **RTX 20 and 30 series** — Leave the optional MFG Unlocker download selected in setup. Setup checks the archive and DLL hashes before installing the file. It can reuse a matching `bin\winmm.dll` from an earlier installation.
+- **RTX 40 and 50 series** — Use the built-in frame generation path. Skip the separate DLL download.
+- **Other GPUs** — Try FSR frame generation if supported.
+
+Available modes depend on your GPU and driver. We leave the DLL out of the package pending clarification of redistribution rights for [embedded Intel XeSS shader data](https://github.com/dashdogy/MFG-Unlocker/blob/v1.7.3/NOTICE.md).
+
+For a manual install, close the launcher and game. If you already have a working copy in `bin\mfg`, `mfg` or as `bin\winmm.dll`, avoid installing a second copy.
+
+1. Download `MFGUnlocker-v1.7.3.zip` from [dashdogy's MFG Unlocker 1.7.3 release](https://github.com/dashdogy/MFG-Unlocker/releases/tag/v1.7.3) and run `Get-FileHash .\MFGUnlocker-v1.7.3.zip -Algorithm SHA256` in PowerShell from your download folder. Extract to a temporary folder only if the hash matches
+
+   ```text
+   004A22747FD00AA0EA906B5D9A6F2F7EF35578631B7F3849DA73CBA811CD1222
+   ```
+
+2. Open PowerShell beside the extracted DLL and run `Get-FileHash .\MFGUnlocker.dll -Algorithm SHA256`. Proceed only if the hash matches
 
    ```text
    AE31D1D40AD47C017E7A61C94B40EE828475EBC544BF4A84711C70B7FA46DB7C
    ```
 
-3. If the hash differs, stop. Leave a verified upstream installation in `bin\mfg` without adding a second copy. For a loose `winmm.dll` only, close the launcher and game and copy the verified file to `bin\winmm.dll` beside `larp.exe`. Never replace a Windows system DLL.
-4. Reopen the launcher and select a supported frame generation mode.
+3. Create `bin\mfg` inside the launcher folder if needed. Copy the verified `MFGUnlocker.dll` there. Never replace a Windows system file.
+4. Reopen the launcher and select a supported frame generation mode. If the download fails, you can continue with frame generation off.
 
-## Update checks
+## Discord Rich Presence
 
-On TEST6, close the launcher and set the following in `lmb.toml`. If `[ui]` already exists, edit the key under that heading.
-
-```toml
-[ui]
-update_feed = "github:Huatweni/HuatwenisLauncher"
-```
-
-Enable **Test builds** to include prereleases. On v1.6.3, check [Releases](https://github.com/Huatweni/HuatwenisLauncher/releases) manually.
+Setup includes the presence plugin. Open the Discord desktop app, sign in and allow activity sharing before starting the game. If activity is missing, check `mods\HuatweniPresence.log`. Presence works out of the box: `mods\HuatweniPresence.ini` already contains the launcher's public Discord Application ID. To opt out, set `mode=off`. To use your own Discord application instead, replace `client_id` under `[presence]` with its public Application ID and restart the game; updates keep your own ID. Never enter a token or secret.
 
 ## Troubleshooting
 
-- **Read only banner** — Close the launcher and run `.\huatweni-launcher.exe --inventory` in PowerShell from the runtime folder. For a version warning, check that `bin\version.json` is in place. For a signature error, reinstall the current verified ZIP for your release. Look for `Verified` in the inventory output.
-- **Missing VCRUNTIME140 or MSVCP140 DLL** — Install or repair the [Microsoft Visual C++ x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
-- **Other missing DLLs or data** — Restore your working runtime backup and repeat the update. Extracting either launcher ZIP into an empty folder leaves support files missing.
+- **Missing VCRUNTIME140 or MSVCP140** — Install or repair the [Microsoft Visual C++ x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+- **Read only banner** — Close the launcher and run `.\huatweni-launcher.exe --inventory` in PowerShell from the launcher folder. Look for `Verified`. If files are missing or verification fails, rerun the verified installer.
+- **Rollback** — Close the game and launcher and restore the complete backup you made before updating.
 
 ## License and credits
 
-Huatweni's Launcher is distributed under [GPL v3](LICENSE). Use the attached `-source.zip` for the source matching each release. Third-party components have their own terms.
+Huatweni's Launcher is distributed under [GPL v3](LICENSE). See the release tag for the corresponding source. Third-party components have their own terms.
 
 Thanks to [larp-more-better](https://github.com/larp-more-better/larp-more-better) and [VODKA](https://github.com/skuza-oss/vodka) for the upstream projects. See the [original README](docs/larp-more-better-README.md) and [credits](CREDITS.md) for project history and contributors.
 

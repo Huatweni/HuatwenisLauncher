@@ -7,6 +7,16 @@ pub(crate) const CHANGELOG: u32 = 1070;
 /// (version, date, changes), newest first. The first entry is this build's version.
 pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
     (
+        "1.6.5-TEST7",
+        "21 Dec 2026",
+        &[
+            "Use setup for a first install or an upgrade that keeps your settings.",
+            "The Update button checks the installer checksum before running setup.",
+            "Discord Rich Presence works by default in setup and the full ZIP. Set mode=off in HuatweniPresence.ini to disable it.",
+            "Fix the read-only settings warning caused by line ending changes in some builds.",
+        ],
+    ),
+    (
         "1.6.5-TEST6",
         "21 Dec 2026",
         &[

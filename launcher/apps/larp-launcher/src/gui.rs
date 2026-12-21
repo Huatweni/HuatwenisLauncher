@@ -744,7 +744,8 @@ impl AppState {
             return;
         }
         let http = self.http.clone();
-        let version = self.version.clone();
+        // Inventory describes the engine, which has a separate version.
+        let version = env!("CARGO_PKG_VERSION").to_owned();
         let feed = self.cfg.ui.update_feed.clone();
         let channel = update_feed::Channel::from_test_builds(self.cfg.ui.test_builds);
         if let Ok(job) = std::thread::Builder::new().spawn(move || {
@@ -790,6 +791,7 @@ impl AppState {
         let info = self.update.clone().context("No update available")?;
         let url = info.asset_url.clone().context("No update package")?;
         let from_feed = self.has_feed();
+        let feed = self.cfg.ui.update_feed.clone();
         ensure!(
             !from_feed || info.asset_sha256.is_some(),
             "Update has no SHA-256 · not installed"
@@ -801,6 +803,16 @@ impl AppState {
             } else {
                 http.get_bytes(&url, 1 << 30)?
             };
+            if from_feed && update_feed::github_repo(&feed).is_some()
+                && update_feed::is_setup(&url, &info.version)
+            {
+                launch::ensure_idle(&root).context("Close the game before updating")?;
+                updater::start_setup(&root, &bytes, info.asset_sha256.as_deref().unwrap_or(""))?;
+                return Ok(Job::Updated(updater::UpdateApplyReport {
+                    awaiting_exit: true,
+                    ..Default::default()
+                }));
+            }
             Ok(Job::Updated(updater::apply_staged_update(
                 &root,
                 &bytes,
@@ -1302,21 +1314,10 @@ impl AppState {
         if self.update_job.as_ref().is_some_and(|j| j.is_finished()) {
             match self.update_job.take().unwrap().join() {
                 Ok(Ok(updater::UpdateStatus::UpdateAvailable(info))) => {
-                    let auto = self.cfg.ui.test_builds
-                        && self.has_feed()
-                        && update_feed::is_test_build(&info.version);
-                    let version = info.version.clone();
+                    self.stable_prompt = self.has_feed()
+                        && !update_feed::is_test_build(&info.version)
+                        && update_feed::wants_stable_popup(&self.root, &info.version);
                     self.update = Some(info);
-                    self.stable_prompt = !auto
-                        && self.has_feed()
-                        && update_feed::wants_stable_popup(&self.root, &version);
-                    // TEST channel: install TEST builds without a click when the launcher is
-                    // idle; otherwise (or if it fails) the Update button stays on screen.
-                    if auto && self.task.is_none() && self.launch.is_none() {
-                        if let Err(e) = self.start_update_apply() {
-                            self.log(&format!("Automatic update to {version} not started: {e:#}"));
-                        }
-                    }
                 }
                 Ok(Ok(updater::UpdateStatus::UpToDate(v))) if self.update_manual => {
                     self.toast(format!("Up to date · {v}"), None)
@@ -1678,7 +1679,7 @@ impl AppState {
             out.push(Banner {
                 text: format!("{kind} {} available", u.tag),
                 buttons: vec![if u.asset_url.is_some() {
-                    (UPDATE_APPLY, "Update & preserve saves/lmb.toml")
+                    (UPDATE_APPLY, "Update")
                 } else {
                     (UPDATE_OPEN, "Download release")
                 }],

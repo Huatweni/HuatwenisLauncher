@@ -358,7 +358,7 @@ impl Default for UiConfig {
             ui_theme: "graphite".into(),
             skip_splash: false,
             test_builds: false,
-            update_feed: String::new(),
+            update_feed: "github:Huatweni/HuatwenisLauncher".into(),
             panel_color: "graphite".into(),
             advisor: true,
             reduce_motion: false,

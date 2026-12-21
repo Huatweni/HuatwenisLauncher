@@ -336,7 +336,10 @@ impl AppState {
         p.begin_slot(SLOT_MIDDLE);
         if self.splash.is_some() {
             self.paint_splash(&mut p, w as f32 / s, h as f32 / s);
-        } else {
+        }
+        // Not `else`: when the splash exit ends during this frame the page is painted at once,
+        // so no blank frame is shown and no extra redraw is needed.
+        if self.splash.is_none() {
             if self.page != Page::Home {
                 p.rect(
                     Rect::new(0., 0., w as f32 / s, h as f32 / s),
@@ -1377,7 +1380,7 @@ impl AppState {
         let presence = presence_label(&self.presence_mode()).to_string();
         let test_builds = match (self.cfg.ui.test_builds, self.cfg.ui.update_feed.trim().is_empty()) {
             (_, true) => "Set update_feed in lmb.toml first".to_string(),
-            (true, false) => "On · TEST builds install by themselves".to_string(),
+            (true, false) => "On · Offer TEST builds for manual update".to_string(),
             (false, false) => "Off · stable updates only".to_string(),
         };
         let tiles: [(u32, &str, String); 16] = [
@@ -1458,7 +1461,7 @@ impl AppState {
         let check = match &self.update {
             Some(u) => format!("Update to {}", u.version),
             None if self.update_job.is_some() => "Checking for updates…".to_string(),
-            None => format!("Check for updates · {}", self.version),
+            None => format!("Check for updates · {}", env!("CARGO_PKG_VERSION")),
         };
         let id = if self.update.is_some() { UPDATE_APPLY } else { UPDATE_CHECK };
         self.button(p, id, Rect::new(x + 848., below, 384., 44.), &check, self.update.is_some());
