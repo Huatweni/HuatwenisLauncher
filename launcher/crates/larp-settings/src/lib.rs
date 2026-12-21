@@ -83,6 +83,7 @@ pub mod conflicts;
 pub mod legacy;
 pub mod lmb_config;
 pub mod pacing;
+pub mod presets;
 pub mod resolve;
 pub mod restart;
 pub mod store;

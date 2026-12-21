@@ -367,32 +367,19 @@ impl Default for UiConfig {
     }
 }
 
-/// Game settings of the Huatweni preset (see `apply_profile`).
-/// v1.6: the console's own graphics (Series S profile) plus our flicker fixes only. The raised
-/// reflections and shadows of 1.3-1.5 filled the 10 GB card: textures thinned to their lowest
-/// level and the frame rate sank from 30 to 19 over 15 minutes. VODKA 0.8.1's way (Series S,
-/// DLSS Quality, 80% detail distance, game defaults) held 30 with 1 GB to spare.
-pub const HUATWENI_GAME: &[(&str, &str)] = &[
-    // v1.5.3: no sun screen-space shadows: 2 dithered at DLSS's input size (grainy shadows).
-    ("directional_screen_space_shadow_quality", "0"),
-    // No ray-traced shadows of moving objects: rebuilt every frame for each car and boat,
-    // they flickered on yachts and took GPU time in the busiest scenes.
-    ("rt_dynamic_shadows", "off"),
-    // The engine holds these at Low whatever is asked (glowing hair, blocky lamp tiles).
-    ("rt_directional_shadows", "low"),
-    ("rt_local_shadows", "low"),
-];
-
-/// Engine variables the Huatweni preset sets through `[overrides]`.
-/// - `LARP_FRAME_CAP=60`: shown-frame cap; with 2x generation the game renders 30.
-/// - `LARP_CORES=tiers`: three-tier placement for the 8P+12E hybrid CPU.
-/// - `LARP_CARD_CLOCK=1`: GPU busy-time in the log, so tuning works from data.
-/// Texture sharpness stays on the engine's auto curve: NVIDIA's guide (`LARP_TEXTURE_BIAS=nvidia`,
-/// 1.4.0) sat 0.8 of a level sharper at Balanced and made leaves, wires and window frames crawl.
-pub const HUATWENI_OVERRIDES: &[(&str, &str)] = &[
+/// Engine variables older presets set through `[overrides]`. Switching preset clears them
+/// while they still hold the old value, so a hand-edited override stays.
+const LEGACY_PRESET_OVERRIDES: &[(&str, &str)] = &[
     ("LARP_FRAME_CAP", "60"),
     ("LARP_CORES", "tiers"),
     ("LARP_CARD_CLOCK", "1"),
+];
+/// Game settings older presets set; switching preset resets them to the title's defaults.
+const LEGACY_PRESET_GAME: &[(&str, &str)] = &[
+    ("directional_screen_space_shadow_quality", "0"),
+    ("rt_dynamic_shadows", "off"),
+    ("rt_directional_shadows", "low"),
+    ("rt_local_shadows", "low"),
 ];
 
 // These command-line trials suggest fixed refresh rates but never change the monitor.
@@ -405,23 +392,6 @@ const PACING_TRIALS: &[(&str, u32, &str)] = &[
 fn pacing_trial(name: &str) -> Option<(&'static str, u32, &'static str)> {
     PACING_TRIALS.iter().copied().find(|(key, _, _)| name.trim().eq_ignore_ascii_case(key))
 }
-
-/// Game settings of the "For my love" preset: Ryzen 5 7600X + RTX 3060 Ti 8 GB at
-/// 1440p 180 Hz fixed refresh (see `apply_profile`). v1.6: the same as Huatweni (console
-/// graphics plus the flicker fixes); 1.5's raised settings locked an 8 GB card at 10 fps in
-/// busy scenes once its memory ran out.
-pub const LOVE_GAME: &[(&str, &str)] = HUATWENI_GAME;
-
-/// Engine variables the "For my love" preset sets through `[overrides]`.
-/// - `LARP_FRAME_CAP=60`: 60 shown fps from a 30 fps base with 2x generation: three
-///   refreshes of 180 Hz each, so motion stays even without G-Sync.
-/// - `LARP_CARD_CLOCK=1`: GPU use in the F9 HUD.
-/// No `LARP_CORES=tiers`: the 7600X's six equal Zen 4 cores have no tiers to place.
-/// Texture sharpness stays on the engine's auto curve (see [`HUATWENI_OVERRIDES`]).
-pub const LOVE_OVERRIDES: &[(&str, &str)] = &[
-    ("LARP_FRAME_CAP", "60"),
-    ("LARP_CARD_CLOCK", "1"),
-];
 
 /// Engine switches for one diagnostic run (flight recorder, slow-submission and audio
 /// profiling): they cost frames, so picking a preset clears them whatever their value.
@@ -794,23 +764,6 @@ impl LmbConfig {
         out
     }
 
-    // TEST7 setup preserves lmb.toml. Upgrade only the unedited owner preset on Play.
-    pub fn upgrade_stock_huatweni(&mut self) -> Result<bool> {
-        if self.meta.profile != "huatweni" || self.meta.console != "series-s" {
-            return Ok(false);
-        }
-        let mut old = Self::default();
-        old.apply_profile("console-like")?;
-        old.graphics.view_distance = "0.80".into();
-        if self.graphics != old.graphics || self.overrides != old.overrides
-            || self.display.resolution != old.display.resolution || self.display.frame_rate != 30
-            || self.display.frame_pacing != "manual" || !self.display.no_tearing {
-            return Ok(false);
-        }
-        self.apply_profile("huatweni")?;
-        Ok(true)
-    }
-
     /// Canonicalize profile name from UI/CLI aliases (`"PS5 Pro"`, `"High End PC"`, `"Cinematic"`, etc.).
     pub fn canonical_profile_name(name: &str) -> Option<&'static str> {
         if let Some((key, _, _)) = pacing_trial(name) {
@@ -821,9 +774,6 @@ impl LmbConfig {
             "series-s" | "series s" | "series s (xss)" | "xss" => Some("series-s"),
             "series-x" | "series x" | "series x (xsx)" | "xsx" => Some("series-x"),
             "ps5-pro" | "ps5 pro" => Some("ps5-pro"),
-            "huatweni" | "huatweni's" | "huatweni (rtx 3080)" | "rtx-3080" => Some("huatweni"),
-            "console-like" => Some("console-like"),
-            "for-my-love" | "for my love" | "for my love." | "love" | "rtx-3060-ti" => Some("for-my-love"),
             "high-end" | "high-end pc" | "high end pc" | "cinematic" | "ultra" => Some("high-end"),
             "default" | "auto" => Some("ps5-pro"),
             "custom" => Some("custom"),
@@ -844,9 +794,10 @@ impl LmbConfig {
             self.display.frame_pacing = "manual".into();
         }
 
-        let leaving_owner = self.meta.profile == "huatweni" && profile != "huatweni";
+        let leaving_owner = self.meta.profile == "huatweni" || self.meta.profile.starts_with(crate::presets::USER_PREFIX);
         let previous_trial = pacing_trial(&self.meta.profile);
         let was_huatweni = previous_trial.is_some()
+            || self.meta.profile.starts_with(crate::presets::USER_PREFIX)
             || ["huatweni", "for-my-love", "console-like"].iter().any(|p| self.meta.profile.eq_ignore_ascii_case(p));
         self.meta.profile = profile.into();
         if profile == "custom" {
@@ -891,9 +842,9 @@ impl LmbConfig {
                 self.graphics.game.remove("upscaler_sharpening");
             }
         }
-        // Engine switches owned by the Huatweni preset. Only values that still
+        // Engine switches owned by older presets. Only values that still
         // match the preset's own are removed, so a hand-edited override stays.
-        for &(key, value) in HUATWENI_OVERRIDES.iter().chain(LOVE_OVERRIDES).chain([&OLD_INTRO_OVERRIDE, &OLD_BIAS_OVERRIDE]) {
+        for &(key, value) in LEGACY_PRESET_OVERRIDES.iter().chain([&OLD_INTRO_OVERRIDE, &OLD_BIAS_OVERRIDE]) {
             if self.overrides.get(key).is_some_and(|v| v == value) {
                 self.overrides.remove(key);
             }
@@ -1011,7 +962,7 @@ impl LmbConfig {
         ];
         // Reset only preset-owned keys. Visual preferences such as motion blur
         // share this table with the preset's quality overrides.
-        for &(key, _) in HIGH_END_GAME.iter().chain(PS5_PRO_GAME).chain(HUATWENI_GAME).chain(LOVE_GAME) {
+        for &(key, _) in HIGH_END_GAME.iter().chain(PS5_PRO_GAME).chain(LEGACY_PRESET_GAME) {
             self.graphics.game.remove(key);
         }
         // Keys the 1.3-1.5 Huatweni and "For my love" presets set and v1.6 leaves to the title.
@@ -1084,102 +1035,6 @@ impl LmbConfig {
                 self.graphics.ui_half = "default".into();
                 self.graphics.game.extend(
                     PS5_PRO_GAME
-                        .iter()
-                        .map(|&(key, value)| (key.into(), value.into())),
-                );
-            }
-            "huatweni" | "console-like" => {
-                // Series S leaves headroom for DLSS Quality on a 10 GB RTX 3080.
-                // Pace 30 rendered frames at the source, cap generated output at 60.
-                self.meta.console = "series-s".into();
-                self.display.frame_rate = 30;
-                self.display.no_tearing = true;
-                self.graphics.upscaler = "dlss".into();
-                self.graphics.upscaler_mode = "quality".into();
-                // DLSS 310.9 would pick its 2nd-gen model (M) on its own, which is
-                // slow on RTX 30 cards; K is the sharp transformer that suits Ampere.
-                self.graphics.dlss_preset = "k".into();
-                // Console draw distance, below the earlier 125% experiment.
-                self.graphics.view_distance = "1.00".into();
-                for key in ["LARP_LOD_SCALE_DEFAULT", "LARP_UPSCALER", "LARP_UPSCALER_SCALE",
-                            "LARP_DLSS_PRESET", "LARP_TEXTURE_BIAS"] {
-                    self.overrides.remove(key);
-                }
-                if profile == "huatweni" {
-                    // The v0.7 engine does not request the external DLL in auto mode.
-                    self.graphics.streamline = "on".into();
-                    self.graphics.mfg_unlocker = "on".into();
-                    self.graphics.xess_fg = "off".into();
-                    self.graphics.frame_warp = "off".into();
-                    self.graphics.frame_warp_with_fg = false;
-                    self.graphics.sharpen_mode = "rcas".into();
-                    for (key, value) in [
-                        ("upscaler_sharpening", "0.2"), ("motion_blur", "off"),
-                        ("directional_shadow_quality", "high"), ("shadow_soft_shadows", "low"),
-                        ("shadow_alpha_shadow_quality", "high"), ("shadow_long_shadows", "on"),
-                    ] {
-                        self.graphics.game.insert(key.into(), value.into());
-                    }
-                    for key in ["LARP_MFG_UNLOCKER", "LARP_FG_BACKEND", "LARP_FRAME_GENERATOR",
-                                "LARP_FRAME_GENERATION", "LARP_FRAME_WARP", "LARP_XESS_FG",
-                                "LARP_FRAME_RATE", "LARP_REFLEX", "LARP_SHARPEN_MODE"] {
-                        self.overrides.remove(key);
-                    }
-                }
-                // The blur fix the owner confirmed on this PC: no depth of field, no heatwave.
-                self.graphics.depth_of_field = false;
-                self.graphics.heatwave = false;
-                self.graphics.crowd_density = "75%".into();
-                self.graphics.traffic_density = "75%".into();
-                // Streaming budget on the engine's own value (reset above): 4400 MiB
-                // (1.4-1.5) let the pool outgrow the card.
-                self.graphics.frame_generator = "dlss".into();
-                self.graphics.frame_generation = "2x".into();
-                self.graphics.reflex = "boost".into();
-                self.graphics.low_memory = "auto".into();
-                self.graphics.ui_half = "default".into();
-                self.graphics.game.extend(
-                    HUATWENI_GAME
-                        .iter()
-                        .map(|&(key, value)| (key.into(), value.into())),
-                );
-                self.overrides.extend(
-                    HUATWENI_OVERRIDES
-                        .iter()
-                        .map(|&(key, value)| (key.into(), value.into())),
-                );
-            }
-            "for-my-love" => {
-                // Tuned for a Ryzen 5 7600X + RTX 3060 Ti 8 GB + 1440p 180 Hz fixed refresh.
-                // Same pacing as Huatweni: a 30 fps base doubled by DLSS frame generation
-                // to 60 shown, three refreshes of 180 Hz each. v1.6: the Series S profile
-                // like Huatweni, with DLSS Balanced (1485x835): the 3060 Ti has ~70% of the
-                // 3080's speed and 2 GB less memory. Streaming and card budgets stay on the
-                // engine's own 8 GB auto values.
-                self.meta.console = "series-s".into();
-                self.display.frame_rate = 30;
-                self.display.no_tearing = true;
-                self.graphics.upscaler = "dlss".into();
-                self.graphics.upscaler_mode = "balanced".into();
-                self.graphics.dlss_preset = "k".into();
-                self.graphics.view_distance = "0.80".into();
-                // Same blur fix as Huatweni: no depth of field, no heatwave.
-                self.graphics.depth_of_field = false;
-                self.graphics.heatwave = false;
-                self.graphics.crowd_density = "75%".into();
-                self.graphics.traffic_density = "75%".into();
-                self.graphics.frame_generator = "dlss".into();
-                self.graphics.frame_generation = "2x".into();
-                self.graphics.reflex = "boost".into();
-                self.graphics.low_memory = "auto".into();
-                self.graphics.ui_half = "default".into();
-                self.graphics.game.extend(
-                    LOVE_GAME
-                        .iter()
-                        .map(|&(key, value)| (key.into(), value.into())),
-                );
-                self.overrides.extend(
-                    LOVE_OVERRIDES
                         .iter()
                         .map(|&(key, value)| (key.into(), value.into())),
                 );
@@ -2302,8 +2157,8 @@ my_list = [\"a\", \"b\"]\n";
         }
     }
 
-    const PRESET_NAMES: [&str; 7] =
-        ["low-end", "series-s", "series-x", "ps5-pro", "high-end", "huatweni", "for-my-love"];
+    const PRESET_NAMES: [&str; 5] =
+        ["low-end", "series-s", "series-x", "ps5-pro", "high-end"];
     const PS5_PRO_QUALITY: &str = "\
         lighting_quality=high particle_quality=high subsurface_scatter_quality=high tessellation=high \
         texture_quality=high volumetrics_quality=high water_quality=high async_compute_enabled=off \
@@ -2350,18 +2205,10 @@ my_list = [\"a\", \"b\"]\n";
         for name in PRESET_NAMES {
             let mut cfg = LmbConfig::default();
             cfg.apply_profile(name).unwrap();
-            let blur_fix = matches!(name, "huatweni" | "for-my-love");
+            let blur_fix = false;
             assert_eq!(cfg.graphics.depth_of_field, !blur_fix, "{name}");
             assert_eq!(cfg.graphics.heatwave, !blur_fix, "{name}");
         }
-    }
-
-    #[test]
-    fn switching_away_from_home_never_forces_blur_back_on() {
-        let mut cfg = LmbConfig::default();
-        cfg.apply_profile("for-my-love").unwrap();
-        cfg.apply_profile("High End PC").unwrap();
-        assert!(!cfg.graphics.depth_of_field && !cfg.graphics.heatwave);
     }
 
     #[test]
@@ -2622,9 +2469,11 @@ future_ui_flag = \"keep\"\n";
     #[test]
     fn pacing_trials_pair_the_caps_without_resetting_the_scene() {
         let mut cfg = LmbConfig::default();
-        cfg.apply_profile("huatweni").unwrap();
+        cfg.apply_profile("series-s").unwrap();
         cfg.graphics.view_distance = "1.50".into();
         cfg.graphics.game.insert("rt_dynamic_shadows".into(), "on".into());
+        cfg.graphics.reflex = "boost".into();
+        cfg.overrides.insert("LARP_CORES".into(), "tiers".into());
         let scene = cfg.graphics.clone();
         for (profile, base, shown, refresh) in [
             ("pace-30", 30, "60", "180 Hz"),
@@ -2650,94 +2499,6 @@ future_ui_flag = \"keep\"\n";
         cfg.apply_profile("series-s").unwrap();
         assert!(!cfg.overrides.contains_key("LARP_FRAME_CAP"));
         assert!(!cfg.display.no_tearing);
-    }
-
-    #[test]
-    fn stock_owner_update_enables_ampere_fg_once_and_preserves_custom_settings() {
-        let mut cfg = LmbConfig::default();
-        cfg.apply_profile("console-like").unwrap();
-        cfg.meta.profile = "huatweni".into();
-        cfg.graphics.view_distance = "0.80".into();
-        let mut custom = cfg.clone();
-        custom.graphics.mfg_unlocker = "off".into();
-        assert!(!custom.upgrade_stock_huatweni().unwrap());
-        assert!(cfg.upgrade_stock_huatweni().unwrap());
-        let mut saved = LmbConfig::parse(&cfg.serialize()).unwrap();
-        assert!(!saved.upgrade_stock_huatweni().unwrap());
-        assert_eq!(saved.graphics.mfg_unlocker, "on");
-        assert_eq!(saved.graphics.streamline, "on");
-        assert_eq!(saved.graphics.sharpen_mode, "rcas");
-        assert_eq!(saved.graphics.game["upscaler_sharpening"], "0.2");
-        assert_eq!(saved.display.resolution, "match_monitor");
-        assert_eq!(saved.graphics.view_distance, "1.00");
-    }
-
-    #[test]
-    fn console_trial_is_explicit_and_survives_reload() {
-        let mut cfg = LmbConfig::default();
-        cfg.apply_profile("huatweni").unwrap();
-        assert_eq!(cfg.graphics.view_distance, "1.00");
-        cfg.graphics.view_distance = "1.50".into();
-        cfg.graphics.stream_budget = 4400;
-        cfg.overrides.insert("LARP_LOD_SCALE_DEFAULT".into(), "1.50".into());
-        cfg.overrides.insert("LARP_TEXTURE_BIAS".into(), "-1".into());
-        cfg.overrides.insert("LARP_AUDIO_VOLUME".into(), "200".into());
-        let mut cfg = LmbConfig::parse(&cfg.serialize()).unwrap();
-        assert_eq!(cfg.graphics.view_distance, "1.50");
-        cfg.apply_profile("console-like").unwrap();
-        let mut cfg = LmbConfig::parse(&cfg.serialize()).unwrap();
-        assert_eq!(cfg.meta.profile, "console-like");
-        assert_eq!(cfg.meta.console, "series-s");
-        assert_eq!(cfg.graphics.view_distance, "1.00");
-        assert_eq!(cfg.graphics.stream_budget, 0);
-        assert_eq!(cfg.graphics.upscaler_mode, "quality");
-        assert_eq!(cfg.graphics.dlss_preset, "k");
-        assert_eq!(cfg.display.frame_rate, 30);
-        assert_eq!(cfg.graphics.frame_generation, "2x");
-        assert_eq!(cfg.overrides["LARP_FRAME_CAP"], "60");
-        assert_eq!(cfg.overrides["LARP_AUDIO_VOLUME"], "200");
-        assert!(!cfg.overrides.contains_key("LARP_LOD_SCALE_DEFAULT"));
-        assert!(!cfg.overrides.contains_key("LARP_TEXTURE_BIAS"));
-        cfg.apply_profile("series-s").unwrap();
-        assert!(!cfg.display.no_tearing);
-        assert!(!cfg.overrides.contains_key("LARP_FRAME_CAP"));
-    }
-
-    #[test]
-    fn love_memory_trial_stays_out_of_the_shipping_preset() {
-        // Draft only until a long 1440p Performance run establishes a baseline.
-        let mut cfg = LmbConfig::default();
-        cfg.apply_profile("for-my-love").unwrap();
-        cfg.graphics.upscaler_mode = "perf".into();
-        cfg.graphics.stream_budget = 2200;
-        let mut trial = LmbConfig::parse(&cfg.serialize()).unwrap();
-        assert_eq!(trial.graphics.upscaler_mode, "perf");
-        assert_eq!(trial.graphics.stream_budget, 2200);
-        trial.apply_profile("for-my-love").unwrap();
-        assert_eq!(trial.graphics.upscaler_mode, "balanced");
-        assert_eq!(trial.graphics.stream_budget, 0);
-    }
-
-    #[test]
-    fn for_my_love_over_an_old_copied_config_lands_on_the_v16_preset() {
-        // An RTX 3060 Ti install copied from a 1.5 test folder (the 3-10 fps report).
-        let old = "[meta]\nschema_version = 1\nprofile = \"for-my-love\"\nconsole = \"series-x\"\n\n[graphics]\nupscaler = \"dlss\"\nupscaler_mode = \"performance\"\nview_distance = \"1.00\"\ncrowd_density = \"100%\"\ntraffic_density = \"100%\"\n\n[graphics.game]\ndirectional_shadow_quality = \"medium\"\nlocal_shadow_quality = \"medium\"\nreflection_quality = \"medium\"\nrt_directional_shadows = \"off\"\nrt_local_shadows = \"off\"\nshadow_soft_shadows = \"high\"\nworld_height_shadow_quality = \"3\"\nmotion_blur = \"off\"\n\n[overrides]\nLARP_AUDIO_VOLUME = \"200\"\nLARP_FLIGHT_RECORDER = \"1\"\nLARP_SLOW_SUBMIT_MS = \"12\"\nLARP_FRAME_CAP = \"60\"\n";
-        let mut cfg = LmbConfig::parse(old).unwrap();
-        cfg.apply_profile("for-my-love").unwrap();
-        assert_eq!(cfg.meta.console, "series-s");
-        assert_eq!(cfg.graphics.upscaler_mode, "balanced");
-        assert_eq!(cfg.graphics.view_distance, "0.80");
-        assert_eq!((cfg.graphics.crowd_density.as_str(), cfg.graphics.traffic_density.as_str()), ("75%", "75%"));
-        for gone in ["world_height_shadow_quality", "reflection_quality", "directional_shadow_quality", "local_shadow_quality", "shadow_soft_shadows"] {
-            assert!(!cfg.graphics.game.contains_key(gone), "{gone} kept");
-        }
-        assert_eq!(cfg.graphics.game.get("rt_local_shadows").map(String::as_str), Some("low"));
-        assert_eq!(cfg.graphics.game.get("motion_blur").map(String::as_str), Some("off"), "a visual preference stays");
-        assert!(!cfg.overrides.contains_key("LARP_FLIGHT_RECORDER") && !cfg.overrides.contains_key("LARP_SLOW_SUBMIT_MS"));
-        assert_eq!(cfg.overrides.get("LARP_AUDIO_VOLUME").map(String::as_str), Some("200"), "her volume stays");
-        assert_eq!(cfg.overrides.get("LARP_FRAME_CAP").map(String::as_str), Some("60"));
-        // What the launcher writes reads back the same.
-        assert_eq!(LmbConfig::parse(&cfg.serialize()).unwrap().graphics.view_distance, "0.80");
     }
 
     #[test]

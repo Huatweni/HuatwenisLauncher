@@ -744,16 +744,7 @@ impl AppState {
             line: size * 1.35,
             semibold: true,
         };
-        label(p, "Controls", x + 48., y + 56., 28., WHITE);
-        p.text(
-            "Pick an action, then click a key to move it there. Saved at once; a running game takes it within a second.",
-            x + 48.,
-            y + 82.,
-            small(14.),
-            SUB,
-            false,
-        );
-        self.button(p, HK_MORE, Rect::new(x + 1232. - 230., y + 32., 230., 34.), "Controller & options ›", false);
+        self.button(p, HK_MORE, Rect::new(x + 48. + 4. * 140. + 6., y + 100., 192., 34.), "Controller & options ›", false);
         for (g, name) in GROUPS.iter().enumerate() {
             let r = Rect::new(x + 48. + g as f32 * 140., y + 100., 134., 34.);
             self.button(p, HK_GROUP + g as u32, r, name, self.hk.group == g);

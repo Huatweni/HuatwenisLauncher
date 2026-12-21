@@ -387,6 +387,13 @@ fn play_uses_verified_engine_capabilities_and_migrates_under_its_launch_lock() -
     Ok(())
 }
 
+impl LaunchPlan {
+    /// Engine exe, argv, engine variables and process environment (for the VIrage benchmark).
+    pub(crate) fn benchmark_parts(&self) -> (&Path, &[String], &Map<String>, &Map<String>) {
+        (&self.r.exe, &self.argv, &self.vars, &self.env)
+    }
+}
+
 pub fn preflight(root: &Path, hw: &discover::Hardware) -> Result<LaunchPlan> {
     prepare(root, None, false, || Ok(hw.clone()))
 }
@@ -808,6 +815,23 @@ pub fn play_with_options(
     profile: Option<&str>,
     force_v3: bool,
 ) -> Result<i32> {
+    play_inner(root, facts, profile, force_v3, false)
+}
+
+/// Build the shader pipelines without playing (`LARP_PRELOAD=1`): the engine makes every
+/// pipeline earlier runs listed, saves them and exits, so the next start's menu hold is short.
+/// Blocks until the engine exits; the exit code is the engine's.
+pub fn preload_shaders(root: &Path, facts: Option<&str>) -> Result<i32> {
+    play_inner(root, facts, None, false, true)
+}
+
+fn play_inner(
+    root: &Path,
+    facts: Option<&str>,
+    profile: Option<&str>,
+    force_v3: bool,
+    preload: bool,
+) -> Result<i32> {
     let plan = prepare(root, profile, force_v3, || {
         play_hardware(facts, || {
             #[cfg(windows)]
@@ -836,6 +860,10 @@ pub fn play_with_options(
         #[cfg(windows)]
         _mutex,
     } = plan;
+    let mut vars = vars;
+    if preload {
+        vars.insert("LARP_PRELOAD".into(), "1".into());
+    }
     let root = base.as_path();
     if !use_v07 && r.legacy {
         seed_settings(root, &title_id, &r.version, &game, &vars, screen.as_deref())?;
@@ -870,12 +898,14 @@ pub fn play_with_options(
     if let Some(memory) = &memory {
         launcher_log(root, memory);
     }
+    let play_log = crate::session_log::Session::start(root);
     let mut child = match spawn(root, &r.exe, &argv, &vars, &env, files) {
         Ok(child) => child,
         Err(e) => {
             session["pending"] = false.into();
             session["spawn_failed"] = true.into();
             let _ = atomic(&root.join("logs/session.json"), &canonical(&session)?);
+            play_log.finish(None);
             return Err(e);
         }
     };
@@ -884,7 +914,14 @@ pub fn play_with_options(
     drop(argv);
     drop(env);
     drop(game);
-    let code = child.wait()?;
+    let code = match child.wait() {
+        Ok(code) => code,
+        Err(e) => {
+            play_log.finish(None);
+            return Err(e);
+        }
+    };
+    play_log.finish(Some(code));
     session["pending"] = false.into();
     session["exit_code"] = code.into();
     if let Err(e) = atomic(&root.join("logs/session.json"), &canonical(&session)?) {

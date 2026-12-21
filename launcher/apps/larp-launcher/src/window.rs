@@ -472,8 +472,8 @@ impl Surface {
             let _ = RegisterClassW(&wc);
             let dpi = GetDpiForSystem() as i32;
             let mut r = RECT {
-                right: 1496 * dpi / 96, // the sidebar (216) beside the 1280-wide pages
-                bottom: 800 * dpi / 96,
+                right: 1408 * dpi / 96, // the 1280 x 880 canvas at 1.1x
+                bottom: 968 * dpi / 96,
                 ..Default::default()
             };
             AdjustWindowRectExForDpi(
@@ -834,6 +834,15 @@ fn handle(a: &mut AppState, hwnd: HWND, effect: Result<Action>) -> Option<Action
                     .context("Could not open the file picker")?
                 {
                     a.import_keys(&file)?;
+                }
+            }
+            Action::ImportTheme => {
+                let start = a.themes_dir();
+                let _ = std::fs::create_dir_all(&start);
+                if let Some(file) = ini_file(hwnd, w!("Import a theme (.theme.ini)"), false, &start, "")
+                    .context("Could not open the file picker")?
+                {
+                    a.import_theme(&file)?;
                 }
             }
             Action::ExportKeys => {

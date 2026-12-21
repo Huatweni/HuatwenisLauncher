@@ -125,6 +125,29 @@ fn motion_blur(c: &LmbConfig) -> String {
         .map_or_else(|| raw.to_string(), |(v, _)| (*v).to_string())
 }
 
+/// Rows stored as engine variables in `[overrides]`: the launcher shows the engine's default
+/// when the variable is unset and drops the variable again when the default is picked.
+fn ov_get(c: &LmbConfig, key: &str, default: &str) -> String {
+    c.overrides.get(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).unwrap_or_else(|| default.into())
+}
+
+fn ov_set(c: &mut LmbConfig, key: &str, default: &str, v: &str) {
+    if v.trim().is_empty() || v == default {
+        c.overrides.remove(key);
+    } else {
+        c.overrides.insert(key.into(), v.trim().into());
+    }
+}
+
+const SENSITIVITY: &[(&str, &str)] = &[
+    ("0.5", "0.5×"),
+    ("0.75", "0.75×"),
+    ("1.0", "1.0×"),
+    ("1.25", "1.25×"),
+    ("1.5", "1.5×"),
+    ("2.0", "2.0×"),
+];
+
 const AUTO_ON_OFF: &[(&str, &str)] = &[("auto", "Auto"), ("on", "On"), ("off", "Off")];
 
 pub(crate) const ROWS: &[Row] = &[
@@ -953,6 +976,127 @@ pub(crate) const ROWS: &[Row] = &[
         kind: Kind::Toggle,
         get: |c| flag(c.ui.reduce_motion),
         set: |c, v| c.ui.reduce_motion = on(v),
+    },
+    Row {
+        key: "exposure",
+        title: "Exposure",
+        help: "Brightens or darkens the whole picture (engine exposure offset).",
+        section: Section::Visuals,
+        kind: Kind::Choice(&[("-1.0", "-1.0"), ("-0.5", "-0.5"), ("0.0", "Default"), ("0.5", "+0.5"), ("1.0", "+1.0")]),
+        get: |c| ov_get(c, "LARP_EXPOSURE", "0.0"),
+        set: |c, v| ov_set(c, "LARP_EXPOSURE", "0.0", v),
+    },
+    Row {
+        key: "texture_detail",
+        title: "Texture detail",
+        help: "Drops texture levels to save video memory on cards with 6 to 8 GB.",
+        section: Section::Advanced,
+        kind: Kind::Choice(&[("full", "Full"), ("1 level down", "1 level down"), ("2 levels down", "2 levels down")]),
+        get: |c| ov_get(c, "LARP_TEXTURE_DETAIL", "full"),
+        set: |c, v| ov_set(c, "LARP_TEXTURE_DETAIL", "full", v),
+    },
+    Row {
+        key: "fg_hudless",
+        title: "Clean frames for generation",
+        help: "Generates frames from the picture without the HUD so the HUD stays sharp. Turn off if the HUD ghosts.",
+        section: Section::Advanced,
+        kind: Kind::Toggle,
+        get: |c| if ov_get(c, "LARP_FG_HUDLESS", "1") == "0" { "off".into() } else { "on".into() },
+        set: |c, v| ov_set(c, "LARP_FG_HUDLESS", "1", if v == "on" { "1" } else { "0" }),
+    },
+    Row {
+        key: "hud_scale",
+        title: "HUD size",
+        help: "Scales the game's own HUD.",
+        section: Section::Display,
+        kind: Kind::Choice(&[("50%", "50%"), ("75%", "75%"), ("100%", "100%"), ("125%", "125%"), ("150%", "150%")]),
+        get: |c| ov_get(c, "LARP_HUD_SCALE", "100%"),
+        set: |c, v| ov_set(c, "LARP_HUD_SCALE", "100%", v),
+    },
+    Row {
+        key: "hud_placement",
+        title: "HUD placement",
+        help: "Centered keeps the HUD in a 16:9 area on ultrawide screens; Screen edges pins it to the corners.",
+        section: Section::Display,
+        kind: Kind::Choice(&[("centered", "Centered"), ("screen edges", "Screen edges")]),
+        get: |c| ov_get(c, "LARP_HUD_PLACEMENT", "centered"),
+        set: |c, v| ov_set(c, "LARP_HUD_PLACEMENT", "centered", v),
+    },
+    Row {
+        key: "mouse_sens",
+        title: "Mouse sensitivity",
+        help: "Camera speed with a mouse.",
+        section: Section::Controls,
+        kind: Kind::Choice(SENSITIVITY),
+        get: |c| ov_get(c, "LARP_MOUSE_SENS", "1.0"),
+        set: |c, v| ov_set(c, "LARP_MOUSE_SENS", "1.0", v),
+    },
+    Row {
+        key: "ads_sens",
+        title: "Aiming sensitivity",
+        help: "Mouse speed while aiming down sights.",
+        section: Section::Controls,
+        kind: Kind::Choice(SENSITIVITY),
+        get: |c| ov_get(c, "LARP_ADS_SENS", "1.0"),
+        set: |c, v| ov_set(c, "LARP_ADS_SENS", "1.0", v),
+    },
+    Row {
+        key: "mouse_invert_y",
+        title: "Invert mouse Y",
+        help: "Moving the mouse up looks down.",
+        section: Section::Controls,
+        kind: Kind::Toggle,
+        get: |c| if ov_get(c, "LARP_MOUSE_INVERT_Y", "0") == "1" { "on".into() } else { "off".into() },
+        set: |c, v| ov_set(c, "LARP_MOUSE_INVERT_Y", "0", if v == "on" { "1" } else { "0" }),
+    },
+    Row {
+        key: "vehicle_auto_center",
+        title: "Vehicle camera auto-centre",
+        help: "Returns the camera behind a vehicle when you stop moving the mouse.",
+        section: Section::Controls,
+        kind: Kind::Choice(&[("1", "On"), ("auto", "Auto"), ("0", "Off")]),
+        get: |c| ov_get(c, "LARP_VEHICLE_AUTO_CENTER", "1"),
+        set: |c, v| ov_set(c, "LARP_VEHICLE_AUTO_CENTER", "1", v),
+    },
+    Row {
+        key: "walk_key",
+        title: "Walk key",
+        help: "Hold this key to walk slowly with the keyboard.",
+        section: Section::Controls,
+        kind: Kind::Choice(&[("off", "None"), ("G", "G"), ("Z", "Z"), ("X", "X"), ("C", "C")]),
+        get: |c| ov_get(c, "LARP_WALK_KEY", "off"),
+        set: |c, v| ov_set(c, "LARP_WALK_KEY", "off", v),
+    },
+    Row {
+        key: "walk_scale",
+        title: "Walk speed",
+        help: "How far the walk key tilts the stick. Lower is slower.",
+        section: Section::Controls,
+        kind: Kind::Choice(&[("0.2", "20%"), ("0.3", "30%"), ("0.4", "40%"), ("0.5", "50%"), ("0.6", "60%")]),
+        get: |c| ov_get(c, "LARP_WALK_SCALE", "0.4"),
+        set: |c, v| ov_set(c, "LARP_WALK_SCALE", "0.4", v),
+    },
+    Row {
+        key: "lmb_melee",
+        title: "Left click melee",
+        help: "Attack with the left mouse button on foot.",
+        section: Section::Controls,
+        kind: Kind::Toggle,
+        get: |c| if ov_get(c, "LARP_LMB_MELEE", "0") == "1" { "on".into() } else { "off".into() },
+        set: |c, v| ov_set(c, "LARP_LMB_MELEE", "0", if v == "on" { "1" } else { "0" }),
+    },
+    Row {
+        key: "language",
+        title: "Game language",
+        help: "Language of the game's text and the in-game menus. Auto follows Windows.",
+        section: Section::Overlay,
+        kind: Kind::Choice(&[
+            ("auto", "Auto"), ("en", "English"), ("de", "Deutsch"), ("fr", "Français"), ("es", "Español"),
+            ("pl", "Polski"), ("pt-BR", "Português (BR)"), ("ru", "Русский"), ("tr", "Türkçe"),
+            ("zh-CN", "简体中文"), ("zh-TW", "繁體中文"),
+        ]),
+        get: |c| ov_get(c, "LARP_LANGUAGE", "auto"),
+        set: |c, v| ov_set(c, "LARP_LANGUAGE", "auto", v),
     },
 ];
 

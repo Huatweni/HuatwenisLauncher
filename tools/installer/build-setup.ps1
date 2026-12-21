@@ -4,8 +4,8 @@
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File tools\installer\build-setup.ps1 `
-      -Payload Ports\release-staging\TEST7\Huatweni-Launcher-1.6.5-TEST7-full.zip `
-      -Version 1.6.5-TEST7 -Out Ports\release-staging\TEST7
+      -Payload Ports\release-staging\2.0.0\Huatweni-Launcher-2.0.0-full.zip `
+      -Version 2.0.0 -Out Ports\release-staging\2.0.0
 
 .NOTES
   Layout: [stub][zip][meta json][meta_len u64][zip_len u64]["HUATSET1"]. See src\payload.rs.
@@ -53,7 +53,7 @@ foreach ($need in 'bin/larp.exe', 'bin/version.json') {
     if ($names -notcontains $need) { throw "payload is missing $need" }
 }
 $bad = $names | Where-Object {
-    $_ -match '^(data|logs|settings-backup|keybinds|game)/' -or $_ -ieq 'lmb.toml' -or
+    $_ -match '^(data|logs|settings-backup|keybinds|game|personal-presets|presets)/' -or $_ -ieq 'lmb.toml' -or
     $_ -match '(?i)(^|/)(MFGUnlocker\.dll|winmm\.dll)$' -or $_ -match '(?i)MicrosoftGame\.config$'
 }
 if ($bad) { throw "payload contains files that must not ship: $($bad -join ', ')" }

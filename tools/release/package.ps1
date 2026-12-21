@@ -6,12 +6,15 @@ param(
     [string]$OutputRoot = "$HOME\Huatweni-Releases",
     # Optional: installer built by tools/installer (Setup.exe). Copied as Huatweni-Launcher-Setup-<Version>.exe.
     [string]$SetupExe,
+    # Assemble Setup from the exact full archive before writing SHA256SUMS.
+    [switch]$BuildSetup,
     # Public Discord Application ID for the shipped presence ini (not a secret). Default: read from the
     # installed mods/HuatweniPresence.ini. The ID is never stored in git.
     [ValidatePattern('^(\d{17,20})?$')][string]$DiscordClientId
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+if ($BuildSetup -and $SetupExe) { throw 'Use -BuildSetup or -SetupExe individually.' }
 $Version = $Version.ToUpperInvariant()
 $root = (Get-Item -LiteralPath $InstallDir).FullName
 $entries = 'huatweni-launcher.exe','bin/larp.exe','bin/larp-alderlake.exe','bin/version.json'
@@ -34,7 +37,7 @@ $runtimeFiles = @(
     'bin/streamline/sl.dlss_g.dll','bin/streamline/sl.interposer.dll','bin/streamline/sl.pcl.dll','bin/streamline/sl.reflex.dll'
 )
 # Hard exclusions: never ship user data, game files, logs, settings or private config.
-$forbidden = '(^|/)(data|game|logs|settings-backup|saves|screenshots|bug_pictures|research|keybinds)/|\.log$|\.lock$|(^|/)lmb\.toml$|\.(pak|rpf|xvd|xcrd)$|HANDOFF'
+$forbidden = '(^|/)(data|game|logs|personal-presets|settings-backup|saves|screenshots|bug_pictures|research|keybinds)/|\.log$|\.lock$|(^|/)lmb\.toml$|\.(pak|rpf|xvd|xcrd)$|HANDOFF'
 foreach ($name in $runtimeFiles) {
     if ($name -match $forbidden) { throw "Forbidden path in runtime list: $name" }
     $file = Get-Item -LiteralPath (Join-Path $root $name)
@@ -69,6 +72,20 @@ if ($hasPlugin) {
     ) -join "`r`n"
     $iniText += "`r`n"
 }
+# The engine uses "version" for its compatibility checks. Keep the launcher version separate.
+function Add-ReleaseEntry($Archive, $Name) {
+    $source = Join-Path $root $Name
+    if ($Name -ne 'bin/version.json') {
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($Archive, $source, $Name)
+        return
+    }
+    $manifest = Get-Content -Raw -LiteralPath $source | ConvertFrom-Json
+    $manifest | Add-Member -NotePropertyName launcher_version -NotePropertyValue $Version -Force
+    $entry = $Archive.CreateEntry($Name)
+    $writer = [IO.StreamWriter]::new($entry.Open(), [Text.UTF8Encoding]::new($false))
+    try { $writer.Write(($manifest | ConvertTo-Json -Depth 16).Replace("`r`n", "`n") + "`n") }
+    finally { $writer.Dispose() }
+}
 # A fresh directory keeps the checksum paired with exactly one archive.
 $dir = (New-Item -ItemType Directory -Path (Join-Path $OutputRoot $Version)).FullName
 $base = "Huatweni-Launcher-$Version.zip"
@@ -76,8 +93,7 @@ $zip = Join-Path $dir $base
 $archive = [IO.Compression.ZipFile]::Open($zip, 'Create')
 try {
     foreach ($name in $entries) {
-        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-            $archive, (Join-Path $root $name), $name)
+        Add-ReleaseEntry $archive $name
     }
 } finally {
     $archive.Dispose()
@@ -89,8 +105,7 @@ if ($hasPlugin) {
     $archive = [IO.Compression.ZipFile]::Open($fullZip, 'Create')
     try {
         foreach ($name in ($entries + $runtimeFiles + $plugin)) {
-            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-                $archive, (Join-Path $root $name), $name)
+            Add-ReleaseEntry $archive $name
         }
         $nt = @(
             'Huatweni Launcher - bundled runtime notice'
@@ -105,13 +120,9 @@ if ($hasPlugin) {
             'CORRECTION to THIRD-PARTY.txt: the AMD FidelityFX DLLs in bin\fsr are signed binaries under the AMD FidelityFX binary terms, not plain MIT:'
             'https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/main/docs/license.md'
             ''
-            'Frame generation file (NOT included): bin\winmm.dll'
-            'What it is: MFG Unlocker 1.7.3 by dashdogy. It enables DLSS frame generation / multi-frame generation.'
-            'Why it is not included: we leave this third-party DLL out pending a licence review of the binary. The project LICENSE is MIT, but its NOTICE.md excludes the Intel XeSS shader data embedded in MFGUnlocker.dll, and we have not verified redistribution rights for that data.'
-            '  Project notice: https://github.com/dashdogy/MFG-Unlocker/blob/v1.7.3/NOTICE.md'
-            'How to add it: get your own copy of MFG Unlocker 1.7.3 (file 1.7.3.5) from a source you trust, for example the upstream larp-more-better project: https://github.com/larp-more-better/larp-more-better'
-            '  Preferred: install it through the upstream larp-more-better launcher, which places it at bin\mfg\MFGUnlocker.dll. Do not keep a second copy.
-  Manual fallback: put your own verified copy in the bin folder, next to larp.exe, and rename it to winmm.dll. Never use a Windows system DLL.'
+            'Frame generation on RTX 20/30: Setup offers a separate download of MFG Unlocker 1.7.3 by dashdogy.'
+            'The ZIP contains no unlocker. Setup verifies the file before installing it in bin\mfg.'
+            'Project notice: https://github.com/dashdogy/MFG-Unlocker/blob/v1.7.3/NOTICE.md'
             '  Check its SHA256: AE31D1D40AD47C017E7A61C94B40EE828475EBC544BF4A84711C70B7FA46DB7C'
             '  The upstream larp-more-better launcher installs this file separately (it is not in its release ZIP); its v0.8.1 source, launcher/apps/larp-launcher/src/mfg_unlocker.rs, uses the same hash.'
             '  Use it at your own risk and follow its own terms.'
@@ -130,11 +141,17 @@ if ($hasPlugin) {
     }
     $sumLines += "$((Get-FileHash -LiteralPath $fullZip -Algorithm SHA256).Hash.ToLowerInvariant())  $fullBase`n"
 }
+if ($BuildSetup) {
+    if (!$hasPlugin) { throw 'Building Setup requires the full runtime bundle and Discord plugin.' }
+    $builder = Join-Path $PSScriptRoot '..\installer\build-setup.ps1'
+    $built = & $builder -Payload $fullZip -Version $Version -Out $dir
+    $SetupExe = (Join-Path $dir "Huatweni-Launcher-Setup-$Version.exe")
+}
 if ($SetupExe) {
     $setupItem = Get-Item -LiteralPath $SetupExe
     if ($setupItem.PSIsContainer -or !$setupItem.Length) { throw "Expected a nonempty setup file: $SetupExe" }
     $setupBase = "Huatweni-Launcher-Setup-$Version.exe"
-    Copy-Item -LiteralPath $setupItem.FullName -Destination (Join-Path $dir $setupBase) -Force
+    if (!$BuildSetup) { Copy-Item -LiteralPath $setupItem.FullName -Destination (Join-Path $dir $setupBase) -Force }
     $sumLines += "$((Get-FileHash -LiteralPath (Join-Path $dir $setupBase) -Algorithm SHA256).Hash.ToLowerInvariant())  $setupBase`n"
 }
 $sums = Join-Path $dir SHA256SUMS
@@ -142,10 +159,13 @@ $sums = Join-Path $dir SHA256SUMS
 $notes = Join-Path $dir release-notes.md
 $channel = if ($Version.Contains('-TEST')) { 'Experimental prerelease' } else { 'Stable release' }
 if ($hasPlugin) {
-    $dl = "Downloads: $fullBase is the complete install. It contains the launcher, engines, all required runtime support files and the Discord presence plugin, so nothing else needs to be downloaded. $base is a small update package (launcher + engines only) for people who already have the complete install."
+    $dl = "Downloads: $fullBase is the complete install. It contains the launcher, engines, all required runtime support files and the Discord presence plugin. $base is a small update package (launcher + engines only) for people who already have the complete install."
     $dp = "Discord presence: works out of the box. Open the Discord desktop app and allow activity sharing before starting the game. To switch it off, set mode=off in mods\HuatweniPresence.ini. To use your own Discord app instead, replace client_id there with its Application ID; updates keep your own ID."
     $setup = "First-time setup (full ZIP): 1) Extract the -full ZIP to a new folder. 2) Run huatweni-launcher.exe. 3) Point it at your own legally obtained game files. No separate runtime download is needed. Updating an existing complete install: extract the small ZIP over it, then check with: huatweni-launcher.exe --inventory (should report Verified)."
-    $fgText = "Frame generation (optional, manual step): winmm.dll (MFG Unlocker 1.7.3 by dashdogy) is NOT in any ZIP. We leave this third-party DLL out pending a licence review of its embedded Intel XeSS shader data. To enable it, install MFG Unlocker 1.7.3 (file 1.7.3.5) through the upstream larp-more-better launcher, which places it at bin\mfg\MFGUnlocker.dll; do not keep a second copy. Manual fallback: put your own verified copy in bin\ next to larp.exe as winmm.dll. Its SHA256 is AE31D1D40AD47C017E7A61C94B40EE828475EBC544BF4A84711C70B7FA46DB7C. Use it at your own risk. Without it, the launcher and game still run and unlocker-based frame generation stays off. Full notes: bin\legal\HUATWENI-BUNDLE-NOTICE.txt."
+    if ($SetupExe) {
+        $setup = "Run $setupBase and select the folder for your launcher. Point the launcher at your own game files. To update an existing installation, choose its current folder."
+    }
+    $fgText = "On RTX 20 and 30 series cards, Setup offers a separate SHA-256 verified download of MFG Unlocker. Both ZIPs exclude it. RTX 40 and 50 series cards use built-in support."
 } else {
     $dl = "Downloads: $base is an update package (launcher + engines only). It does not include the runtime support files; use a full install ZIP for a first-time setup."
     $dp = "This package does not include the Discord presence plugin."
@@ -157,6 +177,18 @@ if ($hasPlugin) {
     ""
     "$channel."
     ""
+    if ($Version -eq '2.0.0') {
+        "## What's new"
+        ""
+        "- Home offers four quality presets, a hardware recommendation, personal presets and a Play menu for shader preloading."
+        "- Settings groups display, graphics, HDR, controls, audio, tools and interface options under one tab."
+        "- Mods includes a download catalog and controls for installed mods."
+        "- System shows hardware, runtime checks, VIrage route comparisons and exportable session summaries. The first benchmark downloads VIrage."
+        "- Shader loading now shows a centered percentage and a running cat. Open the version menu for release history and updates."
+        ""
+        "## Installation"
+        ""
+    }
     $setup
     ""
     $dl

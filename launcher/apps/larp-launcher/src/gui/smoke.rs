@@ -1,5 +1,5 @@
 use super::*;
-pub(super) const SPEC: OutputSpec = OutputSpec::new(1280, 800, 1);
+pub(super) const SPEC: OutputSpec = OutputSpec::new(1280, 880, 1);
 pub(super) fn fixture(root: &Path, source: Option<&Path>, art: PathBuf) -> Result<AppState> {
     fs::create_dir_all(root.join("fake-steam/userdata/42/config"))?;
     fs::create_dir_all(root.join("bin"))?;
@@ -77,7 +77,7 @@ pub(super) fn click(a: &mut AppState, id: u32) -> Result<Action> {
         .hits
         .iter()
         .find(|h| h.node == id && h.part != Part::Label)
-        .with_context(|| format!("Missing hit {id} on {:?}", a.page))?
+        .with_context(|| format!("Missing hit {id} on {:?} (have {:?})", a.page, a.hits.iter().map(|h| h.node).filter(|n| *n < 100).collect::<Vec<_>>()))?
         .rect;
     let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
     ensure!(
@@ -97,8 +97,8 @@ pub(super) fn wait(a: &mut AppState) -> Result<Action> {
     a.poll()
 }
 fn smoke(source: &Path, out: &Path) -> Result<String> {
-    let spec = if std::env::var("LARP_SMOKE_SIZE").as_deref() == Ok("1024x680") {
-        OutputSpec::new(1024, 680, 1)
+    let spec = if std::env::var("LARP_SMOKE_SIZE").as_deref() == Ok("1024x704") {
+        OutputSpec::new(1024, 704, 1)
     } else {
         SPEC
     };
@@ -133,6 +133,11 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
         }
         Ok(())
     };
+    for (name, ms) in [("00a_splash_typing", 520), ("00b_splash_start", 6000)] {
+        a.splash = Some(super::splash::Splash::started_ago(ms));
+        draw(&mut a, name)?;
+    }
+    a.splash = None;
     a.goto(Page::Setup(1));
     draw(&mut a, "01_firerun")?;
     ensure!(
@@ -152,11 +157,17 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     ensure!(a.page == Page::Home && a.cfg.meta.setup_done);
     draw(&mut a, "02_home")?;
     ensure!(a.input(Input::Key(13))? == Action::Play);
-    click(&mut a, PRESET + 4)?;
-    ensure!(store::load_lmb(root)?.graphics.frame_generation == "2x");
+    a.preset(1)?;
+    ensure!(store::load_lmb(root)?.meta.profile == "series-s");
     draw(&mut a, "")?;
-    click(&mut a, PRESET + 3)?;
+    a.preset(3)?;
     ensure!(store::load_lmb(root)?.meta.profile == "ps5-pro");
+    draw(&mut a, "")?;
+    click(&mut a, PLAY_CARET)?;
+    draw(&mut a, "02b_play_menu")?;
+    click(&mut a, VERSION_BTN)?;
+    draw(&mut a, "02c_version_menu")?;
+    click(&mut a, VERSION_BTN)?;
     draw(&mut a, "")?;
     click(&mut a, NAV + 1)?;
     draw(&mut a, "03_graphics")?;
@@ -183,8 +194,8 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
             && a.undo.is_some()
     );
     draw(&mut a, "05_graphics_advanced")?;
-    click(&mut a, NAV + 2)?;
-    draw(&mut a, "06_display_hdr")?;
+    click(&mut a, SUB_NAV + 1)?;
+    draw(&mut a, "06_display")?;
     let rate = rows::index("frame_rate");
     a.typing = Some((rate, "165".into()));
     a.focus = ROW + rate as u32;
@@ -194,13 +205,34 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     a.flush()?;
     ensure!(store::load_lmb(root)?.display.frame_rate == 165);
     draw(&mut a, "")?;
+    click(&mut a, SUB_NAV + 2)?;
+    draw(&mut a, "06b_hdr")?;
+    click(&mut a, SUB_NAV + 3)?;
+    draw(&mut a, "06c_controls")?;
+    a.goto(Page::Controls);
+    draw(&mut a, "06d_controller")?;
+    click(&mut a, SUB_NAV + 4)?;
+    draw(&mut a, "06e_audio")?;
+    click(&mut a, SUB_NAV + 6)?;
+    a.until = 0.;
+    draw(&mut a, "06f_ui_themes")?;
+    a.search = Some("frame".into());
+    a.menu = Some(SEARCH);
+    draw(&mut a, "06g_search")?;
+    a.search = None;
+    a.menu = None;
+    click(&mut a, NAV + 2)?;
+    draw(&mut a, "11_mods")?;
     click(&mut a, NAV + 3)?;
+    draw(&mut a, "12_system")?;
+    for (i, name) in ["13_runtimes", "14_benchmark", "15_logs"].iter().enumerate() {
+        click(&mut a, SUB_NAV + 1 + i as u32)?;
+        draw(&mut a, "")?;
+        draw(&mut a, name)?;
+    }
+    click(&mut a, NAV + 1)?;
     draw(&mut a, "")?;
-    click(&mut a, super::hotkeys::HK_MORE)?;
-    draw(&mut a, "")?;
-    click(&mut a, NAV + 4)?;
-    draw(&mut a, "")?;
-    click(&mut a, NAV + 5)?;
+    click(&mut a, SUB_NAV + 5)?;
     a.until = 0.;
     draw(&mut a, "07_tools")?;
     click(&mut a, STEAM)?;
@@ -245,7 +277,7 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     #[cfg(not(windows))]
     let renderer = "soft";
     let result = format!(
-        "PASS renderer={renderer} release={} verified_dropin={dropin} background=solid frames={} presets=high-end,ps5-pro warp=fixed custom_cap=165 VDF={} slots=5 ZIP={} entries={} crash=0x887A0005 renderer_contracts=ok",
+        "PASS renderer={renderer} release={} verified_dropin={dropin} background=solid frames={} presets=series-s,ps5-pro warp=fixed custom_cap=165 VDF={} slots=5 ZIP={} entries={} crash=0x887A0005 renderer_contracts=ok",
         a.version,
         a.seq,
         bytes.len(),
@@ -374,7 +406,7 @@ fn smoke_exercises_all_destinations() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let out = dir.path().join("frames");
     run(dir.path(), &out)?;
-    ensure!(fs::read_dir(&out)?.count() == 11);
+    ensure!(fs::read_dir(&out)?.count() == 26);
     Ok(())
 }
 #[test]

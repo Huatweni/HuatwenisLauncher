@@ -17,13 +17,16 @@ pub(crate) const GRAD: [Rgba; 3] = [
     Rgba::hex(0xff6f8e),
     Rgba::hex(0xd65cff),
 ];
-/// The navigation sidebar's width; the pages keep their 1280-wide canvas beside it.
-pub(crate) const RAIL: f32 = 216.;
+/// The canvas: 1280 wide, 880 tall (top bars, a 1280 x 686 page area, the bottom bar).
+pub(crate) const CANVAS_H: f32 = 880.;
 pub(crate) const LIST_TOP: f32 = 176.;
-/// How far the inner pages move up (they were laid out under a top bar).
-const PAGE_LIFT: f32 = 72.;
-/// The settings lists end 48 px above the window's bottom edge (the pages are lifted by PAGE_LIFT).
-pub(crate) const LIST_BOTTOM: f32 = 752. + PAGE_LIFT;
+/// List-style pages are painted at y = -PAGE_LIFT, so LIST_TOP lands under the sub tabs.
+const PAGE_LIFT: f32 = 30.;
+/// Pages laid out for the full 800-tall canvas start this far down (their titles go under
+/// the sub tabs, which name the page now).
+const OLD_TOP: f32 = 32.;
+/// The settings lists end 16 px above the bottom bar.
+pub(crate) const LIST_BOTTOM: f32 = super::shell::BOTTOM_TOP - 16. + PAGE_LIFT;
 const LIST_X: f32 = 48.;
 const LIST_W: f32 = 764.;
 const ROW_H: f32 = 60.;
@@ -55,18 +58,14 @@ pub(crate) fn fit(p: &mut Painter, s: &str, w: f32, size: f32) -> String {
     t
 }
 pub(crate) fn boxy(p: &mut Painter, r: Rect, c: Rgba) {
-    p.rect(r, c, 16.);
-    p.border(r, LINE, 1., 16., None);
-}
-/// The sidebar's navigation items, under the title; the sidebar is at the window's left edge.
-pub(crate) fn tab_rects() -> [Rect; 6] {
-    std::array::from_fn(|i| Rect::new(16., 116. + i as f32 * 54., RAIL - 32., 46.))
+    p.rect(r, c, 10.);
+    p.border(r, LINE, 1., 10., None);
 }
 /// Scale and the pages' origin for a window: `(s, content_x, content_y)` in canvas units.
-/// The sidebar runs down the window's left edge; the pages start beside it at the top.
+/// The 1280-wide layout is centred; the bars run the full width.
 pub(crate) fn canvas(w: u32, h: u32) -> (f32, f32, f32) {
-    let s = (w as f32 / (1280. + RAIL)).min(h as f32 / 800.);
-    (s, RAIL, 0.)
+    let s = (w as f32 / 1280.).min(h as f32 / CANVAS_H).max(0.05);
+    (s, ((w as f32 / s - 1280.) / 2.).max(0.), 0.)
 }
 fn readable_mib(mib: usize) -> String {
     format!("{:.0} GB", mib as f64 / 1024.)
@@ -87,7 +86,7 @@ impl AppState {
     fn reduced(&self) -> bool {
         self.cfg.ui.reduce_motion || self.os_reduce || self.smoke
     }
-    fn spring(&mut self, id: u32, start: f32, target: f32, token: SpringToken) -> f32 {
+    pub(crate) fn spring(&mut self, id: u32, start: f32, target: f32, token: SpringToken) -> f32 {
         let now = self.now();
         let reduced = self.reduced();
         let sp = self
@@ -132,52 +131,15 @@ impl AppState {
         );
     }
     pub(crate) fn button(&mut self, p: &mut Painter, id: u32, r: Rect, s: &str, active: bool) {
-        let hot = id == PLAY || id == NEXT;
-        if hot {
-            p.gradient(r, GRAD, 12., 13.)
+        let tone = if id == PLAY || id == NEXT || id == DONE || active {
+            super::kit::Tone::Primary
         } else {
-            p.rect(
-                r,
-                if active {
-                    CYAN
-                } else if self.highlighted(id) {
-                    Rgba::hex(0x36314c)
-                } else {
-                    PANEL
-                },
-                12.,
-            );
-            if !active {
-                p.border(r, LINE, 1., 12., None)
-            }
-        }
-        let size = if id == PLAY { 25. } else { 16. };
-        let t = fit(p, s, r.w - 16., size);
-        p.text_center(
-            &t,
-            r.x + r.w * 0.5 + if id == PLAY { 12. } else { 0. },
-            r.y + r.h * 0.5 + size * 0.35,
-            ty(size),
-            if hot || active { DARK } else { WHITE },
-        );
-        if id == PLAY {
-            p.shape(
-                Rect::new(r.x + r.w * 0.5 - 53., r.y + r.h * 0.5 - 10., 17., 20.),
-                Shape::TriangleRight,
-                DARK,
-            );
-        }
-        if id != 0 {
-            p.hit(id, Part::Button, r);
-            self.mark(p, id, r)
-        }
+            super::kit::Tone::Secondary
+        };
+        self.btn(p, id, r, s, tone);
     }
     fn toggle(&mut self, p: &mut Painter, id: u32, x: f32, y: f32, on: bool) {
-        let t = if on { 24. } else { 0. };
-        let dx = self.spring(1000 + id, t, t, SPRING_TOGGLE);
-        let (track, knob) = if on { (CYAN, BASE) } else { (LINE, WHITE) };
-        p.rect(Rect::new(x, y, 54., 30.), track, 15.);
-        p.rect(Rect::new(x + 4. + dx, y + 4., 22., 22.), knob, 11.)
+        self.switch_draw(p, id, x + 8., y + 3., on);
     }
     /// A three-stop switch (off, game only, everything): a knob slides between the stops,
     /// and each stop can be clicked.
@@ -196,10 +158,9 @@ impl AppState {
             p.hit(PRESENCE_STOP + i as u32, Part::Button, Rect::new(x + step * i as f32, y - 4., step, 38.));
         }
     }
-    pub(crate) fn back(&mut self, p: &mut Painter, x: f32, y: f32, title: &str) {
-        self.button(p, BACK, Rect::new(x + 48., y + 100., 110., 42.), "‹ Back", false);
-        label(p, title, x + 180., y + 131., 26., WHITE);
-    }
+    /// Sub pages name themselves in the sub-tab row now, and their Back button sits there too
+    /// (see `shell::top_bar`), so this only keeps the old call sites.
+    pub(crate) fn back(&mut self, _p: &mut Painter, _x: f32, _y: f32, _title: &str) {}
     fn cards(&mut self, p: &mut Painter, x: f32, y: f32, enabled: bool) {
         let selected = self.selected();
         let recommended = self.recommended();
@@ -241,8 +202,9 @@ impl AppState {
         }
     }
     pub fn paint(&mut self, spec: OutputSpec) -> Result<()> {
+        use super::shell::{BOTTOM_TOP, CONTENT_TOP};
         let (w, h) = (spec.width, spec.height);
-        let (s, x, y) = canvas(w, h);
+        let (s, x, _) = canvas(w, h);
         self.background(w, h);
         self.seq += 1;
         self.animate = false;
@@ -253,49 +215,62 @@ impl AppState {
         let mut p = Painter::new(&mut packet, &mut text);
         p.s = s;
         p.begin_slot(SLOT_MIDDLE);
+        let (fw, fh) = (w as f32 / s, h as f32 / s);
+        p.rect(Rect::new(0., 0., fw, fh), BASE, 0.);
         if self.splash.is_some() {
-            self.paint_splash(&mut p, w as f32 / s, h as f32 / s);
+            self.paint_splash(&mut p, fw, fh);
         }
         // Not `else`: when the splash exit ends during this frame the page is painted at once,
         // so no blank frame is shown and no extra redraw is needed.
         if self.splash.is_none() {
-            if self.page != Page::Home {
-                p.rect(
-                    Rect::new(0., 0., w as f32 / s, h as f32 / s),
-                    BASE.with_alpha(if matches!(self.page, Page::Setup(_)) {
-                        155
-                    } else {
-                        251
-                    }),
-                    0.,
-                );
-            }
-            let slide = self.spring(900, 19., 0., SPRING_PAGE);
+            // Pages ease in: a short slide up as they appear.
+            let slide = self.spring(900, 14., 0., SPRING_PAGE);
             if let Page::Setup(n) = self.page {
-                // First-run setup has no sidebar: centred in the window.
-                let sx = (w as f32 / s - 1280.) / 2.;
-                let sy = (h as f32 / s - 800.) / 2.;
-                self.setup(&mut p, sx + slide, sy, n)
+                let sx = (fw - 1280.) / 2.;
+                let sy = (fh - 800.) / 2.;
+                self.setup(&mut p, sx, sy + slide, n)
             } else {
-                self.rail(&mut p, h as f32 / s);
-                // The inner pages were laid out under a top bar the sidebar replaced: start them
-                // at the top, level with the sidebar's title.
-                let py = y - PAGE_LIFT;
+                let area = Rect::new(0., CONTENT_TOP, fw, BOTTOM_TOP - CONTENT_TOP);
+                p.push_clip(area);
+                let lifted = -PAGE_LIFT + slide;
+                let old = OLD_TOP + slide;
                 match self.page {
-                    Page::Home => self.home(&mut p, x + slide, y),
-                    Page::Graphics | Page::Display | Page::Controls | Page::Audio | Page::Overlay => {
-                        self.list(&mut p, x + slide, py)
+                    Page::Home => self.home(&mut p, x, slide),
+                    Page::Graphics
+                    | Page::Display
+                    | Page::Hdr
+                    | Page::Controls
+                    | Page::Audio
+                    | Page::Overlay => self.list(&mut p, x, lifted),
+                    Page::Tools => self.tools(&mut p, x, lifted),
+                    Page::Hotkeys => self.hotkeys(&mut p, x, old),
+                    Page::Changelog => self.changelog(&mut p, x, old),
+                    Page::Shader => self.shader(&mut p, x, old),
+                    Page::Saves => self.saves(&mut p, x, old),
+                    Page::Snapshots => self.history(&mut p, x, old),
+                    Page::Performance => self.performance(&mut p, x, old),
+                    Page::Mods => {
+                        let sub = self.sub;
+                        let a = super::shell::content(x);
+                        self.mods_page(&mut p, sub, Rect::new(a.x, a.y + slide, a.w, a.h))
                     }
-                    Page::Tools => self.tools(&mut p, x + slide, py),
-                    Page::Hotkeys => self.hotkeys(&mut p, x + slide, y),
-                    Page::Changelog => self.changelog(&mut p, x + slide, y),
-                    Page::Shader => self.shader(&mut p, x + slide, py),
-                    Page::Saves => self.saves(&mut p, x + slide, py),
-                    Page::Snapshots => self.history(&mut p, x + slide, py),
-                    Page::Performance => self.performance(&mut p, x + slide, py),
-                    Page::Launching => self.launching_view(&mut p, x, y),
-                    Page::Crash => self.crash_view(&mut p, x + slide, y),
+                    Page::System => {
+                        let sub = self.sub;
+                        let a = super::shell::content(x);
+                        self.system_page(&mut p, sub, Rect::new(a.x, a.y + slide, a.w, a.h))
+                    }
+                    Page::Launching => self.launching_view(&mut p, x, OLD_TOP),
+                    Page::Crash => self.crash_view(&mut p, x, old),
                     Page::Setup(_) => {}
+                }
+                p.pop_clip();
+                self.top_bar(&mut p, x, fw);
+                self.bottom_bar(&mut p, x, fw, fh);
+                if self.page.tab() == Some(1) {
+                    self.search_results(&mut p, x);
+                }
+                if self.external && self.page != Page::Home {
+                    self.external_strip(&mut p, x);
                 }
             }
             if let Some(error) = self.save_error.clone()
@@ -304,39 +279,33 @@ impl AppState {
                 let top = if matches!(self.page, Page::Setup(_)) {
                     24.
                 } else {
-                    81.
+                    CONTENT_TOP + 6.
                 };
                 let error = fit(&mut p, &error, 1186., 17.);
-                p.rect(Rect::new(x + 35., y + top, 1210., 30.), ALERT, 6.);
-                p.text_center(&error, x + 640., y + top + 21., ty(17.), PINK);
+                p.rect(Rect::new(x + 35., top, 1210., 30.), ALERT, 6.);
+                p.text_center(&error, x + 640., top + 21., ty(17.), PINK);
             }
             if self.now() >= self.until {
                 self.until = 0.;
             }
-            if self.until > 0. || self.task.is_some() {
-                let off = self.spring(901, 45., 0., SPRING_TOAST);
-                let r = Rect::new(x + 350., y + 732. + off, 580., 54.);
-                boxy(&mut p, r, Rgba::hex(0x193846));
-                let msg = if let Some(t) = &self.task {
-                    let n = t.progress.load(Ordering::Relaxed);
-                    if n == 0 {
-                        format!("{}…", t.label)
-                    } else {
-                        format!("{} · {n}", t.label)
-                    }
-                } else {
-                    self.message.clone()
-                };
-                let undo = self.undo.is_some() && self.task.is_none();
-                let t = fit(&mut p, &msg, if undo { 435. } else { 540. }, 16.);
-                label(&mut p, &t, r.x + 17., r.y + 33., 16., WHITE);
+            if self.until > 0. && self.task.is_none() {
+                let off = self.spring(901, 30., 0., SPRING_TOAST);
+                let r = Rect::new(x + 350., BOTTOM_TOP - 70. + off, 580., 52.);
+                p.rect(Rect::new(r.x, r.y + 4., r.w, r.h), BASE.alpha(0.6), 10.);
+                p.rect(r, Rgba::hex(0x232c4a), 10.);
+                p.border(r, LINE, 1., 10., None);
+                p.rect(Rect::new(r.x + 16., r.y + 22., 8., 8.), CYAN, 4.);
+                let undo = self.undo.is_some();
+                let t = fit(&mut p, &self.message.clone(), if undo { 420. } else { 530. }, 15.);
+                p.text(&t, r.x + 36., r.y + 32., super::kit::bold(15.), WHITE, false);
                 if undo {
-                    self.button(
+                    self.btn_on(
                         &mut p,
                         UNDO,
-                        Rect::new(r.right() - 108., r.y + 8., 98., 38.),
+                        Rect::new(r.right() - 108., r.y + 8., 98., 36.),
                         "Undo",
-                        true,
+                        super::kit::Tone::Primary,
+                        super::kit::SURFACE_HI,
                     )
                 }
             }
@@ -353,91 +322,31 @@ impl AppState {
             .map_err(|e| anyhow::anyhow!("Packet {e:?}"))?;
         Ok(())
     }
-    /// The sidebar, pinned to the window's left edge: the title in the top-left corner, the
-    /// pages under it, the version in the bottom-left corner.
-    fn rail(&mut self, p: &mut Painter, full_h: f32) {
-        p.rect(Rect::new(0., 0., RAIL, full_h), BASE.with_alpha(246), 0.);
-        p.rect(Rect::new(RAIL - 1., 0., 1., full_h), LINE, 0.);
-        label(p, "HUATWENI'S", 24., 46., 21., WHITE);
-        label(p, "LAUNCHER", 24., 70., 13., PINK);
-        p.gradient(Rect::new(24., 82., 64., 3.), GRAD, 0., 2.);
+    fn external_strip(&mut self, p: &mut Painter, x: f32) {
+        let r = Rect::new(x + 35., super::shell::CONTENT_TOP + 6., 1210., 36.);
+        p.rect(r, ALERT, 8.);
         label(
             p,
-            &format!("v{} · GTA VI", super::changelog::VERSION.replace('-', " ")),
-            24.,
-            full_h - 24.,
-            12.,
-            SUB.alpha(0.6),
+            "lmb.toml changed outside the launcher",
+            r.x + 16.,
+            r.y + 25.,
+            16.,
+            PINK,
         );
-        if matches!(self.page, Page::Launching | Page::Crash) {
-            return;
-        }
-        // The changelog sits right above the version, in the bottom-left corner.
-        {
-            let id = super::changelog::CHANGELOG;
-            let r = Rect::new(16., full_h - 92., RAIL - 32., 42.);
-            let on = self.page == Page::Changelog;
-            if on {
-                p.rect(r, CYAN, 12.);
-            } else if self.highlighted(id) {
-                p.rect(r, PANEL, 12.);
-            } else {
-                p.border(r, LINE, 1., 12., None);
-            }
-            p.rect(
-                Rect::new(r.x + 16., r.y + 17., 8., 8.),
-                if on { DARK } else { AMBER },
-                4.,
-            );
-            label(p, "Changelog", r.x + 38., r.y + 28., 16., if on { DARK } else { WHITE });
-            p.hit(id, Part::Button, r);
-            self.mark(p, id, r);
-        }
-        let current = self.page.tab();
-        for (i, (t, r)) in TABS.iter().zip(tab_rects()).enumerate() {
-            let id = NAV + i as u32;
-            let on = current == Some(i);
-            if on {
-                p.rect(r, CYAN, 12.);
-            } else if self.highlighted(id) {
-                p.rect(r, PANEL, 12.);
-            }
-            p.rect(
-                Rect::new(r.x + 16., r.y + 19., 8., 8.),
-                if on { DARK } else { LINE },
-                4.,
-            );
-            label(p, t, r.x + 38., r.y + 30., 16., if on { DARK } else { WHITE });
-            p.hit(id, Part::Button, r);
-            self.mark(p, id, r);
-        }
-        if self.external && self.page != Page::Home {
-            let (x, y) = (RAIL, 0.);
-            let r = Rect::new(x + 35., y + 82., 1210., 36.);
-            p.rect(r, ALERT, 8.);
-            label(
-                p,
-                "lmb.toml changed outside the launcher",
-                r.x + 16.,
-                r.y + 25.,
-                16.,
-                PINK,
-            );
-            self.button(
-                p,
-                EXT_RELOAD,
-                Rect::new(r.right() - 262., r.y + 3., 120., 30.),
-                "Reload",
-                false,
-            );
-            self.button(
-                p,
-                EXT_KEEP,
-                Rect::new(r.right() - 134., r.y + 3., 130., 30.),
-                "Keep mine",
-                false,
-            );
-        }
+        self.button(
+            p,
+            EXT_RELOAD,
+            Rect::new(r.right() - 262., r.y + 3., 120., 30.),
+            "Reload",
+            false,
+        );
+        self.button(
+            p,
+            EXT_KEEP,
+            Rect::new(r.right() - 134., r.y + 3., 130., 30.),
+            "Keep mine",
+            false,
+        );
     }
     fn banner_strip(&mut self, p: &mut Painter, r: Rect, b: &Banner) {
         p.rect(r, if b.alert { ALERT } else { Rgba::hex(0x173040) }, 10.);
@@ -487,7 +396,7 @@ impl AppState {
         format!("{name}{custom}")
     }
     /// What the current settings do, as short chips under the play button.
-    fn spec_chips(&self) -> Vec<String> {
+    pub(crate) fn spec_chips(&self) -> Vec<String> {
         let g = &self.cfg.graphics;
         let mut out = Vec::new();
         if !g.upscaler.is_empty() && g.upscaler != "off" {
@@ -505,46 +414,10 @@ impl AppState {
         }
         out
     }
-    /// Home: a 2 x 2 grid (48 px margins, a 40 px gutter, 16 px between rows).
-    /// Top: the play card beside the quality presets (notices above them).
-    /// Bottom: the PC's health beside the library (game folder, Steam, cleanup).
-    fn home(&mut self, p: &mut Painter, x: f32, y: f32) {
-        const TOP: f32 = 48.;
-        const ROW1_H: f32 = 428.;
-        const BOTTOM: f32 = 752.;
-        const LEFT_X: f32 = 48.;
-        const LEFT_W: f32 = 564.;
-        const RIGHT_X: f32 = 652.;
-        const RIGHT_W: f32 = 580.;
-        const GAP: f32 = 16.;
-        let row2 = y + TOP + ROW1_H + GAP;
-
-        // Play card.
-        let card = Rect::new(x + LEFT_X, y + TOP, LEFT_W, ROW1_H);
-        boxy(p, card, PANEL.with_alpha(228));
-        let cx = card.x + 32.;
-        let inner = card.w - 64.;
-        label(p, "READY TO EXPLORE LEONIDA", cx, card.y + 54., 13., AMBER);
-        label(p, "Grand Theft", cx - 2., card.y + 120., 50., WHITE);
-        label(p, "Auto VI", cx - 2., card.y + 180., 58., PINK);
-        self.button(p, PLAY, Rect::new(cx, card.y + 214., inner, 84.), "PLAY", false);
-        let sub = fit(p, &self.subtitle(), inner, 17.);
-        label(p, &sub, cx, card.y + 336., 17., WHITE);
-        let mut left = cx;
-        for chip in self.spec_chips() {
-            let cw = p.measure(&chip, ty(14.), false) + 28.;
-            if left + cw > cx + inner {
-                break;
-            }
-            let r = Rect::new(left, card.y + 360., cw, 32.);
-            p.rect(r, BASE.with_alpha(200), 16.);
-            p.border(r, CYAN.alpha(0.45), 1., 16., None);
-            p.text_center(&chip, r.x + cw * 0.5, r.y + 22., ty(14.), CYAN);
-            left += cw + 8.;
-        }
-
-        // Notices, then the presets, in the top row's right half.
-        let mut top = y + TOP;
+    /// HOME: notices on top, then the quality presets (gui/presets.rs).
+    fn home(&mut self, p: &mut Painter, x: f32, slide: f32) {
+        let a = super::shell::content(x);
+        let mut top = a.y + slide;
         let mut slots = 0.;
         for b in self.banners() {
             let rows = if b.buttons.iter().any(|(id, _)| *id == UPDATE_DISMISS) {
@@ -552,21 +425,16 @@ impl AppState {
             } else {
                 1.
             };
-            if slots + rows > 3. {
+            if slots + rows > 2. {
                 break;
             }
             let h = 38. + (rows - 1.) * 24.;
-            self.banner_strip(p, Rect::new(x + RIGHT_X, top, RIGHT_W, h), &b);
+            self.banner_strip(p, Rect::new(a.x, top, a.w, h), &b);
             top += h + 8.;
             slots += rows;
         }
-        let enabled = self.writable();
-        let presets = Rect::new(x + RIGHT_X, top, RIGHT_W, y + TOP + ROW1_H - top);
-        self.preset_list(p, presets, enabled);
-
-        // Bottom row.
-        self.health_panel(p, Rect::new(x + LEFT_X, row2, LEFT_W, y + BOTTOM - row2));
-        self.library(p, Rect::new(x + RIGHT_X, row2, RIGHT_W, y + BOTTOM - row2));
+        let area = Rect::new(a.x, top, a.w, a.bottom() - top);
+        self.presets_page(p, 0, area);
     }
     /// Where the game lives and how it's started: one line each, its button on the right.
     fn library(&mut self, p: &mut Painter, r: Rect) {
@@ -909,24 +777,13 @@ impl AppState {
     }
     fn item_height(item: Item) -> f32 {
         match item {
+            Item::Themes => theme_picker::grid_height(),
             Item::Head(_) => HEAD_H,
             Item::Row(_) => ROW_STRIDE,
             Item::Warp => WARP_H,
         }
     }
     fn list(&mut self, p: &mut Painter, x: f32, y: f32) {
-        let title = match self.page {
-            Page::Graphics => "Graphics",
-            Page::Display => "Display & HDR",
-            Page::Controls => "Controller & options",
-            Page::Audio => "Audio",
-            _ => "Overlay & UI",
-        };
-        if matches!(self.page, Page::Overlay | Page::Controls) {
-            self.back(p, x, y, title);
-        } else {
-            label(p, title, x + LIST_X, y + 140., 30., WHITE);
-        }
         let items = self.items();
         let total: f32 = items.iter().map(|i| Self::item_height(*i)).sum();
         let view = LIST_BOTTOM - LIST_TOP;
@@ -936,6 +793,7 @@ impl AppState {
             for item in &items {
                 let hh = Self::item_height(*item);
                 let id = match item {
+                    Item::Themes => 0,
                     Item::Row(i) => ROW + *i as u32,
                     Item::Head(Section::Advanced) => ADV_TOGGLE,
                     Item::Warp => WARP_FG_OFF,
@@ -962,6 +820,7 @@ impl AppState {
             let hh = Self::item_height(item);
             if top + hh >= y + LIST_TOP && top <= y + LIST_BOTTOM {
                 match item {
+                    Item::Themes => self.theme_grid(p, x + LIST_X, top, LIST_W),
                     Item::Head(section) => self.section_head(p, x, top, section),
                     Item::Row(i) => self.row(p, x, top, i),
                     Item::Warp => self.warp(p, x, top),
@@ -974,48 +833,40 @@ impl AppState {
             let bar = view * view / (view + self.scroll_max);
             let at = (view - bar) * (sc / self.scroll_max).clamp(0., 1.);
             p.rect(
-                Rect::new(x + LIST_X + LIST_W + 10., y + LIST_TOP + at, 4., bar),
-                LINE,
-                2.,
+                Rect::new(x + LIST_X + LIST_W + 12., y + LIST_TOP + at, 3., bar),
+                SUB.alpha(0.35),
+                1.5,
             );
         }
         self.side(p, x, y);
     }
     fn section_head(&mut self, p: &mut Painter, x: f32, top: f32, section: Section) {
+        use super::kit::bold;
         if section != Section::Advanced {
-            label(p, section.title(), x + LIST_X + 4., top + 30., 17., PINK);
+            p.text(section.title(), x + LIST_X + 16., top + 32., bold(17.), WHITE, false);
             return;
         }
         let r = Rect::new(x + LIST_X, top + 4., LIST_W, HEAD_H - 8.);
-        p.rect(r, PANEL.with_alpha(200), 10.);
-        let (w, h, shape) = if self.advanced {
-            (12., 8., Shape::TriangleDown)
+        let h = self.hover_t(ADV_TOGGLE);
+        p.rect(r, WHITE.alpha(0.03 + 0.04 * h), 8.);
+        let turn = self.spring(0x4700_0010, if self.advanced { 1. } else { 0. }, if self.advanced { 1. } else { 0. }, SPRING_SNAP);
+        let (w, hh, shape) = if turn > 0.5 {
+            (11., 7., Shape::TriangleDown)
         } else {
-            (8., 12., Shape::TriangleRight)
+            (7., 11., Shape::TriangleRight)
         };
-        p.shape(
-            Rect::new(r.x + 20. - w * 0.5, r.y + 18. - h * 0.5, w, h),
-            shape,
-            PINK,
-        );
-        label(
-            p,
-            section.title(),
-            r.x + 34.,
-            r.y + 25.,
-            17.,
-            PINK,
-        );
+        p.shape(Rect::new(r.x + 20. - w * 0.5, r.y + 18. - hh * 0.5, w, hh), shape, SUB);
+        p.text(section.title(), r.x + 36., r.y + 24., bold(16.), WHITE, false);
         let n = self.advanced_changes();
         if n > 0 {
             let badge = format!("{n} changed");
-            let bw = p.measure(&badge, ty(13.), false) + 20.;
-            let br = Rect::new(r.right() - bw - 12., r.y + 6., bw, 24.);
-            p.rect(br, AMBER.alpha(0.22), 12.);
-            p.text_center(&badge, br.x + bw * 0.5, br.y + 17., ty(13.), AMBER);
+            let bw = p.measure(&badge, bold(12.5), false) + 20.;
+            let br = Rect::new(r.right() - bw - 12., r.y + 7., bw, 22.);
+            p.rect(br, AMBER.alpha(0.18), 11.);
+            p.text_center(&badge, br.x + bw * 0.5, br.y + 16., bold(12.5), AMBER);
         }
         p.hit(ADV_TOGGLE, Part::Button, r);
-        self.mark(p, ADV_TOGGLE, r);
+        self.ring(p, ADV_TOGGLE, r);
     }
     fn warp(&mut self, p: &mut Painter, x: f32, top: f32) {
         let r = Rect::new(x + LIST_X, top + 4., LIST_W, WARP_H - 10.);
@@ -1048,23 +899,29 @@ impl AppState {
         );
     }
     fn row(&mut self, p: &mut Painter, x: f32, top: f32, i: usize) {
+        use super::kit::{bold, clip_text, tok, Size};
         let row = ROWS[i];
         let id = ROW + i as u32;
         let r = Rect::new(x + LIST_X, top, LIST_W, ROW_H);
         let enabled = self.enabled(i);
         let a = if enabled { 1. } else { 0.42 };
-        p.rect(
-            r,
-            PANEL.with_alpha(if self.highlighted(id) { 255 } else { 220 }),
-            12.,
-        );
-        let t = fit(p, row.title, 380., 17.);
-        label(p, &t, r.x + 18., r.y + 37., 17., WHITE.alpha(a));
+        let h = self.hover_t(id);
+        if h > 0.01 {
+            p.rect(r, WHITE.alpha(0.035 * h), 8.);
+        }
+        let changed = self.row_changed(i);
+        let t = clip_text(p, row.title, 400., bold(15.5));
+        p.text(&t, r.x + 16., r.y + 36., bold(15.5), WHITE.alpha(a), false);
+        if changed {
+            let tw = p.measure(&t, bold(15.5), false);
+            p.rect(Rect::new(r.x + 26. + tw, r.y + 28., 6., 6.), WHITE.alpha(0.85 * a), 3.);
+        }
+        let control = Rect::new(r.right() - 276., r.y + 10., 260., 40.);
         if !enabled {
             p.hit(id, Part::Label, r);
-            self.mark(p, id, r);
-            let v = fit(p, &self.value_label(i), 300., 16.);
-            p.text_right(&v, r.right() - 20., r.y + 37., ty(16.), SUB.alpha(a), false);
+            self.ring(p, id, r);
+            let v = clip_text(p, &self.value_label(i), 250., bold(14.5));
+            p.text_right(&v, r.right() - 20., r.y + 36., bold(14.5), SUB.alpha(a), false);
             return;
         }
         let typing = self
@@ -1076,30 +933,17 @@ impl AppState {
             Kind::Toggle => {
                 let on = (row.get)(&self.cfg) == "on";
                 p.hit(id, Part::Toggle, r);
-                self.toggle(p, id, r.right() - 74., r.y + 15., on);
+                self.switch_draw(p, id, r.right() - 62., r.y + 18., on);
             }
             Kind::Slider { min, max, .. } => {
                 let raw = (row.get)(&self.cfg);
                 let v = raw.parse::<i32>().unwrap_or(min);
-                let track = Rect::new(r.right() - 330., r.y + 27., 200., 6.);
+                let track = Rect::new(r.right() - 300., r.y + 24., 190., 12.);
                 let f = ((v - min) as f32 / (max - min).max(1) as f32).clamp(0., 1.);
                 p.hit(id, Part::Row, r);
-                p.rect(track, LINE, 3.);
-                p.rect(Rect::new(track.x, track.y, track.w * f, 6.), CYAN, 3.);
-                p.rect(
-                    Rect::new(track.x + track.w * f - 9., r.y + 21., 18., 18.),
-                    WHITE,
-                    9.,
-                );
-                p.hit(id, Part::SliderTrack, track);
-                p.text_right(
-                    &row.label(&raw),
-                    r.right() - 20.,
-                    r.y + 37.,
-                    ty(16.),
-                    WHITE,
-                    true,
-                );
+                let shown = row.label(&raw);
+                self.slider(p, 0, track, f, &shown);
+                p.hit(id, Part::SliderTrack, track.inset(0., -6.));
             }
             Kind::Text => {
                 let shown = match &typing {
@@ -1109,17 +953,11 @@ impl AppState {
                         if v.is_empty() { "None".into() } else { v }
                     }
                 };
-                let field = Rect::new(r.right() - 340., r.y + 10., 320., 40.);
-                p.rect(field, BASE, 8.);
-                p.border(
-                    field,
-                    if typing.is_some() { CYAN } else { LINE },
-                    1.,
-                    8.,
-                    None,
-                );
-                let v = fit(p, &shown, 296., 15.);
-                label(p, &v, field.x + 12., field.y + 27., 15., WHITE);
+                let field = Rect::new(r.right() - 336., r.y + 10., 320., 40.);
+                p.rect(field, BASE, 6.);
+                p.border(field, if typing.is_some() { WHITE } else { LINE }, 1., 6., None);
+                let v = clip_text(p, &shown, 296., tok(Size::Body));
+                p.text(&v, field.x + 12., field.y + 26., tok(Size::Body), WHITE, false);
                 p.hit(id, Part::Row, r);
                 p.hit(id, Part::Value, field);
             }
@@ -1129,23 +967,26 @@ impl AppState {
                     None => self.value_label(i),
                 };
                 p.hit(id, Part::Row, r);
-                let left = Rect::new(r.right() - 330., r.y + 10., 40., 40.);
-                let right = Rect::new(r.right() - 56., r.y + 10., 40., 40.);
-                p.shape(left.inset(13., 12.), Shape::TriangleLeft, SUB);
-                p.shape(right.inset(13., 12.), Shape::TriangleRight, SUB);
-                let v = fit(p, &shown, 220., 16.);
-                p.text_center(
-                    &v,
-                    r.right() - 173.,
-                    r.y + 37.,
-                    ty(16.),
-                    if typing.is_some() { CYAN } else { WHITE },
-                );
+                let choices = self.choices(i);
+                let current = (row.get)(&self.cfg);
+                let idx = choices.iter().position(|(k, _)| *k == current).unwrap_or(0);
+                let count = if matches!(row.kind, Kind::FrameRate) { 1 } else { choices.len() };
+                self.stepper(p, 0, control, &shown, idx, count);
+                let left = Rect::new(control.x, control.y, control.w * 0.5, control.h);
+                let right = Rect::new(control.x + control.w * 0.5, control.y, control.w * 0.5, control.h);
                 p.hit(id, Part::StepLeft, left);
                 p.hit(id, Part::StepRight, right);
             }
         }
-        self.mark(p, id, r);
+        self.ring(p, id, r);
+    }
+    /// Whether a row differs from what the active preset (or the defaults) would set.
+    fn row_changed(&self, i: usize) -> bool {
+        let mut base = LmbConfig::default();
+        if let Some(k) = self.selected() {
+            let _ = base.apply_profile(PRESETS[k].0);
+        }
+        (ROWS[i].get)(&self.cfg) != (ROWS[i].get)(&base)
     }
     fn side(&mut self, p: &mut Painter, x: f32, y: f32) {
         let focus = if self.mode == InputMode::Pointer {
@@ -1153,8 +994,8 @@ impl AppState {
         } else {
             self.focus
         };
-        let r = Rect::new(x + SIDE_X, y + LIST_TOP + 22., SIDE_W, 240.);
-        boxy(p, r, PANEL.with_alpha(235));
+        let r = Rect::new(x + SIDE_X, y + LIST_TOP + 10., SIDE_W, 240.);
+        boxy(p, r, PANEL);
         let row = (ROW..TITLE)
             .contains(&focus)
             .then(|| (focus - ROW) as usize)
@@ -1311,9 +1152,13 @@ impl AppState {
             ),
             (HISTORY, "Snapshots", "Restore earlier settings".into()),
             (
-                OVERLAY_PAGE,
-                "Overlay & UI",
-                "Performance overlay, HUD, updates".into(),
+                GAME,
+                "Game folder",
+                self.game
+                    .as_ref()
+                    .and_then(|g| g.parent())
+                    .map(|d| d.display().to_string())
+                    .unwrap_or_else(|| "Choose where the game is".into()),
             ),
             (STEAM, "Add to Steam", steam),
             (
@@ -1375,6 +1220,10 @@ impl AppState {
                 self.steam.len()
             );
             self.button(p, ACCOUNT, Rect::new(x + 48., below, 300., 44.), &name, false);
+        } else if let Some(clean) = self.cleanup.label(true) {
+            let armed = self.cleanup.armed();
+            let (id, text) = if armed { (CONFIRM_CLEAN, "Click again to confirm".to_string()) } else { (CLEAN, clean) };
+            self.button(p, id, Rect::new(x + 48., below, 380., 44.), &text, armed);
         }
         self.consent(p, Rect::new(x + 446., below, 382., 46.));
         let check = match &self.update {

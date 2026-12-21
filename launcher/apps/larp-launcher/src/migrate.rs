@@ -228,7 +228,12 @@ pub(crate) fn migrate_if_needed_locked(
 }
 
 fn existing_config(root: &Path) -> Result<(LmbConfig, MigrationReport)> {
-    let cfg = store::load_lmb(root)?;
+    let mut cfg = store::load_lmb(root)?;
+    // v2.0: the personal presets are no longer built in. An existing config keeps every value;
+    // only the label changes, so no preset claims the settings.
+    if matches!(cfg.meta.profile.trim().to_ascii_lowercase().as_str(), "huatweni" | "for-my-love" | "console-like") {
+        cfg.meta.profile = "custom".into();
+    }
     let mut report = MigrationReport::default();
     if cfg.graphics.tree_tessellation_enabled {
         report.tree_tess_carryover = true;

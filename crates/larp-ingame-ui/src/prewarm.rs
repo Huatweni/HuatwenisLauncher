@@ -15,23 +15,20 @@ pub const FILL_GLIDE_S: f64 = 0.85;
 /// The last stretch to 100% is quicker so the screen does not linger.
 const FILL_FINISH_S: f64 = 0.35;
 const PULSE_S: f64 = 1.4;
-const SHEEN_S: f64 = 1.8;
 const WARM: &str = "0123456789,/% ";
 
 /// Set in Montserrat ([`Painter::set_display_font`]).
 pub const HEADING: TypeToken = TypeToken { size: 26.0, line: 32.0, semibold: true };
 pub const PERCENT: TypeToken = TypeToken { size: 14.0, line: 18.0, semibold: true };
-pub const COUNT: TypeToken = TypeToken { size: 14.0, line: 18.0, semibold: false };
 pub const PILL_TEXT: TypeToken = TypeToken { size: 12.0, line: 16.0, semibold: true };
 
 pub const BAR_W: f32 = 540.0;
 pub const BAR_H: f32 = 6.0;
 pub const BAR_RADIUS: f32 = 3.0;
 pub const SIDE_MARGIN: f32 = 48.0;
-pub const HEADING_GAP: f32 = 22.0;
+pub const HEADING_GAP: f32 = 46.0;
 pub const READOUT_GAP: f32 = 14.0;
-/// Huatweni 1.6: near the top of the screen, clear of the title screen's logo and prompts.
-pub const BAR_CENTER_Y: f32 = 0.11;
+pub const BAR_CENTER_Y: f32 = 0.5;
 
 pub const HEADING_INK: Rgba = Rgba::hex(0xFFFFFF).with_alpha(245);
 pub const SHADOW: Rgba = Rgba::hex(0x000000).with_alpha(71);
@@ -41,19 +38,9 @@ pub const TRACK_EDGE: Rgba = Rgba::hex(0xFFFFFF).with_alpha(30);
 pub const FILL: Rgba = Rgba::hex(0x5EF0E2);
 pub const FILL_MID: Rgba = Rgba::hex(0xA9E4EC);
 pub const FILL_END: Rgba = Rgba::hex(0xFFB3CF);
-pub const GLOW: Rgba = Rgba::hex(0x5EF0E2).with_alpha(18);
-pub const SHEEN: Rgba = Rgba::hex(0xFFFFFF).with_alpha(120);
 pub const PERCENT_INK: Rgba = Rgba::hex(0xFFFFFF).with_alpha(230);
 pub const COUNT_INK: Rgba = Rgba::hex(0xFFFFFF).with_alpha(173);
 pub const PULSE: Rgba = Rgba::hex(0xFFFFFF).with_alpha(200);
-/// The light at the bar's leading edge: a bloom and rays turning slowly around it.
-const RAYS: usize = 12;
-const RAY_TURN_S: f64 = 14.0;
-const RAY: Rgba = Rgba::hex(0xBFF7F1);
-const BLOOM: Rgba = Rgba::hex(0x7FF5E8);
-/// Sparks that run along the filled bar toward its edge.
-const SPARKS: usize = 7;
-const SPARK_S: f64 = 1.6;
 pub const PILL_PLATE: Rgba = Rgba::hex(0x101318).with_alpha(252);
 
 pub const PILL_TOP: f32 = 6.0;
@@ -267,7 +254,8 @@ impl Prewarm {
         if fresh || instant || restarted {
             self.snap_fill(target, t);
         } else if target > self.fill_to {
-            self.glide_fill(target, t, FILL_GLIDE_S);
+            // Reach the endpoint before even an immediate fade-out completes.
+            self.glide_fill(target, t, if target == 1.0 { FADE_S * 0.4 } else { FILL_GLIDE_S });
         } else if target < self.fill_to {
             // A grown total: follow the real fraction down, quickly and smoothly,
             // so the bar never shows more done than is done.
@@ -316,14 +304,6 @@ fn pulse(v: &PrewarmView, bar: Rect) -> Rect {
 }
 
 fn track_and_fill(p: &mut Painter, v: &PrewarmView, bar: Rect, radius: f32) {
-    track_and_fill_with(p, v, bar, radius, false);
-}
-
-/// The bar: track, filled gradient and its sheen; with `light`, the bloom, rays and sparks
-/// of the boot screen around it.
-fn track_and_fill_with(p: &mut Painter, v: &PrewarmView, bar: Rect, radius: f32, light: bool) {
-    let g = bar.h * 0.5;
-    p.rect(Rect::new(bar.x - g, bar.y - g, bar.w + 2.0 * g, bar.h + 2.0 * g), GLOW, radius + g);
     p.rect(bar, TRACK, radius);
     p.border(bar, TRACK_EDGE, 1.0, radius, None);
     if v.of == 0 {
@@ -333,81 +313,47 @@ fn track_and_fill_with(p: &mut Painter, v: &PrewarmView, bar: Rect, radius: f32,
         p.pop_clip();
         return;
     }
-    let w = (bar.w * v.fill.clamp(0.0, 1.0)).max(0.0);
-    if w <= 0.5 {
-        return;
-    }
-    let filled = Rect::new(bar.x, bar.y, w.max(bar.h), bar.h);
-    if light {
-        // A breathing glow under what is done.
-        let breath = if v.reduce_motion { 0.5 } else { 0.5 + 0.5 * (v.t * 2.2).sin() as f32 };
-        let gh = bar.h * (0.9 + 0.5 * breath);
-        let glow = FILL.with_alpha((8.0 + 12.0 * breath) as u8);
-        p.rect(Rect::new(filled.x - gh * 0.5, filled.y - gh, filled.w + gh, filled.h + 2.0 * gh), glow, radius + gh);
-    }
-    // The gradient spans the whole bar and is revealed by the fill, so the
-    // colour under any point stays put while the bar grows.
-    p.push_clip(filled);
-    p.gradient(bar, [FILL, FILL_MID, FILL_END], 90.0, radius);
-    if !v.reduce_motion {
-        let sw = (bar.w * 0.18).max(24.0);
-        let phase = ((v.t / SHEEN_S).fract()) as f32;
-        let sx = filled.x - sw + (filled.w + sw) * phase;
-        let clear = SHEEN.with_alpha(0);
-        p.gradient(Rect::new(sx, bar.y, sw, bar.h), [clear, SHEEN, clear], 90.0, radius);
-    }
-    p.pop_clip();
-    if light {
-        sparks(p, v, filled);
-        light_at(p, v, filled.right(), bar.y + bar.h * 0.5, 1.0);
+    if v.fill > 0.0 {
+        p.rect(Rect::new(bar.x, bar.y, bar.w*v.fill, bar.h), FILL, radius);
     }
 }
 
-/// A bloom and slowly turning rays of light at (`cx`, `cy`), `strength` 0..1.
-fn light_at(p: &mut Painter, v: &PrewarmView, cx: f32, cy: f32, strength: f32) {
-    let t = if v.reduce_motion { 0.0 } else { v.t };
-    // Bloom: soft discs, wide and faint to small and bright.
-    for (size, alpha) in [(96.0f32, 4.0f32), (64.0, 7.0), (40.0, 14.0), (22.0, 34.0), (10.0, 120.0)] {
-        let a = (alpha * strength) as u8;
-        p.rect(Rect::new(cx - size * 0.5, cy - size * 0.5, size, size), BLOOM.with_alpha(a), size * 0.5);
+fn cat(p: &mut Painter, v: &PrewarmView, bar: Rect) {
+    let x = bar.x + bar.w * v.fill;
+    let phase = if v.reduce_motion || v.fill >= 1.0 {0.0} else {(v.t * 17.0) as f32};
+    let y = bar.y - 11.0 - 3.0*phase.sin().abs();
+    let mut draw = |dx,dy,w,h,c| p.rect(Rect::new(x+dx,y+dy,w,h),c,2.0);
+    let coat = HEADING_INK;
+    for i in 0..15 {
+        let t = i as f32;
+        draw(-10.0-t, -3.0-t*0.52+(phase-t*0.3).sin()*t*0.24,4.0,4.0,coat);
     }
-    p.rect(Rect::new(cx - 3.0, cy - 3.0, 6.0, 6.0), Rgba::hex(0xFFFFFF).with_alpha((235.0 * strength) as u8), 3.0);
-    // Rays: each its own length and brightness, both breathing, the fan turning.
-    let turn = (t / RAY_TURN_S * core::f64::consts::TAU) as f32;
-    for i in 0..RAYS {
-        let k = i as f32;
-        let angle = turn + k * (core::f32::consts::TAU / RAYS as f32) + 0.21 * (k * 2.3).sin();
-        let beat = 0.5 + 0.5 * ((t * 1.7) as f32 + k * 1.31).sin();
-        let len = (46.0 + 18.0 * (k * 1.9).cos().abs() + 70.0 * beat) * strength;
-        let (s, c) = angle.sin_cos();
-        let from = [cx + c * 7.0, cy + s * 7.0];
-        let to = [cx + c * len, cy + s * len * 0.42];
-        let a = ((14.0 + 34.0 * beat) * strength) as u8;
-        p.segment(from, to, 3.0 + 2.0 * beat, RAY.with_alpha(a / 2));
-        p.segment(from, [from[0] + (to[0] - from[0]) * 0.6, from[1] + (to[1] - from[1]) * 0.6], 1.2, RAY.with_alpha(a));
+    for side in [-1.0,1.0] {
+        let color = if side < 0.0 {FILL_MID} else {coat};
+        for leg in [-1.0,1.0] {
+            let stride = side * leg * phase.sin();
+            let lift = (side * leg * phase.cos()).max(0.0);
+            for i in 0..7 {
+                let t = i as f32 / 6.0;
+                draw(leg*7.0-2.0+stride*t*8.0, t*(bar.y-y-4.0-lift*4.0),4.0,4.0,color);
+            }
+        }
     }
-}
-
-/// Small sparks running along the filled bar toward its edge, fading in and out.
-fn sparks(p: &mut Painter, v: &PrewarmView, filled: Rect) {
-    if v.reduce_motion || filled.w < 24.0 {
-        return;
+    draw(-11.0,-7.0,22.0,11.0,coat);
+    draw(6.0,-13.0,13.0,12.0,coat);
+    for ear in [6.0,15.0] {
+        draw(ear,-17.0,3.0,6.0,coat);
+        draw(ear,-15.0,4.0,4.0,coat);
     }
-    let cy = filled.y + filled.h * 0.5;
-    for i in 0..SPARKS {
-        let phase = ((v.t / SPARK_S + i as f64 / SPARKS as f64).fract()) as f32;
-        let x = filled.x + filled.w * phase;
-        let wobble = ((v.t * 3.0) as f32 + i as f32 * 2.1).sin() * filled.h * 0.9;
-        let a = (230.0 * (phase * core::f32::consts::PI).sin()) as u8;
-        p.rect(Rect::new(x - 1.5, cy + wobble - 1.5, 3.0, 3.0), Rgba::hex(0xFFFFFF).with_alpha(a), 1.5);
-    }
+    draw(15.0,-10.0,2.5,3.0,PILL_PLATE);
+    draw(18.0,-7.0,3.0,2.5,FILL_END);
+    draw(6.0,-3.0,9.0,2.0,FILL);
 }
 
 pub fn paint_boot(p: &mut Painter, v: &PrewarmView) {
     let (fw, fh) = (p.full_w(), p.full_h());
     p.set_display_font(true);
     p.measure(WARM, PERCENT, true);
-    p.measure(WARM, COUNT, true);
     p.set_display_font(false);
     p.set_opacity(v.level);
     let bar = boot_bar(fw, fh);
@@ -415,17 +361,16 @@ pub fn paint_boot(p: &mut Painter, v: &PrewarmView) {
     p.set_display_font(true);
     let heading = v.title.as_str();
     let baseline = bar.y - HEADING_GAP;
-    // The heading breathes a little with the light below it.
     let ink = if v.reduce_motion { 245 } else { (215.0 + 40.0 * (0.5 + 0.5 * (v.t * 2.2).sin())) as u8 };
     p.text_center(heading, cx + 1.0, baseline + 1.0, HEADING, SHADOW);
     p.text_center(heading, cx, baseline, HEADING, HEADING_INK.with_alpha(ink));
-    track_and_fill_with(p, v, bar, BAR_RADIUS, true);
+    track_and_fill(p, v, bar, BAR_RADIUS);
+    cat(p, v, bar);
     if v.of > 0 {
         let readout = bar.bottom() + READOUT_GAP + PERCENT.size * 0.72;
-        let pct = percent_line(v.made, v.of);
-        let count = count_line(v.made, v.of);
-        p.text(pct.as_str(), bar.x, readout, PERCENT, PERCENT_INK, true);
-        p.text_right(count.as_str(), bar.right(), readout, COUNT, COUNT_INK, true);
+        let n = if v.fill >= 1.0 {100} else {(v.fill*100.0).floor() as u64};
+        let pct = percent_line(n,100);
+        p.text_center(pct.as_str(), cx, readout, PERCENT, PERCENT_INK);
     }
     p.set_display_font(false);
     p.set_opacity(1.0);
@@ -549,6 +494,8 @@ mod tests {
         assert!(p.fill(4.1) > 0.3 && p.fill(4.1) < 0.7);
         p.set(boot(2_000, 2_000), 5.0, false);
         assert!(p.fill(5.0) < 1.0, "the finish glides");
+        p.set(PrewarmReport::IDLE, 5.0, false);
+        assert_eq!(p.view(5.0 + FADE_S * 0.5, false).unwrap().fill, 1.0, "full before fade-out");
         assert_eq!(p.fill(6.0), 1.0, "and lands on full");
         p.set(boot(10, 2_000), 7.0, false);
         assert_eq!(p.fill(7.0), 0.005, "a new batch restarts the bar");
@@ -575,6 +522,7 @@ mod tests {
             assert!(bar.x >= SIDE_MARGIN - 0.01 && bar.right() <= w - SIDE_MARGIN + 0.01, "{w}: {bar:?}");
             assert!((bar.x + bar.w * 0.5 - w * 0.5).abs() < 0.01);
             assert!(bar.w <= BAR_W);
+            assert_eq!(bar.y + bar.h * 0.5, h * 0.5);
         }
     }
 }

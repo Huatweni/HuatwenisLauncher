@@ -340,6 +340,36 @@ pub fn parse_github(bytes: &[u8], sums: &dyn Fn(&str) -> Result<Vec<u8>>) -> Res
     })
 }
 
+/// Every installable GitHub release, newest first, each with its SHA-256 (for Downgrade).
+/// Releases whose hash cannot be found are left out.
+pub fn all_releases(feed_src: &str, http: &dyn HttpClient) -> Result<Vec<(FeedEntry, bool)>> {
+    let (owner, repo) = github_repo(feed_src).context("Downgrade needs a GitHub update feed")?;
+    let bytes = http
+        .get_bytes(&github_api_url(&owner, &repo), FEED_MAX)
+        .with_context(|| format!("GitHub releases of {owner}/{repo}"))?;
+    let mut rels = gh_releases(&bytes)?;
+    rels.sort_by(|a, b| parse_version(&b.version).cmp(&parse_version(&a.version)));
+    Ok(rels
+        .iter()
+        .take(20)
+        .filter_map(|r| {
+            let sha = r.digest.clone().or_else(|| {
+                let bytes = http.get_bytes(r.sums_url.as_deref()?, SUMS_MAX).ok()?;
+                parse_sums(&String::from_utf8_lossy(&bytes), &r.zip_name)
+            })?;
+            Some((
+                FeedEntry {
+                    version: r.version.clone(),
+                    url: r.zip_url.clone(),
+                    sha256: sha,
+                    notes: r.notes.chars().take(4000).collect(),
+                },
+                r.prerelease,
+            ))
+        })
+        .collect())
+}
+
 /// Load the feed from whichever source the owner configured.
 pub fn load_feed(feed_src: &str, http: &dyn HttpClient) -> Result<Feed> {
     match github_repo(feed_src) {

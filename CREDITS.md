@@ -1,5 +1,13 @@
 # Credits and Build Lineage
 
+## Launcher 2.0 integrations
+
+- [VIrage](https://github.com/VIrage-bench/VIrage) by VIrage-bench provides repeatable benchmark routes and measurements.
+- [VISE](https://github.com/letilav0/VISE) by letilav0 and contributors provides the optional script loader, Luau runtime integration and menu.
+- [No Filter](https://github.com/keiranross/nofilter) and [Sorry Officer](https://github.com/keiranross/SorryOfficer) are optional VISE scripts by keiranross.
+
+The launcher retrieves these components on demand from their release pages. Their respective licenses apply.
+
 ## Upstream foundation
 
 This project is a branch from [larp-frontier](https://git.gtahub.st/cuddlyblanket/larp-frontier) from CuddlyBlanket on Forgejo (not on github, but it is GPL-3.0-or-later). It is specifically on the 0.6 branch and is trying to be compatible with the 0.6 launcher specifically from larp-frontier (`3355eda`). It includes the Xbox Series GDK loader, some host modules, a d3d12 translation layer and a shader compiler.

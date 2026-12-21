@@ -509,12 +509,12 @@ mod tests {
         let mut a = install(d.path())?;
         a.cleanup.bytes = Some(110);
         assert!(confirm_dwell() >= Duration::from_millis(600));
-        for page in [Page::Home, Page::Shader] {
+        for page in [Page::Tools, Page::Shader] {
             a.goto(page);
-            a.paint(OutputSpec::new(1280, 800, 1))?;
+            a.paint(OutputSpec::new(1280, 880, 1))?;
             a.soft_publish();
             smoke::click(&mut a, CLEAN)?;
-            a.paint(OutputSpec::new(1280, 800, 1))?;
+            a.paint(OutputSpec::new(1280, 880, 1))?;
             a.soft_publish();
             smoke::click(&mut a, CONFIRM_CLEAN)?;
             assert!(a.cleanup.armed() && !a.busy());
@@ -538,10 +538,10 @@ mod tests {
             a.poll()?;
             std::thread::yield_now();
         }
-        for page in [Page::Home, Page::Shader] {
+        for page in [Page::Tools, Page::Shader] {
             a.goto(page);
             assert!(!a.cleanup.armed());
-            a.paint(OutputSpec::new(1280, 800, 1))?;
+            a.paint(OutputSpec::new(1280, 880, 1))?;
             a.soft_publish();
             smoke::click(&mut a, CLEAN)?;
             smoke::click(&mut a, CLEAN)?;
@@ -553,7 +553,7 @@ mod tests {
                     .contains("Click again to delete 110 B")
             );
         }
-        a.paint(OutputSpec::new(1280, 800, 1))?;
+        a.paint(OutputSpec::new(1280, 880, 1))?;
         a.soft_publish();
         a.cleanup.armed = Some(Instant::now() - confirm_dwell());
         smoke::click(&mut a, CONFIRM_CLEAN)?;

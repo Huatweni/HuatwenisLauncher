@@ -6,7 +6,7 @@ use std::{
 
 const MANIFEST_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <assemblyIdentity version="0.7.0.0" processorArchitecture="amd64" name="Huatweni.Launcher" type="win32"/>
+  <assemblyIdentity version="@VERSION4@" processorArchitecture="amd64" name="Huatweni.Launcher" type="win32"/>
   <description>Huatweni's Launcher</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
@@ -28,8 +28,8 @@ const RC_SOURCE: &str = r#"1 24 "lmb-launcher.manifest"
 1 ICON "lmb-launcher.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,7,0,0
-PRODUCTVERSION 0,7,0,0
+FILEVERSION @NUMERIC@
+PRODUCTVERSION @NUMERIC@
 FILEFLAGSMASK 0x3f
 FILEFLAGS 0x0
 FILEOS 0x40004
@@ -42,11 +42,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Huatweni\0"
       VALUE "FileDescription", "Huatweni's Launcher\0"
-      VALUE "FileVersion", "0.7.0.0\0"
+      VALUE "FileVersion", "@VERSION4@\0"
       VALUE "InternalName", "larp-launcher\0"
-      VALUE "OriginalFilename", "larp-launcher.exe\0"
+      VALUE "OriginalFilename", "huatweni-launcher.exe\0"
       VALUE "ProductName", "Huatweni's Launcher\0"
-      VALUE "ProductVersion", "0.7.0\0"
+      VALUE "ProductVersion", "@VERSION@\0"
     END
   END
   BLOCK "VarFileInfo"
@@ -96,9 +96,7 @@ fn generate_ico() -> Vec<u8> {
             let mut g = (150.0 * (1.0 - t) + 150.0 * t) as u8;
             let mut b = (160.0 * (1.0 - t) + 190.0 * t) as u8;
             // Subtle dark inner badge border & play chevron
-            let in_play = nx >= 0.36
-                && nx <= 0.72
-                && (ny - 0.5).abs() <= (0.72 - nx) * 0.62;
+            let in_play = nx >= 0.36 && nx <= 0.72 && (ny - 0.5).abs() <= (0.72 - nx) * 0.62;
             if in_play && alpha == 255 {
                 r = 7;
                 g = 20;
@@ -162,6 +160,20 @@ fn compile_rc(out_dir: &Path, rc_path: &Path, res_path: &Path) -> Option<PathBuf
     None
 }
 
+fn versioned(template: &str) -> String {
+    let version = concat!(
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        ".",
+        env!("CARGO_PKG_VERSION_MINOR"),
+        ".",
+        env!("CARGO_PKG_VERSION_PATCH"),
+        ".0"
+    );
+    template
+        .replace("@VERSION4@", version)
+        .replace("@NUMERIC@", &version.replace('.', ","))
+        .replace("@VERSION@", env!("CARGO_PKG_VERSION"))
+}
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     // Nothing in the parked supervisor may eagerly import the GUI graphics stack.
@@ -175,12 +187,17 @@ fn main() {
             let ico_path = out_dir.join("lmb-launcher.ico");
             let rc_path = out_dir.join("lmb-launcher.rc");
             let res_path = out_dir.join("lmb-launcher.res");
-            let _ = fs::write(&manifest_path, MANIFEST_XML);
+            let _ = fs::write(&manifest_path, versioned(MANIFEST_XML));
             // The GTA VI logo (assets/huatweni.ico, 16-256 px); the drawn icon if it's missing.
-            let icon = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").join("huatweni.ico");
+            let icon = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("assets")
+                .join("huatweni.ico");
             println!("cargo:rerun-if-changed={}", icon.display());
-            let _ = fs::write(&ico_path, fs::read(&icon).unwrap_or_else(|_| generate_ico()));
-            let _ = fs::write(&rc_path, RC_SOURCE);
+            let _ = fs::write(
+                &ico_path,
+                fs::read(&icon).unwrap_or_else(|_| generate_ico()),
+            );
+            let _ = fs::write(&rc_path, versioned(RC_SOURCE));
             if let Some(res) = compile_rc(&out_dir, &rc_path, &res_path) {
                 println!("cargo:rustc-link-arg={}", res.display());
             }

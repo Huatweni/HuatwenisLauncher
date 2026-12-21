@@ -1,4 +1,5 @@
-use super::paint::{BASE, CYAN, DARK, SUB, WHITE, ty};
+use super::kit::{bold, cut, hatch};
+use super::paint::{BASE, CYAN, DARK, SUB, WHITE};
 use super::*;
 
 const TITLE: &str = "Huatweni's Launcher";
@@ -19,6 +20,13 @@ pub(super) struct Splash {
     pressed: bool,
     // Set when Start was pressed; the splash then animates out before it is removed.
     leaving: Option<(Instant, Duration)>,
+}
+
+impl Splash {
+    /// A splash that started `ms` ago (for screenshots).
+    pub(super) fn started_ago(ms: u64) -> Self {
+        Splash { since: Some(Instant::now() - Duration::from_millis(ms)), ..Default::default() }
+    }
 }
 
 // Smoothstep ease-in-out, input clamped to 0..1.
@@ -83,47 +91,106 @@ impl AppState {
         let ready = splash.ready;
         self.animate = leaving || !(typing_done && alpha >= 1.0);
 
-        // Everything fades out and drifts up a little while the background is revealed.
+        // Cinematic titles: letterbox bars slide in, the name types out in wide capitals over a
+        // rule that grows from the centre, a light sweeps across, then START fades up.
         let keep = 1.0 - out;
-        let lift = -14. * out;
+        let t = elapsed.as_secs_f32();
+        let lift = -10. * out;
         let (cx, cy) = (width / 2., height / 2.);
         p.rect(Rect::new(0., 0., width, height), BASE.with_alpha((keep * 255.) as u8), 0.);
+        // A faint wide glow behind the title.
+        let glow = Rect::new(0., cy - 150., width, 196.);
+        p.gradient(glow, [CYAN.alpha(0.), CYAN.alpha(0.04 * keep), CYAN.alpha(0.)], 0., 0.);
+        // Letterbox bars.
+        let bars = if reduced { 1.0 } else { ease(t / 0.6) } * (1.0 - out);
+        let bh = height * 0.11 * bars;
+        p.rect(Rect::new(0., 0., width, bh), Rgba::hex(0x000000).alpha(keep), 0.);
+        p.rect(Rect::new(0., height - bh, width, bh), Rgba::hex(0x000000).alpha(keep), 0.);
 
-        // Title: full width is measured first so the layout does not shift while typing.
-        let font = ty(44.);
-        let left = cx - p.measure(TITLE, font, false) / 2.;
-        p.text(title, left, cy - 25. + lift, font, WHITE.alpha(keep), false);
-
-        // Version: same idea, centred on its full width.
-        let vfont = ty(18.);
-        let vleft = cx - p.measure(VERSION, vfont, false) / 2.;
-        if !version.is_empty() {
-            p.text(version, vleft, cy + 14. + lift, vfont, SUB.alpha(keep), false);
+        // Title in tracked capitals; the full width is measured first so nothing shifts.
+        let font = bold(46.);
+        let track = 9.;
+        let upper: Vec<String> = TITLE.chars().map(|c| c.to_uppercase().collect()).collect();
+        let widths: Vec<f32> = upper.iter().map(|c| p.measure(c, font, false) + track).collect();
+        let full: f32 = widths.iter().sum::<f32>() - track;
+        let left = cx - full / 2.;
+        let base_y = cy - 18. + lift;
+        let mut x = left;
+        for (i, c) in upper.iter().enumerate().take(title.len()) {
+            // Each letter settles from slightly below as it is typed.
+            let age = if reduced { 1.0 } else { ((t * 1000. - (i as f32 * STEP_MS as f32)) / 160.).clamp(0., 1.) };
+            let dy = (1. - ease(age)) * 6.;
+            p.text(c, x, base_y + dy, font, WHITE.alpha(keep * (0.35 + 0.65 * ease(age))), false);
+            x += widths[i];
+        }
+        // The rule under the title grows with the typing.
+        let typed = (title.len() + version.len()) as f32 / total_chars() as f32;
+        let rw = (full + 40.) * ease(typed);
+        p.rect(Rect::new(cx - rw / 2., base_y + 22., rw, 1.), WHITE.alpha(0.35 * keep), 0.);
+        // Version, small and tracked, centred under the rule.
+        let vfont = bold(13.);
+        let vchars: Vec<String> = VERSION.chars().map(|c| c.to_uppercase().collect()).collect();
+        let vw: Vec<f32> = vchars.iter().map(|c| p.measure(c, vfont, false) + 4.).collect();
+        let vfull: f32 = vw.iter().sum::<f32>() - 4.;
+        let mut vx = cx - vfull / 2.;
+        for (i, c) in vchars.iter().enumerate().take(version.len()) {
+            p.text(c, vx, base_y + 50., vfont, SUB.alpha(keep), false);
+            vx += vw[i];
         }
 
         if !typing_done {
+            // A blinking caret after the last typed character.
+            let on = (t * 2.2).fract() < 0.6;
             let (x, y, h) = if version.is_empty() {
-                (left + p.measure(title, font, false) + 3., cy - 60., 40.)
+                (x + 2., base_y - 40., 44.)
             } else {
-                (vleft + p.measure(version, vfont, false) + 3., cy + 2., 24.)
+                (vx + 1., base_y + 37., 16.)
             };
-            p.rect(Rect::new(x, y, 3., h), CYAN, 1.);
-        } else if alpha * 255. >= 1.0 {
-            // Start rises a few pixels into place while it fades in, and fades out with the rest.
+            if on {
+                p.rect(Rect::new(x, y, 3., h), CYAN, 1.);
+            }
+        } else {
+            // One light sweep across the title once it is complete.
+            let done = total_chars() as f32 * STEP_MS as f32 / 1000.;
+            let sweep = ((t - done) / 1.1).clamp(0., 1.);
+            if sweep > 0. && sweep < 1. && !reduced {
+                self.animate = true;
+                let sx = left - 120. + (full + 240.) * ease(sweep);
+                p.gradient(
+                    Rect::new(sx - 60., base_y - 48., 120., 64.),
+                    [WHITE.alpha(0.), WHITE.alpha(0.16 * keep), WHITE.alpha(0.)],
+                    0.,
+                    0.,
+                );
+            }
+        }
+        if typing_done && alpha * 255. >= 1.0 {
+            // START rises a few pixels into place while it fades in, and fades out with the rest.
             let a = alpha * keep;
-            let r = Rect::new(cx - 92., cy + 52. + (1.0 - alpha) * 12. + lift, 184., 52.);
-            p.rect(r, CYAN.alpha(a), 12.);
-            p.text_center(
-                "Start",
-                r.x + r.w * 0.5,
-                r.y + r.h * 0.5 + 16. * 0.35,
-                ty(16.),
-                DARK.alpha(a),
-            );
+            let r = Rect::new(cx - 100., cy + 74. + (1.0 - alpha) * 12. + lift, 200., 50.);
+            let hot = self.hover == Some(START);
+            p.rect(r, WHITE.alpha(a), 0.);
+            if hot {
+                p.rect(r, CYAN.alpha(0.16 * a), 0.);
+            }
+            hatch(p, r, DARK, 0.6, 0.14 * a);
+            cut(p, r, BASE.with_alpha((keep * 255.) as u8));
+            let label = "START";
+            let w = p.measure(label, bold(17.), false) + 3. * 4.;
+            let mut lx = r.x + (r.w - w) / 2.;
+            for c in label.chars() {
+                let s = c.to_string();
+                p.text(&s, lx, r.y + 32., bold(17.), DARK.alpha(a), false);
+                lx += p.measure(&s, bold(17.), false) + 3.;
+            }
+            p.text_center("Enter", cx, r.bottom() + 28., bold(11.5), SUB.alpha(0.6 * a));
             if ready {
                 p.hit(START, Part::Button, r);
                 self.mark(p, START, r);
             }
+        }
+        if !typing_done {
+            self.animate = true;
         }
     }
 

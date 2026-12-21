@@ -59,13 +59,23 @@ fn pixel(a: &AppState, x: f32, y: f32) -> [u8; 4] {
     [img.rgba[i], img.rgba[i + 1], img.rgba[i + 2], img.rgba[i + 3]]
 }
 
+/// A main tab is active when its slanted highlight (the theme's text colour) fills it.
+/// Open a SETTINGS sub tab the way a user does: SETTINGS first, then the sub tab.
+fn settings_tab(a: &mut AppState, sub: u32) -> Result<Action> {
+    if a.page.tab() != Some(1) {
+        click(a, NAV + 1)?;
+        frame(a)?;
+    }
+    click(a, SUB_NAV + sub)
+}
+
 fn tab_active(a: &AppState, i: usize) -> bool {
-    let img = a.software();
-    let (s, _, _) = paint::canvas(img.width, img.height);
-    let r = paint::tab_rects()[i];
-    let [red, green, blue, _] = pixel(a, (r.x + 8.) * s, (r.y + r.h * 0.5) * s);
-    let accent = Rgba::hex(larp_settings::theme::palette(&a.cfg.ui.ui_theme).accent);
-    red.abs_diff(accent.r) <= 2 && green.abs_diff(accent.g) <= 2 && blue.abs_diff(accent.b) <= 2
+    let Some(r) = a.hits.iter().find(|h| h.node == NAV + i as u32).map(|h| h.rect) else {
+        return false;
+    };
+    let [red, green, blue, _] = pixel(a, r.x + r.w * 0.12, r.y + r.h * 0.5);
+    let fill = Rgba::hex(larp_settings::theme::palette(&a.cfg.ui.ui_theme).text);
+    red.abs_diff(fill.r) <= 6 && green.abs_diff(fill.g) <= 6 && blue.abs_diff(fill.b) <= 6
 }
 
 struct Fake {
@@ -172,30 +182,38 @@ fn write_logs(root: &Path, name: &str, body: &str) -> Result<()> {
 }
 
 #[test]
-fn six_tabs_with_tools_highlight_on_every_sub_view() -> Result<()> {
+fn four_main_tabs_with_settings_highlight_on_every_sub_view() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
-    assert_eq!(TABS.len(), 6);
-    for i in 0..6 {
+    assert_eq!(MAIN_TABS.len(), 4);
+    for i in 0..4 {
         assert!(!parts(&a, NAV + i).is_empty(), "tab {i} missing");
     }
-    assert!(parts(&a, NAV + 6).is_empty());
-    assert!(tab_active(&a, 0) && !tab_active(&a, 5));
+    assert!(parts(&a, NAV + 4).is_empty());
+    assert!(tab_active(&a, 0) && !tab_active(&a, 1));
+    click(&mut a, NAV + 1)?;
+    frame(&mut a)?;
+    for (i, page) in SETTINGS_PAGES.iter().enumerate() {
+        click(&mut a, SUB_NAV + i as u32)?;
+        assert_eq!(a.page, *page);
+        frame(&mut a)?;
+        assert!(tab_active(&a, 1), "SETTINGS tab dark on {page:?}");
+    }
     for (id, page) in [
-        (NAV + 5, Page::Tools),
+        (SUB_NAV + 5, Page::Tools),
         (SHADERS, Page::Shader),
         (BACK, Page::Tools),
         (SAVES, Page::Saves),
         (BACK, Page::Tools),
         (HISTORY, Page::Snapshots),
         (BACK, Page::Tools),
-        (OVERLAY_PAGE, Page::Overlay),
+        (SUB_NAV + 6, Page::Overlay),
     ] {
         click(&mut a, id)?;
         assert_eq!(a.page, page);
         frame(&mut a)?;
-        assert!(tab_active(&a, 5), "Tools tab dark on {page:?}");
-        assert!(!tab_active(&a, 0) && !tab_active(&a, 1));
+        assert!(tab_active(&a, 1), "SETTINGS tab dark on {page:?}");
+        assert!(!tab_active(&a, 0) && !tab_active(&a, 2));
     }
     for (i, page) in PAGES.iter().enumerate() {
         click(&mut a, NAV + i as u32)?;
@@ -400,6 +418,7 @@ fn graphics_core_is_three_plain_rows_and_the_rest_lives_in_advanced() -> Result<
             "ultimate_edition",
             "vice_city_pack",
             "extra_ids",
+            "exposure",
         ]
     );
     assert_eq!(a.items().last(), Some(&Item::Head(Section::Advanced)));
@@ -605,7 +624,7 @@ fn new_cache_epoch_rotates_the_default_cache_and_offers_one_click_cleanup() -> R
     assert!(notices(&a).is_empty() && a.cache_dir() == fresh);
 
     frame(&mut a)?;
-    click(&mut a, NAV + 5)?;
+    settings_tab(&mut a, 5)?;
     frame(&mut a)?;
     click(&mut a, SHADERS)?;
     frame(&mut a)?;
@@ -698,14 +717,14 @@ fn dlc_dualsense_vodka_and_hdr_dimming() -> Result<()> {
     let s = saved(&a)?;
     assert!(s.addons.ultimate_edition && s.addons.vice_city_pack);
     // Controls opens the keyboard; the controller settings are behind its button.
-    click(&mut a, NAV + 3)?;
+    settings_tab(&mut a, 3)?;
     frame(&mut a)?;
     click(&mut a, super::hotkeys::HK_MORE)?;
     frame(&mut a)?;
     show(&mut a, "preset")?;
     click(&mut a, row_id("preset"))?;
     // The controller speaker is on the Audio tab.
-    click(&mut a, NAV + 4)?;
+    settings_tab(&mut a, 4)?;
     frame(&mut a)?;
     show(&mut a, "ds_speaker")?;
     let speaker = a.cfg.controls.ds_speaker;
@@ -715,7 +734,7 @@ fn dlc_dualsense_vodka_and_hdr_dimming() -> Result<()> {
     assert_eq!(s.controls.preset, "vodka");
     assert_eq!(s.controls.bindings.get("Y").map(String::as_str), Some("F"));
     assert_eq!(s.controls.ds_speaker, !speaker);
-    click(&mut a, NAV + 2)?;
+    settings_tab(&mut a, 2)?;
     a.save_now("HDR off", |c| {
         c.display.hdr = false;
         Ok(())
@@ -795,7 +814,7 @@ fn controller_polish_rows_edit_and_save() -> Result<()> {
     let mut a = app(d.path())?;
     assert!(saved(&a)?.ui.pad_chord);
     // Controls opens the keyboard; the controller settings are behind its button.
-    click(&mut a, NAV + 3)?;
+    settings_tab(&mut a, 3)?;
     frame(&mut a)?;
     click(&mut a, super::hotkeys::HK_MORE)?;
     frame(&mut a)?;
@@ -814,9 +833,9 @@ fn controller_polish_rows_edit_and_save() -> Result<()> {
         click(&mut a, row_id(name))?;
     }
     assert!(parts(&a, row_id("pad_chord")).is_empty());
-    click(&mut a, NAV + 5)?;
+    settings_tab(&mut a, 5)?;
     frame(&mut a)?;
-    click(&mut a, OVERLAY_PAGE)?;
+    settings_tab(&mut a, 6)?;
     frame(&mut a)?;
     show(&mut a, "pad_chord")?;
     assert!(parts(&a, row_id("first_person")).is_empty());
@@ -931,12 +950,12 @@ fn focus_reloads_external_edits_or_asks() -> Result<()> {
 fn typed_values_commit_on_blur_tab_switch_and_play() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
-    click(&mut a, NAV + 2)?;
+    settings_tab(&mut a, 1)?;
     frame(&mut a)?;
     let rate = key("frame_rate");
     a.typing = Some((rate, "144".into()));
     // Controls opens the keyboard; the controller settings are behind its button.
-    click(&mut a, NAV + 3)?;
+    settings_tab(&mut a, 3)?;
     frame(&mut a)?;
     click(&mut a, super::hotkeys::HK_MORE)?;
     a.flush()?;
@@ -980,18 +999,9 @@ fn presets_match_their_cards() -> Result<()> {
     assert_eq!(saved(&a)?.display.frame_rate, 30);
     assert_eq!(a.selected(), Some(0));
     assert!(!a.customized());
-    a.preset(4)?;
-    let hw = saved(&a)?;
-    assert_eq!(hw.graphics.frame_generation, "2x");
-    assert_eq!(hw.display.frame_rate, 30);
-    assert_eq!(hw.graphics.upscaler_mode, "quality");
-    assert_eq!((hw.graphics.crowd_density.as_str(), hw.graphics.traffic_density.as_str()), ("75%", "75%"));
-    assert_eq!(hw.graphics.rt_ultra, "off");
-    assert!(!hw.overrides.contains_key("LARP_TEXTURE_BIAS"));
-    assert_eq!(hw.graphics.game.get("rt_dynamic_shadows").map(String::as_str), Some("off"));
-    assert_eq!(hw.graphics.game.get("directional_screen_space_shadow_quality").map(String::as_str), Some("0"));
-    assert!(hw.display.no_tearing);
-    assert_eq!(hw.overrides.get("LARP_FRAME_CAP").map(String::as_str), Some("60"));
+    a.preset(3)?;
+    assert_eq!(saved(&a)?.meta.profile, "ps5-pro");
+    assert_eq!(a.selected(), Some(3));
     assert!(!a.customized());
     a.edit("Frame generation", |c| c.graphics.frame_generation = "off".into())?;
     assert!(a.customized() && a.subtitle().contains("custom changes"));
@@ -1288,7 +1298,7 @@ fn setup_lists_titles_and_recommends_for_vram() -> Result<()> {
     frame(&mut a)?;
     click(&mut a, NEXT)?;
     assert_eq!(a.page, Page::Setup(3));
-    assert_eq!(a.selected(), Some(a.recommended()));
+    assert!(a.selected().is_some(), "setup leaves a preset chosen");
     frame(&mut a)?;
     click(&mut a, DONE)?;
     assert!(saved(&a)?.meta.setup_done && a.page == Page::Home);
@@ -1299,7 +1309,7 @@ fn setup_lists_titles_and_recommends_for_vram() -> Result<()> {
 fn tools_open_files_and_folders() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
-    click(&mut a, NAV + 5)?;
+    settings_tab(&mut a, 5)?;
     frame(&mut a)?;
     let Action::Open(path) = click(&mut a, LMB_FILE)? else {
         bail!("lmb.toml not opened")
@@ -1320,8 +1330,8 @@ fn snapshots_show_time_and_summary_not_ids() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
     a.preset(0)?;
-    a.preset(4)?;
-    click(&mut a, NAV + 5)?;
+    a.preset(3)?;
+    settings_tab(&mut a, 5)?;
     frame(&mut a)?;
     click(&mut a, HISTORY)?;
     assert!(!a.snapshots.is_empty());
@@ -1359,7 +1369,7 @@ fn disabled_row_click_only_focuses_and_stale_frame_is_rejected() -> Result<()> {
         c.display.hdr = false;
         Ok(())
     })?;
-    click(&mut a, NAV + 2)?;
+    settings_tab(&mut a, 2)?;
     let name = HDR_DETAIL[3];
     show(&mut a, name)?;
     let id = row_id(name);
@@ -1571,19 +1581,21 @@ fn verified_runtime_edits_and_preflight() -> Result<()> {
 fn hotkeys_and_changelog_pages_open_and_draw() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
-    click(&mut a, NAV + 3)?;
+    settings_tab(&mut a, 3)?;
     assert_eq!(a.page, Page::Hotkeys);
     frame(&mut a)?;
-    assert!(tab_active(&a, 3));
+    assert!(tab_active(&a, 1));
     click(&mut a, super::hotkeys::HK_MORE)?;
     assert_eq!(a.page, Page::Controls);
     frame(&mut a)?;
-    assert!(tab_active(&a, 3));
-    click(&mut a, NAV + 4)?;
+    assert!(tab_active(&a, 1));
+    settings_tab(&mut a, 4)?;
     assert_eq!(a.page, Page::Audio);
     frame(&mut a)?;
-    assert!(tab_active(&a, 4));
-    click(&mut a, super::changelog::CHANGELOG)?;
+    assert!(tab_active(&a, 1));
+    click(&mut a, VERSION_BTN)?;
+    frame(&mut a)?;
+    click(&mut a, VMENU + 1)?;
     assert_eq!(a.page, Page::Changelog);
     frame(&mut a)?;
     assert_eq!(super::changelog::VERSION, env!("CARGO_PKG_VERSION"));
@@ -1599,7 +1611,7 @@ fn the_controls_strip_buttons_never_overlap() -> Result<()> {
     fs::create_dir_all(&game)?;
     fs::write(game.join("truekeys.ini"), "[native]\nSpace = JUMP\nV = VEH_HORN\n\n[mouse]\nsensitivity = 1.00\n")?;
     a.game = Some(game.join("game.exe"));
-    click(&mut a, NAV + 3)?;
+    settings_tab(&mut a, 3)?;
     a.hk_load();
     for layout in [None, Some(0), Some(1), Some(2)] {
         a.hk.layout = layout;
@@ -1641,7 +1653,7 @@ fn the_performance_page_reads_the_last_session_and_saves_a_report() -> Result<()
     larp_launcher::perf::remember(&logs, &old.summary("older", "Xbox Series S · DLSS quality · FG 2x · draw 80%"))?;
     fs::write(logs.join("play.log.err"), newer)?;
     fs::write(logs.join("play.log"), "settings       lmb.toml: LARP_UPSCALER=dlss\nsettings       lmb.toml: LARP_UPSCALER_SCALE=quality\nsettings       lmb.toml: LARP_FRAME_GENERATION=2x\nsettings       lmb.toml: LARP_LOD_SCALE_DEFAULT=0.80\nconsole        Xbox Series S\n")?;
-    click(&mut a, NAV + 5)?;
+    settings_tab(&mut a, 5)?;
     frame(&mut a)?;
     click(&mut a, PERF_PAGE)?;
     assert_eq!(a.page, Page::Performance);

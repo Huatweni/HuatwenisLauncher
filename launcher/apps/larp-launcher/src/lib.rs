@@ -6,6 +6,11 @@ use std::{
     path::{Path, PathBuf},
 };
 pub mod store;
+pub mod mods;
+pub mod bench;
+pub mod runtimes;
+pub mod sysinfo;
+pub mod session_log;
 pub fn nonce() -> String {
     format!(
         "{}-{}",

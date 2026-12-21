@@ -34,6 +34,12 @@ mod splash;
 mod theme_picker;
 mod performance;
 mod rows;
+mod kit;
+mod shell;
+mod presets;
+mod system;
+mod bench;
+mod mods;
 pub mod smoke;
 #[cfg(test)]
 mod tests;
@@ -41,30 +47,38 @@ pub(crate) use launching::GameProcess;
 use launching::{Fix, Launch, Outcome};
 use rows::{Kind, ROWS, Section};
 
-pub(crate) const PRESETS: [(&str, &str, &str); 6] = [
-    ("low-end", "Low-End PC", "30 fps cap"),
-    ("series-s", "Series S", "Balanced · 2× frame gen"),
-    ("series-x", "Series X", "Quality · 2× frame gen"),
-    ("ps5-pro", "PS5 Pro", "Balanced RR · 2× frame gen"),
-    ("huatweni", "Huatweni", "Personal preset for Huatweni's own PC rig."),
-    ("for-my-love", "For my love", "RTX 3060 Ti · 7600X · Balanced · 2× DLSS FG"),
-];
-const TABS: [&str; 6] = [
-    "Home",
-    "Graphics",
-    "Display & HDR",
-    "Controls",
-    "Audio",
-    "Tools",
-];
-const PAGES: [Page; 6] = [
-    Page::Home,
+/// The built-in quality presets (Low End PC, Series S, Series X, PS5 Pro); user presets live in
+/// `gui/presets.rs`.
+pub(crate) const PRESETS: [(&str, &str, &str); 4] = larp_settings::presets::BUILTINS;
+/// The main tabs along the top, and the page each one opens.
+const MAIN_TABS: [&str; 4] = ["HOME", "SETTINGS", "MODS", "SYSTEM"];
+const PAGES: [Page; 4] = [Page::Home, Page::Graphics, Page::Mods, Page::System];
+/// SETTINGS' sub tabs.
+const SETTINGS_TABS: [&str; 7] = ["Graphics", "Display", "HDR", "Controls", "Audio", "Tools", "UI"];
+const SETTINGS_PAGES: [Page; 7] = [
     Page::Graphics,
     Page::Display,
+    Page::Hdr,
     Page::Hotkeys,
     Page::Audio,
     Page::Tools,
+    Page::Overlay,
 ];
+/// Sub-tab ids (26..=33), the version and play menus, and the setting search.
+const SUB_NAV: u32 = 26;
+const VERSION_BTN: u32 = 36;
+const PLAY_CARET: u32 = 37;
+const SEARCH: u32 = 38;
+const VMENU: u32 = 1600;
+const PMENU: u32 = 1610;
+const DOWNGRADE: u32 = 1620;
+const FOUND: u32 = 1650;
+const THEME_CUSTOM: u32 = 1690;
+const THEME_IMPORT: u32 = 1691;
+const THEME_FOLDER: u32 = 1692;
+const THEME_CARD: u32 = 1700;
+/// Where updates come from when lmb.toml names no feed.
+pub(crate) const DEFAULT_FEED: &str = "github:Huatweni/HuatwenisLauncher";
 const PLAY: u32 = 1;
 const NEXT: u32 = 2;
 const BROWSE: u32 = 3;
@@ -92,7 +106,8 @@ const CACHE_RESET: u32 = 56;
 const INTRO: u32 = 83;
 const PRESENCE: u32 = 84;
 /// The Discord switch's three stops, left to right: off, game only, everything.
-const PRESENCE_STOP: u32 = 85;
+/// 91..=93 (85..=87 clashed with the Performance tile, 86).
+const PRESENCE_STOP: u32 = 91;
 const PRESENCE_MODES: [&str; 3] = ["off", "game", "full"];
 const ADV_TOGGLE: u32 = 57;
 const WARP_FG_OFF: u32 = 58;
@@ -156,6 +171,9 @@ pub(crate) enum Page {
     Changelog,
     Tools,
     Shader,
+    Hdr,
+    Mods,
+    System,
     Saves,
     Snapshots,
     Overlay,
@@ -164,27 +182,51 @@ pub(crate) enum Page {
     Crash,
 }
 impl Page {
+    /// The main tab (HOME, SETTINGS, MODS, SYSTEM) a page belongs to.
     fn tab(self) -> Option<usize> {
         match self {
             Page::Home => Some(0),
-            Page::Graphics => Some(1),
-            Page::Display => Some(2),
-            // Controls: the keyboard (keybinds and mouse) and, behind it, the controller options.
+            Page::Graphics
+            | Page::Display
+            | Page::Hdr
+            | Page::Controls
+            | Page::Hotkeys
+            | Page::Audio
+            | Page::Tools
+            | Page::Shader
+            | Page::Saves
+            | Page::Snapshots
+            | Page::Overlay
+            | Page::Performance => Some(1),
+            Page::Mods => Some(2),
+            Page::System => Some(3),
+            _ => None,
+        }
+    }
+    /// The SETTINGS sub tab a page sits under.
+    fn settings_tab(self) -> Option<usize> {
+        match self {
+            Page::Graphics => Some(0),
+            Page::Display => Some(1),
+            Page::Hdr => Some(2),
             Page::Controls | Page::Hotkeys => Some(3),
             Page::Audio => Some(4),
-            Page::Tools | Page::Shader | Page::Saves | Page::Snapshots | Page::Overlay | Page::Performance => Some(5),
+            Page::Tools | Page::Shader | Page::Saves | Page::Snapshots | Page::Performance => Some(5),
+            Page::Overlay => Some(6),
             _ => None,
         }
     }
     fn list(self) -> bool {
         matches!(
             self,
-            Page::Graphics | Page::Display | Page::Controls | Page::Audio | Page::Overlay
+            Page::Graphics | Page::Display | Page::Hdr | Page::Controls | Page::Audio | Page::Overlay
         )
     }
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Item {
+    /// The theme grid at the top of SETTINGS › UI.
+    Themes,
     Head(Section),
     Row(usize),
     Warp,
@@ -200,6 +242,8 @@ pub enum Action {
     ImportKeys,
     /// Ask where to write the keybinds.
     ExportKeys,
+    /// Ask for a `.theme.ini` file to import.
+    ImportTheme,
     Reveal(PathBuf),
     Open(PathBuf),
     Draft(String),
@@ -361,6 +405,16 @@ pub struct AppState {
     springs: std::collections::HashMap<u32, Spring>,
     pub animate: bool,
     pub os_reduce: bool,
+    presets: presets::PresetState,
+    system: system::SystemState,
+    mods: mods::ModsState,
+    /// The sub tab shown on MODS and SYSTEM.
+    sub: usize,
+    /// The open pop-up: VERSION_BTN, PLAY_CARET, SEARCH or DOWNGRADE.
+    menu: Option<u32>,
+    releases: Option<Vec<(update_feed::FeedEntry, bool)>>,
+    releases_job: Option<std::thread::JoinHandle<Result<Vec<(update_feed::FeedEntry, bool)>>>>,
+    search: Option<String>,
 }
 
 #[cfg(not(windows))]
@@ -556,7 +610,16 @@ impl AppState {
             springs: Default::default(),
             animate: false,
             os_reduce: false,
+            presets: Default::default(),
+            system: Default::default(),
+            mods: Default::default(),
+            sub: 0,
+            menu: None,
+            releases: None,
+            releases_job: None,
+            search: None,
         };
+        s.load_user_themes();
         s.load_config();
         if !smoke && !s.cfg.ui.skip_splash {
             s.splash = Some(splash::Splash::default());
@@ -724,9 +787,14 @@ impl AppState {
 
     /// The owner's own update feed (`[ui] update_feed`); empty means no Huatweni updates.
     fn has_feed(&self) -> bool {
-        !self.cfg.ui.update_feed.trim().is_empty()
+        !self.feed().trim().is_empty()
     }
 
+    /// The update feed (`[ui] update_feed`, the public GitHub releases by default). Empty means
+    /// no updates; Downgrade then falls back to the public releases.
+    pub(crate) fn feed(&self) -> String {
+        self.cfg.ui.update_feed.trim().to_string()
+    }
     fn start_update_check(&mut self) {
         if self.update_job.is_some() {
             return;
@@ -734,7 +802,7 @@ impl AppState {
         let http = self.http.clone();
         // Inventory describes the engine, which has a separate version.
         let version = env!("CARGO_PKG_VERSION").to_owned();
-        let feed = self.cfg.ui.update_feed.clone();
+        let feed = self.feed();
         let channel = update_feed::Channel::from_test_builds(self.cfg.ui.test_builds);
         if let Ok(job) = std::thread::Builder::new().spawn(move || {
             if !feed.trim().is_empty() {
@@ -779,7 +847,7 @@ impl AppState {
         let info = self.update.clone().context("No update available")?;
         let url = info.asset_url.clone().context("No update package")?;
         let from_feed = self.has_feed();
-        let feed = self.cfg.ui.update_feed.clone();
+        let feed = self.feed();
         ensure!(
             !from_feed || info.asset_sha256.is_some(),
             "Update has no SHA-256 · not installed"
@@ -938,26 +1006,11 @@ impl AppState {
         }
     }
     fn selected(&self) -> Option<usize> {
-        let profile = self.cfg.meta.profile.trim().to_ascii_lowercase();
-        if matches!(profile.as_str(), "" | "auto" | "custom" | "default") {
-            return None;
-        }
-        let canonical = LmbConfig::canonical_profile_name(&profile)?;
-        PRESETS.iter().position(|(k, _, _)| *k == canonical)
+        presets::active_builtin(&self.cfg)
     }
     fn recommended(&self) -> usize {
-        // Personal build: "For my love" is tuned for an RTX 3060 Ti, Huatweni for this PC's RTX 3080.
-        let love = self.hw.gpu.as_deref().is_some_and(|g| g.to_ascii_lowercase().contains("3060 ti"));
-        let key = if love {
-            "for-my-love"
-        } else if self.hw.dedicated_mib.is_some_and(|m| (9000..=12800).contains(&m)) {
-            "huatweni"
-        } else {
-            preflight::recommended_profile_for_vram(self.hw.dedicated_mib)
-        };
-        // "high-end" has no card here; Huatweni is the top preset in its place.
-        let key = if key == "high-end" { "huatweni" } else { key };
-        PRESETS.iter().position(|(k, _, _)| *k == key).unwrap_or(2)
+        let key = self.recommended_preset().0;
+        PRESETS.iter().position(|(k, _, _)| *k == key).unwrap_or(1)
     }
     fn customized(&self) -> bool {
         self.selected().is_some_and(|i| {
@@ -1001,11 +1054,13 @@ impl AppState {
         Ok(())
     }
     fn preset(&mut self, i: usize) -> Result<()> {
-        let (key, name, _) = PRESETS[i];
-        self.save_now(&format!("{name} applied"), |c| c.apply_profile(key))
+        self.apply_builtin_preset(i)
     }
     fn visible(&self, i: usize) -> bool {
         let key = ROWS[i].key;
+        if key == "ui_theme" {
+            return false;
+        }
         if key == "rr_mode" && self.cfg.graphics.upscaler != "dlss-rr" {
             return false;
         }
@@ -1036,7 +1091,8 @@ impl AppState {
     fn sections(&self) -> &'static [Section] {
         match self.page {
             Page::Graphics => &[Section::Core, Section::Visuals, Section::Advanced],
-            Page::Display => &[Section::Display, Section::Hdr],
+            Page::Display => &[Section::Display],
+            Page::Hdr => &[Section::Hdr],
             Page::Controls => &[Section::Controls, Section::DualSense],
             Page::Audio => &[Section::Audio],
             Page::Overlay => &[Section::Overlay],
@@ -1045,6 +1101,9 @@ impl AppState {
     }
     pub(crate) fn items(&self) -> Vec<Item> {
         let mut out = vec![];
+        if self.page == Page::Overlay {
+            out.push(Item::Themes);
+        }
         for &section in self.sections() {
             out.push(Item::Head(section));
             if section == Section::Advanced && !self.advanced {
@@ -1213,7 +1272,13 @@ impl AppState {
         }
         self.reset_focus();
         self.cleanup.disarm();
+        let was = self.page.tab();
         self.page = page;
+        self.menu = None;
+        self.search = None;
+        if matches!(page, Page::Mods | Page::System) && was != page.tab() {
+            self.sub = 0;
+        }
         self.typing = None;
         self.save_error = None;
         self.close_steam = false;
@@ -1227,7 +1292,11 @@ impl AppState {
             Page::Home | Page::Setup(3) => PLAY,
             Page::Setup(1) => NEXT,
             Page::Setup(_) => PRESET + self.recommended() as u32,
-            Page::Graphics | Page::Display | Page::Controls | Page::Audio | Page::Overlay => self.first_row(),
+            Page::Graphics | Page::Display | Page::Hdr | Page::Controls | Page::Audio | Page::Overlay => {
+                self.first_row()
+            }
+            Page::Mods => NAV + 2,
+            Page::System => NAV + 3,
             Page::Tools => SHADERS,
             Page::Shader => CACHE_PICK,
             Page::Saves => SAVE_BACKUP,
@@ -1327,6 +1396,18 @@ impl AppState {
     pub fn poll(&mut self) -> Result<Action> {
         self.cleanup.poll();
         self.background_jobs();
+        let mut redraw = self.presets_tick();
+        redraw |= self.system_tick();
+        redraw |= self.mods_tick();
+        redraw |= self.poll_releases();
+        if redraw {
+            self.animate = true;
+        }
+        if self.take_play_request() && self.launch.is_none() {
+            self.commit_edits(false)?;
+            self.flush()?;
+            return Ok(Action::Play);
+        }
         if !self.external && self.pending.is_some_and(|due| Instant::now() >= due) {
             self.flush()?;
         }
@@ -1688,8 +1769,54 @@ impl AppState {
         if self.launch.is_some() && id != CANCEL {
             return Ok(Action::None);
         }
+        let keep_menu = matches!(id, VERSION_BTN | PLAY_CARET | SEARCH) || id == VMENU + 2;
+        if !keep_menu {
+            self.menu = None;
+            self.search = None;
+        }
         match id {
-            NAV..=25 => self.goto(PAGES[(id - NAV) as usize]),
+            10000..=19999 => return self.presets_click(id, dir, fraction),
+            20000..=29999 => return self.system_click(id, dir, fraction),
+            30000..=39999 => return self.mods_click(id, dir, fraction),
+            NAV..=23 => self.goto(PAGES[(id - NAV) as usize]),
+            SUB_NAV..=33 => {
+                let i = (id - SUB_NAV) as usize;
+                match self.page.tab() {
+                    Some(1) => self.goto(SETTINGS_PAGES[i.min(SETTINGS_PAGES.len() - 1)]),
+                    _ => {
+                        self.sub = i;
+                        self.scroll = 0.;
+                    }
+                }
+            }
+            VERSION_BTN | PLAY_CARET | SEARCH => {
+                if self.menu == Some(id) {
+                    self.menu = None;
+                    self.search = None;
+                } else {
+                    self.menu = Some(id);
+                    self.search = (id == SEARCH).then(String::new);
+                    self.springs.retain(|k, _| (*k >> 24) != 0x46);
+                }
+            }
+            VMENU => {
+                self.menu = None;
+                return self.activate(UPDATE_CHECK, 1, None);
+            }
+            id if id == VMENU + 1 => self.goto(Changelog),
+            id if id == VMENU + 2 => self.start_releases(),
+            PMENU => {
+                self.menu = None;
+                return self.activate(PLAY, 1, None);
+            }
+            id if id == PMENU + 1 => {
+                ensure!(!self.busy(), "Wait for the current operation");
+                return self.preload_then_play();
+            }
+            DOWNGRADE..FOUND => self.downgrade((id - DOWNGRADE) as usize)?,
+            FOUND..THEME_CUSTOM => self.jump_to_found((id - FOUND) as usize),
+            THEME_CUSTOM | THEME_IMPORT | THEME_FOLDER => return self.theme_action(id),
+            THEME_CARD..1800 => self.pick_theme((id - THEME_CARD) as usize)?,
             changelog::CHANGELOG => self.goto(Changelog),
             hotkeys::HK_IMPORT => return Ok(Action::ImportKeys),
             hotkeys::HK_EXPORT => return Ok(Action::ExportKeys),
@@ -1723,7 +1850,7 @@ impl AppState {
             BACK if self.page == Setup(1) && !self.cfg.meta.setup_done => return Ok(Action::Quit),
             BACK => self.goto(match self.page {
                 Setup(n) if n > 1 => Setup(n - 1),
-                Shader | Saves | Snapshots | Overlay | Performance => Tools,
+                Shader | Saves | Snapshots | Performance => Tools,
                 Controls => Hotkeys,
                 _ => Home,
             }),
@@ -1998,7 +2125,7 @@ impl AppState {
                 };
                 self.set_presence_mode(next)?;
             }
-            PRESENCE_STOP..=87 => self.set_presence_mode(PRESENCE_MODES[(id - PRESENCE_STOP) as usize])?,
+            PRESENCE_STOP..=93 => self.set_presence_mode(PRESENCE_MODES[(id - PRESENCE_STOP) as usize])?,
             #[cfg(windows)]
             DESKTOP => {
                 ensure!(self.writable(), "Read only");
@@ -2082,7 +2209,7 @@ impl AppState {
         self.mask = self.packet.slot_mask();
     }
     pub fn busy(&self) -> bool {
-        self.task.is_some()
+        self.task.is_some() || self.system.running() || self.mods.running()
     }
     pub fn polling(&self) -> bool {
         self.busy()
@@ -2094,6 +2221,8 @@ impl AppState {
             || self.launch.is_some()
             || self.cleanup.pending()
             || self.cleanup.armed()
+            || self.releases_job.is_some()
+            || self.presets.busy().is_some()
     }
     pub fn clear_pointer(&mut self, leave: bool) {
         if leave {
@@ -2118,13 +2247,6 @@ impl AppState {
         ensure!(self.launch.is_none(), "The game is already starting");
         if let Some(reason) = &self.banner {
             bail!("{reason}")
-        }
-        let mut updated = self.cfg.clone();
-        if updated.upgrade_stock_huatweni()? {
-            self.save_now("Updated Huatweni preset for RTX 3080", |cfg| {
-                *cfg = updated;
-                Ok(())
-            })?;
         }
         if let Err(e) = launch::preflight(&self.root, &self.hw) {
             let reason = format!("{e:#}");
@@ -2166,7 +2288,7 @@ impl AppState {
                 Item::Row(i) => Some(ROW + *i as u32),
                 Item::Head(Section::Advanced) => Some(ADV_TOGGLE),
                 Item::Warp => Some(WARP_FG_OFF),
-                Item::Head(_) => None,
+                Item::Head(_) | Item::Themes => None,
             })
             .collect();
         let Some(at) = ids
@@ -2261,6 +2383,15 @@ impl AppState {
             }
             Input::Search => return Ok(Action::None),
             Input::Char(c) => {
+                if self.presets_char(c) {
+                    return Ok(Action::None);
+                }
+                if let Some(s) = &mut self.search {
+                    if !c.is_control() && s.chars().count() < 40 {
+                        s.push(c);
+                    }
+                    return Ok(Action::None);
+                }
                 if let Some((i, s)) = &mut self.typing {
                     let digits = matches!(ROWS[*i].kind, Kind::FrameRate);
                     if digits {
@@ -2303,6 +2434,27 @@ impl AppState {
             },
             Input::Key(k) => k,
         };
+        if self.presets_key(key)? {
+            return Ok(Action::None);
+        }
+        if let Some(s) = &mut self.search {
+            match key {
+                8 => {
+                    s.pop();
+                }
+                27 => {
+                    self.search = None;
+                    self.menu = None;
+                }
+                13 => self.jump_to_found(0),
+                _ => {}
+            }
+            return Ok(Action::None);
+        }
+        if key == 27 && self.menu.is_some() {
+            self.menu = None;
+            return Ok(Action::None);
+        }
         if let Some((i, s)) = &mut self.typing {
             match key {
                 8 => {

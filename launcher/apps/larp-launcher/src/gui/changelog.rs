@@ -7,12 +7,25 @@ pub(crate) const CHANGELOG: u32 = 1070;
 /// (version, date, changes), newest first. The first entry is this build's version.
 pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
     (
+        "2.0.0",
+        "22 Dec 2026",
+        &[
+            "A new launcher: HOME, SETTINGS, MODS and SYSTEM tabs along the top, with sub tabs under them, slanted textured buttons, new switches, sliders and smooth animations.",
+            "HOME: quality presets (Low End PC, Xbox Series S, Xbox Series X, PS5 Pro), a recommendation for your PC, and your own named presets with save, delete, import and export.",
+            "PLAY has a menu: preload shaders first, then play.",
+            "SETTINGS: Graphics, Display, HDR, Controls, Audio, Tools and UI in one place, with a setting search. UI has a theme gallery with previews, your own theme files, and import.",
+            "MODS: browse, download, install, turn on or off and remove mods (VISE and others), checked by SHA-256.",
+            "SYSTEM: PC overview with checks, runtimes with download buttons, VIrage benchmarking and play-session logs you can export.",
+            "Click the version in the bottom-left corner to check for updates, read this changelog or install an older version.",
+            "Shader compiling screen: a centred bar with a running cat and only the percentage.",
+            "The cinematic opening titles keep the typewriter.",
+        ],
+    ),
+    (
         "1.6.5-TEST8",
         "21 Dec 2026",
         &[
-            "Huatweni preset enables the installed MFG Unlocker and Streamline for DLSS 2x on the RTX 3080.",
             "Target 30 rendered frames and 60 displayed at 1440p with DLSS Quality K, RCAS 0.20 and 100% view distance.",
-            "Play updates the stock TEST7 Huatweni preset. For custom settings, select Huatweni again to apply the new tuning.",
             "Remove the launcher background image.",
         ],
     ),
@@ -114,7 +127,6 @@ pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
             "Controls lets you put Drop carried item on a separate key while keeping Jump and Pickup on Space.",
             "Tools > Performance flags sustained video memory pressure and GPU timeouts. Saved reports include focused readings and engine details.",
             "The engine tracks texture uploads with less CPU work and briefly keeps recently released detail when memory allows.",
-            "The Huatweni and For my love presets turn off depth of field and heatwave when selected. Existing settings stay yours.",
         ],
     ),
     (
@@ -133,7 +145,6 @@ pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
         "1.6.0",
         "19 Dec 2026",
         &[
-            "Huatweni and For my love presets rebuilt like VODKA: Series S, 30 fps doubled by frame generation, 80% draw distance, game defaults otherwise. Fits 8 GB cards (no more 10 fps lock).",
             "Crowd and traffic density (Graphics → Visuals), 25% to 150%. Both presets use 75%.",
             "Audio → Game volume, 0% to 300%, for games that are too quiet. Music, speech and effects are set in the game's own Audio menu.",
             "Controls: GTA V and RDR2 keyboard layouts, and your saved layouts, under Layout.",
@@ -181,8 +192,6 @@ pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
         "1.5.1",
         "19 Dec 2026",
         &[
-            "Less flicker on cars, trees and windows: the Huatweni preset uses the game's own ray-tracing smoothing instead of the faster \"crisp\" tuning, and normal texture sharpness instead of NVIDIA's extra-sharp curve.",
-            "Huatweni preset: DLSS Balanced instead of Quality.",
             "Tools: \"Skip the intro\" (on skips it), and the Discord switch has three stops you can click: Off, Game (the game only) and Full (what you are doing too).",
         ],
     ),
@@ -201,7 +210,6 @@ pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
         "1.4.0",
         "19 Dec 2026",
         &[
-            "New \"For my love\" preset, tuned for a Ryzen 5 7600X and RTX 3060 Ti at 1440p 180 Hz: DLSS Balanced, 2× DLSS frame generation to a steady 60.",
             "Frame generation is called DLSS everywhere, as in VODKA: F10 and the launcher offer 2× to 6×.",
             "Smaller F9 HUD; the detailed view names the graphics card.",
         ],
@@ -222,7 +230,6 @@ pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
         &[
             "New Hotkeys tab: a full keyboard and mouse to see every binding and move any game action to another key.",
             "New Changelog page, above the version in the sidebar.",
-            "Huatweni preset: DLSS Quality, 2× frame generation at 60 fps (30 real), Ultra soft shadows, distant terrain shadows at max.",
             "Huatweni's Menu redesigned: dark glass, the launcher's Inter font, rounded cards; selected by default instead of the Christmas theme.",
             "Launcher folder cleaned: old backups, logs and installers removed.",
         ],
@@ -244,7 +251,6 @@ pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
         "Dec 2026",
         &[
             "Huatweni's Launcher: Larp More Better rebranded and built from source.",
-            "The Huatweni preset, tuned for the i7-14700KF and RTX 3080 at 1440p 180 Hz.",
             "DLSS frame generation working, 2 GB shader heap, G-Sync off, even frame pacing.",
             "Performance HUD and pipeline loading bar; an Alder Lake build of the engine.",
         ],

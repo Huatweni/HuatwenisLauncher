@@ -267,7 +267,7 @@ fn exhaustive_every_tab_every_row_every_choice_persists_through_lmb_toml() -> Re
     frame(&mut a)?;
     visit(&mut a, NAV, Page::Home)?;
     for (index, (name, _, _)) in PRESETS.iter().enumerate() {
-        click(&mut a, PRESET + index as u32)?;
+        click(&mut a, 10000 + index as u32)?;
         assert_eq!(assert_saved(&mut a)?.meta.profile, *name);
         frame(&mut a)?;
     }
@@ -284,15 +284,18 @@ fn exhaustive_every_tab_every_row_every_choice_persists_through_lmb_toml() -> Re
     );
     let mut visited = BTreeSet::new();
     let mut choices = 0;
+    visit(&mut a, NAV + 1, Page::Graphics)?;
     for (nav, page) in [
-        (NAV + 1, Page::Graphics),
-        (NAV + 2, Page::Display),
+        (SUB_NAV, Page::Graphics),
+        (SUB_NAV + 1, Page::Display),
+        (SUB_NAV + 2, Page::Hdr),
         (super::hotkeys::HK_MORE, Page::Controls),
-        (NAV + 4, Page::Audio),
-        (NAV + 5, Page::Tools),
+        (SUB_NAV + 4, Page::Audio),
+        (SUB_NAV + 5, Page::Tools),
+        (SUB_NAV + 6, Page::Overlay),
     ] {
         if page == Page::Controls {
-            visit(&mut a, NAV + 3, Page::Hotkeys)?;
+            visit(&mut a, SUB_NAV + 3, Page::Hotkeys)?;
         }
         visit(&mut a, nav, page)?;
         if page == Page::Graphics {
@@ -318,7 +321,6 @@ fn exhaustive_every_tab_every_row_every_choice_persists_through_lmb_toml() -> Re
             visit(&mut a, BACK, Page::Tools)?;
             visit(&mut a, HISTORY, Page::Snapshots)?;
             visit(&mut a, BACK, Page::Tools)?;
-            visit(&mut a, OVERLAY_PAGE, Page::Overlay)?;
         }
         let mut independent = Vec::new();
         for (i, row) in ROWS.iter().enumerate() {
@@ -326,6 +328,10 @@ fn exhaustive_every_tab_every_row_every_choice_persists_through_lmb_toml() -> Re
                 continue;
             }
             assert!(visited.insert(row.key));
+            if row.key == "ui_theme" {
+                // The theme is picked from the preview grid; its tests live in gui/tests.rs.
+                continue;
+            }
             match row.key {
                 "upscaler" | "hdr" => {
                     choices += exercise_rows(&mut a, &[i], &host)?;
@@ -822,13 +828,17 @@ fn verify_matrix_case(
         assert_eq!(next.display.vsync, restored);
     }
 
-    // Personal build: 9-12.5 GB cards (the RTX 3080 class) get the Huatweni preset.
-    let want = if a.hw.dedicated_mib.is_some_and(|m| (9000..=12800).contains(&m)) || gpu.preset == "high-end" {
-        "huatweni"
-    } else {
-        gpu.preset
+    // The recommendation follows the card's memory: 6 GB low-end, 8 GB Series S, 10-12 GB Series X.
+    let (rec, _) = a.recommended_preset();
+    let vram = a.hw.dedicated_mib.unwrap_or(0);
+    let want = match vram {
+        0 => rec,
+        v if v < 6000 => "low-end",
+        v if v < 9000 => "series-s",
+        v if v < 12000 => "series-x",
+        _ => rec,
     };
-    assert_eq!(PRESETS[a.recommended()].0, want);
+    assert_eq!(rec, want);
     let health = preflight::run_health_checks(&root, cfg, hw, None)?;
     let driver = health.checks.iter().find(|c| c.id == "driver.nvidia");
     assert_eq!(
@@ -965,8 +975,8 @@ fn fluxer_preset_switch_never_clobbers_user_display_addons_audio_visuals_or_cont
         Ok(())
     })?;
     for (resolution, presets) in [
-        ("3440x1440", &[3, 2, 4, 1][..]),
-        ("2560x1440", &[0, 1, 2, 3, 4][..]),
+        ("3440x1440", &[3, 2, 0, 1][..]),
+        ("2560x1440", &[0, 1, 2, 3][..]),
     ] {
         a.save_now("User resolution", |c| {
             c.set_resolution(resolution);
@@ -976,7 +986,7 @@ fn fluxer_preset_switch_never_clobbers_user_display_addons_audio_visuals_or_cont
         for &preset in presets {
             let before = saved(&a)?;
             frame(&mut a)?;
-            click(&mut a, PRESET + preset as u32)?;
+            click(&mut a, 10000 + preset as u32)?;
             let after = saved(&a)?;
             assert_eq!(after.meta.profile, PRESETS[preset].0);
             assert_eq!(after.display.resolution, resolution);
@@ -1003,11 +1013,11 @@ fn fluxer_preset_switch_never_clobbers_user_display_addons_audio_visuals_or_cont
             assert_eq!(after.graphics.game["motion_blur_scale"], "0.75");
             assert_eq!(after.graphics.movies, "intro");
             frame(&mut a)?;
-            click(&mut a, UNDO)?;
+            click(&mut a, 10011)?;
             assert_eq!(a.cfg, before);
             assert_eq!(saved(&a)?, before);
             frame(&mut a)?;
-            click(&mut a, PRESET + preset as u32)?;
+            click(&mut a, 10000 + preset as u32)?;
         }
     }
     assert_eq!(open(dir.path())?.cfg, a.cfg);
@@ -1020,7 +1030,8 @@ fn fluxer_hdr_peak_1300_and_paper_white_persist_unlocked() -> Result<()> {
     let hw = GPU_PROFILES[3].hardware();
     let mut a = configured_app(dir.path(), &hw)?;
     frame(&mut a)?;
-    visit(&mut a, NAV + 2, Page::Display)?;
+    visit(&mut a, NAV + 1, Page::Graphics)?;
+    visit(&mut a, SUB_NAV + 2, Page::Hdr)?;
     show(&mut a, "hdr")?;
     if !a.cfg.display.hdr {
         click(&mut a, row_id("hdr"))?;
@@ -1174,5 +1185,53 @@ fn fluxer_dirty_v053_v060_folder_migration_preserves_saves_and_quarantines_shade
     for (file, bytes) in save_files {
         assert_eq!(fs::read(saves.join(file))?, bytes);
     }
+    Ok(())
+}
+
+#[test]
+fn user_presets_save_apply_export_import_and_delete() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let hw = GPU_PROFILES[3].hardware();
+    let mut a = configured_app(dir.path(), &hw)?;
+    frame(&mut a)?;
+    click(&mut a, 10003)?; // PS5 Pro
+    a.save_now("tweak", |c| {
+        c.graphics.upscaler_mode = "performance".into();
+        c.overrides.insert("LARP_MOUSE_SENS".into(), "1.5".into());
+        Ok(())
+    })?;
+    // Name it and save.
+    frame(&mut a)?;
+    click(&mut a, 10012)?;
+    for c in "My Rig".chars() {
+        assert!(a.presets_char(c));
+    }
+    frame(&mut a)?;
+    click(&mut a, 10013)?;
+    assert_eq!(assert_saved(&mut a)?.meta.profile, "user:my-rig");
+    assert!(a.root.join("presets/my-rig.toml").is_file());
+    // Switch away, then apply it again.
+    click(&mut a, 10001)?; // Series S
+    assert_ne!(a.cfg.graphics.upscaler_mode, "performance");
+    frame(&mut a)?;
+    click(&mut a, 10100)?;
+    assert_eq!(a.cfg.graphics.upscaler_mode, "performance");
+    assert_eq!(a.cfg.overrides["LARP_MOUSE_SENS"], "1.5");
+    // Export writes a file; import brings it back under the same name.
+    frame(&mut a)?;
+    let Action::Reveal(path) = click(&mut a, 10101)? else { panic!("export should reveal the file") };
+    assert!(path.is_file());
+    // Delete needs a second click.
+    frame(&mut a)?;
+    click(&mut a, 10102)?;
+    assert!(a.root.join("presets/my-rig.toml").is_file());
+    click(&mut a, 10102)?;
+    assert!(!a.root.join("presets/my-rig.toml").is_file());
+    let inbox = a.root.join("presets/import");
+    fs::create_dir_all(&inbox)?;
+    fs::copy(&path, inbox.join("my-rig.toml"))?;
+    frame(&mut a)?;
+    click(&mut a, 10014)?;
+    assert!(a.root.join("presets/my-rig.toml").is_file());
     Ok(())
 }
