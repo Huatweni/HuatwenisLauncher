@@ -1,8 +1,4 @@
 use super::*;
-use image::{
-    DynamicImage,
-    imageops::{self, FilterType},
-};
 use larp_launcher::preflight::HealthSeverity;
 
 pub(crate) const WHITE: Rgba = Rgba::hex(0xf7f5ff);
@@ -62,26 +58,6 @@ pub(crate) fn boxy(p: &mut Painter, r: Rect, c: Rgba) {
     p.rect(r, c, 16.);
     p.border(r, LINE, 1., 16., None);
 }
-fn load_artwork(
-    root: &Path,
-    game: Option<&Path>,
-    state_art: &Path,
-    stem: &str,
-) -> Option<DynamicImage> {
-    let dirs = core::art::search_dirs(root, game.and_then(|g| g.parent()), Some(state_art));
-    core::art::load_custom_image(&dirs, stem)
-}
-fn shade(img: &mut image::RgbaImage, s: f32, x: f32, y: f32, left: f32, floor: f32) {
-    for (u, v, p) in img.enumerate_pixels_mut() {
-        let a = ((u as f32 / s - x - left) / 530.).clamp(0., 1.);
-        let b = ((v as f32 / s - y - 310.) / 237.).clamp(0., 1.);
-        let f = (floor + (1. - floor) * a) * (1. - b * b * (3. - 2. * b));
-        for (c, k) in p.0[..3].iter_mut().zip([16., 14., 32.]) {
-            *c = (k + (*c as f32 - k) * f) as u8
-        }
-        p.0[3] = 255;
-    }
-}
 /// The sidebar's navigation items, under the title; the sidebar is at the window's left edge.
 pub(crate) fn tab_rects() -> [Rect; 6] {
     std::array::from_fn(|i| Rect::new(16., 116. + i as f32 * 54., RAIL - 32., 46.))
@@ -96,72 +72,15 @@ fn readable_mib(mib: usize) -> String {
     format!("{:.0} GB", mib as f64 / 1024.)
 }
 impl AppState {
-    fn background(&mut self, w: u32, h: u32, s: f32, x: f32, y: f32) {
-        let home = self.page == Page::Home;
-        let cheap = self.live_resize;
-        if (self.backdrop.width, self.backdrop.height) == (w, h) && (self.resampled || cheap) {
-            if self.home_bg != home
-                && let Some(other) = &mut self.alternate
-            {
-                std::mem::swap(&mut self.backdrop, other);
-                self.home_bg = home;
-            }
+    fn background(&mut self, w: u32, h: u32) {
+        if (self.backdrop.width, self.backdrop.height) == (w, h) {
             return;
         }
-        self.resampled = !cheap;
-        let filter = if cheap {
-            FilterType::Nearest
-        } else {
-            FilterType::Triangle
-        };
-        self.alternate = None;
-        self.home_bg = home;
-        let root = self.root.clone();
-        let game = self.game.clone();
-        let art_dir = self.art.clone();
-        let (logo, hero) = self.sources.get_or_insert_with(|| {
-            (
-                load_artwork(&root, game.as_deref(), &art_dir, "logo"),
-                load_artwork(&root, game.as_deref(), &art_dir, "launcher_hero"),
-            )
-        });
-        let (logo, hero) = (logo.as_ref(), hero.as_ref());
-        self.custom_art = hero.is_some();
-        self.logo_art = logo.is_some();
-        let mut img = if let Some(hero) = hero {
-            let mut out = image::RgbaImage::from_pixel(w, h, image::Rgba([16, 14, 32, 255]));
-            let height = (w as f32 * 9. / 16.).round() as u32;
-            let resized = hero.resize_exact(w, height.max(1), filter);
-            imageops::overlay(&mut out, &resized, 0, 0);
-            out
-        } else {
-            let dusk = larp_ui::backdrop::dusk(w, h);
-            image::RgbaImage::from_raw(w, h, dusk.rgba).unwrap()
-        };
-        let mut plain = img.clone();
-        shade(&mut img, s, x, y, 70., 0.22);
-        if let Some(logo) = logo {
-            shade(&mut plain, s, x, y, 440., 0.09);
-            let mark = logo.resize_exact((356. * s) as u32, (200. * s) as u32, filter);
-            imageops::overlay(
-                &mut img,
-                &mark,
-                ((x + 40.) * s) as i64,
-                ((y + 104.) * s) as i64,
-            );
-            if !home {
-                std::mem::swap(&mut img, &mut plain)
-            }
-            self.alternate = Some(Image {
-                width: w,
-                height: h,
-                rgba: plain.into_raw(),
-            });
-        }
+        // Both renderers restore this opaque base before drawing the controls.
         self.backdrop = Image {
             width: w,
             height: h,
-            rgba: img.into_raw(),
+            rgba: [16, 14, 32, 255].repeat(w as usize * h as usize),
         };
         self.bg_revision += 1;
     }
@@ -324,7 +243,7 @@ impl AppState {
     pub fn paint(&mut self, spec: OutputSpec) -> Result<()> {
         let (w, h) = (spec.width, spec.height);
         let (s, x, y) = canvas(w, h);
-        self.background(w, h, s, x, y);
+        self.background(w, h);
         self.seq += 1;
         self.animate = false;
         let mut packet = std::mem::take(&mut self.packet);

@@ -794,6 +794,23 @@ impl LmbConfig {
         out
     }
 
+    // TEST7 setup preserves lmb.toml. Upgrade only the unedited owner preset on Play.
+    pub fn upgrade_stock_huatweni(&mut self) -> Result<bool> {
+        if self.meta.profile != "huatweni" || self.meta.console != "series-s" {
+            return Ok(false);
+        }
+        let mut old = Self::default();
+        old.apply_profile("console-like")?;
+        old.graphics.view_distance = "0.80".into();
+        if self.graphics != old.graphics || self.overrides != old.overrides
+            || self.display.resolution != old.display.resolution || self.display.frame_rate != 30
+            || self.display.frame_pacing != "manual" || !self.display.no_tearing {
+            return Ok(false);
+        }
+        self.apply_profile("huatweni")?;
+        Ok(true)
+    }
+
     /// Canonicalize profile name from UI/CLI aliases (`"PS5 Pro"`, `"High End PC"`, `"Cinematic"`, etc.).
     pub fn canonical_profile_name(name: &str) -> Option<&'static str> {
         if let Some((key, _, _)) = pacing_trial(name) {
@@ -827,6 +844,7 @@ impl LmbConfig {
             self.display.frame_pacing = "manual".into();
         }
 
+        let leaving_owner = self.meta.profile == "huatweni" && profile != "huatweni";
         let previous_trial = pacing_trial(&self.meta.profile);
         let was_huatweni = previous_trial.is_some()
             || ["huatweni", "for-my-love", "console-like"].iter().any(|p| self.meta.profile.eq_ignore_ascii_case(p));
@@ -853,6 +871,25 @@ impl LmbConfig {
             self.overrides.insert("LARP_FRAME_CAP".into(), (base * 2).to_string());
             self.dedup_canonical_game_keys();
             return Ok(());
+        }
+        if leaving_owner {
+            // Do not carry the 3080 settings into another GPU's preset.
+            let defaults = Self::default();
+            if self.graphics.mfg_unlocker == "on" {
+                self.graphics.mfg_unlocker = defaults.graphics.mfg_unlocker;
+            }
+            if self.graphics.streamline == "on" {
+                self.graphics.streamline = defaults.graphics.streamline;
+            }
+            if self.graphics.xess_fg == "off" {
+                self.graphics.xess_fg = defaults.graphics.xess_fg;
+            }
+            if self.graphics.sharpen_mode == "rcas" {
+                self.graphics.sharpen_mode = defaults.graphics.sharpen_mode;
+            }
+            if self.graphics.game.get("upscaler_sharpening").is_some_and(|v| v == "0.2") {
+                self.graphics.game.remove("upscaler_sharpening");
+            }
         }
         // Engine switches owned by the Huatweni preset. Only values that still
         // match the preset's own are removed, so a hand-edited override stays.
@@ -1052,14 +1089,8 @@ impl LmbConfig {
                 );
             }
             "huatweni" | "console-like" => {
-                // Tuned for i7-14700KF + RTX 3080 10 GB + 1440p 180 Hz fixed refresh.
-                // v1.6, VODKA-style: the Series S profile (the title's lighter internal
-                // budgets) leaves room for DLSS Quality (1712x960), the cleaner picture.
-                // 2x frame generation locked at 60 shown fps puts every picture on exactly
-                // three refreshes of 180 Hz, so motion stays even without G-Sync.
-                // The title paces the 30 real frames itself. Left unlimited, the engine
-                // hands the 90 cap to Streamline's Reflex limiter, which then applies the
-                // 33 ms base interval to *shown* frames: 10 real fps (seen in play.log).
+                // Series S leaves headroom for DLSS Quality on a 10 GB RTX 3080.
+                // Pace 30 rendered frames at the source, cap generated output at 60.
                 self.meta.console = "series-s".into();
                 self.display.frame_rate = 30;
                 self.display.no_tearing = true;
@@ -1068,19 +1099,33 @@ impl LmbConfig {
                 // DLSS 310.9 would pick its 2nd-gen model (M) on its own, which is
                 // slow on RTX 30 cards; K is the sharp transformer that suits Ampere.
                 self.graphics.dlss_preset = "k".into();
-                // 80% object detail distance, 75% crowds and traffic: VODKA's numbers,
-                // fewer draws and less memory with little visible change.
-                // Only an explicit console-like trial restores the title's 100% distance.
-                // Old environment settings would otherwise override the trial on launch.
-                self.graphics.view_distance = if profile == "console-like" {
-                    for key in ["LARP_LOD_SCALE_DEFAULT", "LARP_UPSCALER", "LARP_UPSCALER_SCALE",
-                                "LARP_DLSS_PRESET", "LARP_TEXTURE_BIAS"] {
+                // Console draw distance, below the earlier 125% experiment.
+                self.graphics.view_distance = "1.00".into();
+                for key in ["LARP_LOD_SCALE_DEFAULT", "LARP_UPSCALER", "LARP_UPSCALER_SCALE",
+                            "LARP_DLSS_PRESET", "LARP_TEXTURE_BIAS"] {
+                    self.overrides.remove(key);
+                }
+                if profile == "huatweni" {
+                    // The v0.7 engine does not request the external DLL in auto mode.
+                    self.graphics.streamline = "on".into();
+                    self.graphics.mfg_unlocker = "on".into();
+                    self.graphics.xess_fg = "off".into();
+                    self.graphics.frame_warp = "off".into();
+                    self.graphics.frame_warp_with_fg = false;
+                    self.graphics.sharpen_mode = "rcas".into();
+                    for (key, value) in [
+                        ("upscaler_sharpening", "0.2"), ("motion_blur", "off"),
+                        ("directional_shadow_quality", "high"), ("shadow_soft_shadows", "low"),
+                        ("shadow_alpha_shadow_quality", "high"), ("shadow_long_shadows", "on"),
+                    ] {
+                        self.graphics.game.insert(key.into(), value.into());
+                    }
+                    for key in ["LARP_MFG_UNLOCKER", "LARP_FG_BACKEND", "LARP_FRAME_GENERATOR",
+                                "LARP_FRAME_GENERATION", "LARP_FRAME_WARP", "LARP_XESS_FG",
+                                "LARP_FRAME_RATE", "LARP_REFLEX", "LARP_SHARPEN_MODE"] {
                         self.overrides.remove(key);
                     }
-                    "1.00".into()
-                } else {
-                    "0.80".into()
-                };
+                }
                 // The blur fix the owner confirmed on this PC: no depth of field, no heatwave.
                 self.graphics.depth_of_field = false;
                 self.graphics.heatwave = false;
@@ -2608,10 +2653,30 @@ future_ui_flag = \"keep\"\n";
     }
 
     #[test]
+    fn stock_owner_update_enables_ampere_fg_once_and_preserves_custom_settings() {
+        let mut cfg = LmbConfig::default();
+        cfg.apply_profile("console-like").unwrap();
+        cfg.meta.profile = "huatweni".into();
+        cfg.graphics.view_distance = "0.80".into();
+        let mut custom = cfg.clone();
+        custom.graphics.mfg_unlocker = "off".into();
+        assert!(!custom.upgrade_stock_huatweni().unwrap());
+        assert!(cfg.upgrade_stock_huatweni().unwrap());
+        let mut saved = LmbConfig::parse(&cfg.serialize()).unwrap();
+        assert!(!saved.upgrade_stock_huatweni().unwrap());
+        assert_eq!(saved.graphics.mfg_unlocker, "on");
+        assert_eq!(saved.graphics.streamline, "on");
+        assert_eq!(saved.graphics.sharpen_mode, "rcas");
+        assert_eq!(saved.graphics.game["upscaler_sharpening"], "0.2");
+        assert_eq!(saved.display.resolution, "match_monitor");
+        assert_eq!(saved.graphics.view_distance, "1.00");
+    }
+
+    #[test]
     fn console_trial_is_explicit_and_survives_reload() {
         let mut cfg = LmbConfig::default();
         cfg.apply_profile("huatweni").unwrap();
-        assert_eq!(cfg.graphics.view_distance, "0.80");
+        assert_eq!(cfg.graphics.view_distance, "1.00");
         cfg.graphics.view_distance = "1.50".into();
         cfg.graphics.stream_budget = 4400;
         cfg.overrides.insert("LARP_LOD_SCALE_DEFAULT".into(), "1.50".into());

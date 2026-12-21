@@ -356,14 +356,8 @@ pub struct AppState {
     pub text: Option<TextSystem>,
     seq: u64,
     pub backdrop: Image,
-    alternate: Option<Image>,
-    pub home_bg: bool,
     pub bg_revision: u64,
-    sources: Option<(Option<image::DynamicImage>, Option<image::DynamicImage>)>,
-    custom_art: bool,
-    logo_art: bool,
     pub live_resize: bool,
-    resampled: bool,
     springs: std::collections::HashMap<u32, Spring>,
     pub animate: bool,
     pub os_reduce: bool,
@@ -557,14 +551,8 @@ impl AppState {
             text: Some(TextSystem::new()),
             seq: 0,
             backdrop: Image::new(0, 0),
-            alternate: None,
-            home_bg: false,
             bg_revision: 0,
-            sources: None,
-            custom_art: false,
-            logo_art: false,
             live_resize: false,
-            resampled: true,
             springs: Default::default(),
             animate: false,
             os_reduce: false,
@@ -1269,7 +1257,7 @@ impl AppState {
         self.springs.remove(&901);
     }
     pub fn tick(&self) -> bool {
-        self.animate || self.polling() || self.until > 0. || !self.resampled
+        self.animate || self.polling() || self.until > 0.
     }
     fn start(
         &mut self,
@@ -2130,6 +2118,13 @@ impl AppState {
         ensure!(self.launch.is_none(), "The game is already starting");
         if let Some(reason) = &self.banner {
             bail!("{reason}")
+        }
+        let mut updated = self.cfg.clone();
+        if updated.upgrade_stock_huatweni()? {
+            self.save_now("Updated Huatweni preset for RTX 3080", |cfg| {
+                *cfg = updated;
+                Ok(())
+            })?;
         }
         if let Err(e) = launch::preflight(&self.root, &self.hw) {
             let reason = format!("{e:#}");

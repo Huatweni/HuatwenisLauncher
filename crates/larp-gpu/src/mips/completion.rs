@@ -27,6 +27,22 @@ impl Completion {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert(&mut self, piece: (u32, u32)) {
+        self.extend([piece]);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove(&mut self, &(level, slice): &(u32, u32)) {
+        if level >= 32 || slice >= 2048 {
+            self.overflow.remove(&(level, slice));
+        } else if slice == 0 {
+            self.first &= !(1 << level);
+        } else if let Some(bits) = self.other.get_mut(slice as usize - 1) {
+            *bits &= !(1 << level);
+        }
+    }
+
     pub(crate) fn missing(&self, from: u32, end: u32, slices: u32) -> usize {
         if end <= from || slices == 0 {
             return 0;

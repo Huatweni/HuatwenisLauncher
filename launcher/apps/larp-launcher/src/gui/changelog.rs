@@ -7,6 +7,16 @@ pub(crate) const CHANGELOG: u32 = 1070;
 /// (version, date, changes), newest first. The first entry is this build's version.
 pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
     (
+        "1.6.5-TEST8",
+        "21 Dec 2026",
+        &[
+            "Huatweni preset enables the installed MFG Unlocker and Streamline for DLSS 2x on the RTX 3080.",
+            "Target 30 rendered frames and 60 displayed at 1440p with DLSS Quality K, RCAS 0.20 and 100% view distance.",
+            "Play updates the stock TEST7 Huatweni preset. For custom settings, select Huatweni again to apply the new tuning.",
+            "Remove the launcher background image.",
+        ],
+    ),
+    (
         "1.6.5-TEST7",
         "21 Dec 2026",
         &[

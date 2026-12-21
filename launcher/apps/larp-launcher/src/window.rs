@@ -47,7 +47,7 @@ struct Chain {
     latency: HANDLE,
     heap: ID3D12DescriptorHeap,
     cmd: OneShot,
-    background: [Option<Background>; 2],
+    background: Option<Background>,
     bg_rev: u64,
     atlas: u64,
     occluded: bool,
@@ -129,7 +129,7 @@ impl Chain {
                 latency,
                 heap,
                 cmd,
-                background: [None, None],
+                background: None,
                 bg_rev: 0,
                 atlas: 0,
                 occluded: false,
@@ -159,10 +159,10 @@ impl Chain {
                 self.atlas = 0;
             }
             if self.bg_rev != a.bg_revision {
-                self.background = [None, None];
+                self.background = None;
                 self.bg_rev = a.bg_revision;
             }
-            let background = &mut self.background[a.home_bg as usize];
+            let background = &mut self.background;
             if background.is_none() {
                 *background = Some(Background::upload(&mut self.gpu, &a.backdrop)?);
             }

@@ -109,9 +109,6 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
         .unwrap_or(core::state_dir()?.join("art"));
     let dropin = source.join("bin/version.json").is_file();
     let mut a = fixture(root, dropin.then_some(source), art)?;
-    if std::env::var_os("LARP_SMOKE_ART").is_some() {
-        ensure!(a.art.join("launcher_hero.png").is_file() && a.art.join("logo.png").is_file());
-    }
     #[cfg(windows)]
     let mut surface = crate::window::Surface::new(true)?;
     renderer_contracts()?;
@@ -138,9 +135,10 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     };
     a.goto(Page::Setup(1));
     draw(&mut a, "01_firerun")?;
-    if std::env::var_os("LARP_SMOKE_ART").is_some() {
-        ensure!(a.custom_art && a.logo_art, "Art decoding failed")
-    }
+    ensure!(
+        a.backdrop.rgba.chunks_exact(4).all(|p| p == [16, 14, 32, 255]),
+        "Expected a solid launcher background"
+    );
     a.input(Input::Pad(4096))?;
     ensure!(a.page == Page::Setup(2));
     draw(&mut a, "")?;
@@ -247,10 +245,8 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     #[cfg(not(windows))]
     let renderer = "soft";
     let result = format!(
-        "PASS renderer={renderer} release={} verified_dropin={dropin} art={} logo={} frames={} presets=high-end,ps5-pro warp=fixed custom_cap=165 VDF={} slots=5 ZIP={} entries={} crash=0x887A0005 renderer_contracts=ok",
+        "PASS renderer={renderer} release={} verified_dropin={dropin} background=solid frames={} presets=high-end,ps5-pro warp=fixed custom_cap=165 VDF={} slots=5 ZIP={} entries={} crash=0x887A0005 renderer_contracts=ok",
         a.version,
-        a.custom_art,
-        a.logo_art,
         a.seq,
         bytes.len(),
         zip.metadata()?.len(),
