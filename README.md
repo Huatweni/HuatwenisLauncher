@@ -1,6 +1,6 @@
 # Huatweni's Launcher
 
-Huatweni's Launcher is a personal Windows build of [larp-more-better](https://github.com/larp-more-better/larp-more-better), an unofficial runtime that runs the Xbox Series (GDK) build of GTA VI on PC. It bundles:
+Huatweni's Launcher is a personal Windows build that combines two open-source projects: [larp-more-better](https://github.com/larp-more-better/larp-more-better) and [VODKA](https://github.com/skuza-oss/vodka). Together they form an unofficial runtime that runs Xbox Series (GDK) game builds on PC. It bundles:
 
 - the engine (`bin\larp.exe` and a CPU-tuned `bin\larp-alderlake.exe`),
 - a desktop launcher (`huatweni-launcher.exe`) with settings (GitHub update checks start with v1.6.5-TEST6),
@@ -36,8 +36,8 @@ The source for each release is published in this repository as tagged snapshots 
 
 ## Credits
 
-- **VODKA** and **larp-more-better** are the upstream projects this build combines. Credit goes to both.
+- **[larp-more-better](https://github.com/larp-more-better/larp-more-better)** and **[VODKA](https://github.com/skuza-oss/vodka)** are the two upstream projects this build combines. Credit goes to both.
 - The original larp-more-better README is kept at [docs/larp-more-better-README.md](docs/larp-more-better-README.md).
 - The build lineage, including the larp-frontier foundation, is recorded in [CREDITS.md](CREDITS.md).
 
-Huatweni's Launcher is an unofficial project. It is not affiliated with Rockstar Games, Take-Two Interactive, Microsoft or Xbox.
+Huatweni's Launcher is an unofficial project. It is not affiliated with, endorsed by or sponsored by any game developer or publisher, Microsoft or Xbox. All trademarks belong to their owners.
