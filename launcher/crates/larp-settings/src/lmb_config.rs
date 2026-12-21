@@ -252,6 +252,7 @@ impl Default for GraphicsConfig {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ControlsConfig {
+    pub first_person_fov: u32,
     pub kbm_enabled: bool,
     pub keyboard_driving: bool,
     pub mixed_input: bool,
@@ -279,6 +280,7 @@ pub struct ControlsConfig {
 impl Default for ControlsConfig {
     fn default() -> Self {
         Self {
+            first_person_fov: 0,
             kbm_enabled: true,
             keyboard_driving: false,
             mixed_input: true,
@@ -333,6 +335,10 @@ pub struct UiConfig {
     pub panel_corner: String,
     pub panel_opacity: u32,
     pub panel_scale: u32,
+    pub ui_theme: String,
+    pub skip_splash: bool,
+    pub test_builds: bool,
+    pub update_feed: String,
     pub panel_color: String,
     pub advisor: bool,
     pub reduce_motion: bool,
@@ -349,6 +355,10 @@ impl Default for UiConfig {
             panel_corner: "top-right".into(),
             panel_opacity: 75,
             panel_scale: 100,
+            ui_theme: "graphite".into(),
+            skip_splash: false,
+            test_builds: false,
+            update_feed: String::new(),
             panel_color: "graphite".into(),
             advisor: true,
             reduce_motion: false,
@@ -626,6 +636,7 @@ impl LmbConfig {
 
         // [controls]
         out.push_str("\n[controls]\n");
+        write_u32(&mut out, "first_person_fov", copy.controls.first_person_fov);
         write_bool(&mut out, "kbm_enabled", copy.controls.kbm_enabled);
         write_bool(&mut out, "keyboard_driving", copy.controls.keyboard_driving);
         write_bool(&mut out, "mixed_input", copy.controls.mixed_input);
@@ -683,6 +694,10 @@ impl LmbConfig {
         write_str(&mut out, "panel_corner", &copy.ui.panel_corner);
         write_u32(&mut out, "panel_opacity", copy.ui.panel_opacity);
         write_u32(&mut out, "panel_scale", copy.ui.panel_scale);
+        write_str(&mut out, "ui_theme", &copy.ui.ui_theme);
+        write_bool(&mut out, "skip_splash", copy.ui.skip_splash);
+        write_bool(&mut out, "test_builds", copy.ui.test_builds);
+        write_str(&mut out, "update_feed", &copy.ui.update_feed);
         write_str(&mut out, "panel_color", &copy.ui.panel_color);
         write_bool(&mut out, "advisor", copy.ui.advisor);
         write_bool(&mut out, "reduce_motion", copy.ui.reduce_motion);
@@ -714,6 +729,38 @@ impl LmbConfig {
             (
                 "LARP_OVERLAY_LEGACY",
                 "# LARP_OVERLAY_LEGACY = \"1\"       # classic compact FPS counter (or press Shift+F9 in-game)\n",
+            ),
+            (
+                "LARP_DETAIL_DISTANCE",
+                "# LARP_DETAIL_DISTANCE = \"0\"  # restore original building and object texture distances\n",
+            ),
+            (
+                "LARP_DSTORAGE_MIP_PRIORITY",
+                "# LARP_DSTORAGE_MIP_PRIORITY = \"0\"  # disable the DirectStorage mip scheduling boost\n",
+            ),
+            (
+                "LARP_DSTORAGE_TRACE",
+                "# LARP_DSTORAGE_TRACE = \"1\"  # log DirectStorage queue and read times\n",
+            ),
+            (
+                "LARP_KEPT_MID_LIMIT",
+                "# LARP_KEPT_MID_LIMIT = \"0\"  # restore the smaller midrange texture cache\n",
+            ),
+            (
+                "LARP_KEPT_DETAIL",
+                "# LARP_KEPT_DETAIL = \"1\"  # give recent fine mip levels a second chance in the cache\n",
+            ),
+            (
+                "LARP_DSTORAGE_BARRIER_PRIO",
+                "# LARP_DSTORAGE_BARRIER_PRIO = \"1\"  # prioritize final reads at stalled barriers\n",
+            ),
+            (
+                "LARP_SHADOW_TRACE",
+                "# LARP_SHADOW_TRACE = \"1\"  # log texture slot waits and releases every 30 seconds\n",
+            ),
+            (
+                "LARP_POPIN_TRACE",
+                "# LARP_POPIN_TRACE = \"1\"  # log texture changes and waits every 30 seconds\n",
             ),
             (
                 "LARP_PREWARM_TIER",
@@ -883,7 +930,7 @@ impl LmbConfig {
             ("subsurface_scatter_quality", "high"),
             ("tessellation", "high"),
             ("texture_quality", "high"),
-            ("volumetrics_quality", "medium"),
+            ("volumetrics_quality", "high"),
             ("water_quality", "high"),
             ("async_compute_enabled", "off"),
             ("damage_models_enabled", "on"),
@@ -920,8 +967,8 @@ impl LmbConfig {
             ("global_illumination_quality", "high"),
             ("reflection_quality", "high"),
             ("mirror_quality", "high"),
-            ("directional_shadow_quality", "high"),
-            ("local_shadow_quality", "high"),
+            ("directional_shadow_quality", "low"),
+            ("local_shadow_quality", "low"),
             ("shadow_soft_shadows", "high"),
             ("directional_screen_space_shadow_quality", "2"),
         ];
@@ -1517,6 +1564,10 @@ impl LmbConfig {
                 }
             }
             "controls" => match lower_key.as_str() {
+                "first_person_fov" => {
+                    self.controls.first_person_fov =
+                        as_u32(&val).filter(|v| (60..=120).contains(v)).unwrap_or(0);
+                }
                 "kbm_enabled" => {
                     if let Some(b) = as_bool(&val) {
                         self.controls.kbm_enabled = b;
@@ -1674,6 +1725,10 @@ impl LmbConfig {
                         self.ui.panel_scale = n;
                     }
                 }
+                "ui_theme" => self.ui.ui_theme = as_string(&val),
+                "skip_splash" => if let Some(b) = as_bool(&val) { self.ui.skip_splash = b; },
+                "test_builds" => if let Some(b) = as_bool(&val) { self.ui.test_builds = b; },
+                "update_feed" => self.ui.update_feed = as_string(&val),
                 "panel_color" => self.ui.panel_color = as_string(&val).to_ascii_lowercase(),
                 "advisor" => {
                     if let Some(b) = as_bool(&val) {
@@ -2206,7 +2261,7 @@ my_list = [\"a\", \"b\"]\n";
         ["low-end", "series-s", "series-x", "ps5-pro", "high-end", "huatweni", "for-my-love"];
     const PS5_PRO_QUALITY: &str = "\
         lighting_quality=high particle_quality=high subsurface_scatter_quality=high tessellation=high \
-        texture_quality=high volumetrics_quality=medium water_quality=high async_compute_enabled=off \
+        texture_quality=high volumetrics_quality=high water_quality=high async_compute_enabled=off \
         damage_models_enabled=on decal_quality=high decoration_resolution_shift=0 deepsurface_quality=high \
         fur_display_quality=high hair_gpu_memory_budget=high hair_simulation_quality=high \
         texture_streaming_quality=medium ped_max_texture_quality=high ped_prop_max_texture_quality=high \
@@ -2216,7 +2271,7 @@ my_list = [\"a\", \"b\"]\n";
         water_lighting_quality=high water_simulation_quality=high water_surface_wave_sim_quality=high \
         weapon_max_texture_quality=medium map_msaa=on vrs_enabled=off timecycle_quality=medium bvh_quality=ultra \
         rt_directional_shadows=low rt_lod_light_shadows=on rt_dynamic_shadows=on global_illumination_quality=high \
-        reflection_quality=high mirror_quality=high directional_shadow_quality=high local_shadow_quality=high \
+        reflection_quality=high mirror_quality=high directional_shadow_quality=low local_shadow_quality=low \
         shadow_soft_shadows=high directional_screen_space_shadow_quality=2";
     const HIGH_END_QUALITY: &str = "\
         particle_quality=ultra subsurface_scatter_quality=ultra tessellation=ultra texture_quality=ultra \
@@ -2630,6 +2685,14 @@ future_ui_flag = \"keep\"\n";
         assert!(out.contains("# LARP_TEXTURE_BIAS = \"nvidia\""));
         assert!(out.contains("# LARP_DLSS_RR_PRESET = \"d\""));
         assert!(out.contains("# LARP_PREWARM_TIER = \"fast\""));
+        assert!(out.contains("# LARP_DETAIL_DISTANCE = \"0\""));
+        assert!(out.contains("# LARP_DSTORAGE_MIP_PRIORITY = \"0\""));
+        assert!(out.contains("# LARP_DSTORAGE_TRACE = \"1\""));
+        assert!(out.contains("# LARP_KEPT_DETAIL = \"1\""));
+        assert!(out.contains("# LARP_DSTORAGE_BARRIER_PRIO = \"1\""));
+        assert!(out.contains("# LARP_SHADOW_TRACE = \"1\""));
+        assert!(out.contains("# LARP_POPIN_TRACE = \"1\""));
+        assert!(out.contains("# LARP_KEPT_MID_LIMIT = \"0\""));
         assert_eq!(LmbConfig::parse(&out).unwrap(), cfg);
 
         for preset in PRESET_NAMES {
@@ -2662,5 +2725,19 @@ fn density_text(val: &TomlValue) -> String {
     match n {
         Some(v) if v.is_finite() => format!("{}%", v.clamp(0.0, 150.0).round() as u32),
         _ => "100%".into(),
+    }
+}
+
+#[test]
+fn ui_preferences_round_trip() {
+    let mut cfg = LmbConfig::parse("").unwrap();
+    assert_eq!(cfg.ui.ui_theme, "graphite");
+    assert!(!cfg.ui.skip_splash && !cfg.ui.test_builds);
+    cfg.ui.skip_splash = true;
+    cfg.ui.test_builds = true;
+    cfg.ui.update_feed = "C:/Builds".into();
+    for theme in crate::theme::THEMES {
+        cfg.ui.ui_theme = theme.id.into();
+        assert_eq!(LmbConfig::parse(&cfg.serialize()).unwrap().ui, cfg.ui);
     }
 }

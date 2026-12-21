@@ -161,6 +161,7 @@ rows! {
         KbmEnabled => "Mouse & Keyboard",
         ControlPreset => "Keyboard & Mouse Preset",
         KeyboardDriving => "Keyboard Driving",
+        FirstPersonFov => "First-Person FOV (Experimental)",
         FirstPerson => "First-Person View",
     }
     Controllers {
@@ -195,6 +196,8 @@ impl NativeRow {
         match self.id {
             NativeRowId::LivePreview => Control::Toggle,
             NativeRowId::GraphicsPreset => Control::Choice,
+            // A linear slider cannot step directly from Off to 60 degrees.
+            NativeRowId::Setting(SettingId::FirstPersonFov) => Control::Choice,
             NativeRowId::Setting(id) => id.spec().control,
         }
     }
@@ -635,7 +638,7 @@ mod tests {
         for (tab, expected) in [
             (DISPLAY_TAB, 9),
             (GRAPHICS_TAB, 20),
-            (CONTROLS_TAB, 9),
+            (CONTROLS_TAB, 10),
             (UI_TAB, 1),
         ] {
             assert_eq!(
@@ -653,8 +656,8 @@ mod tests {
         register_text().unwrap();
         let captions: usize = ROWS.iter().filter(|row| row.control() == Control::Choice)
             .map(|row| row.option_count() as usize).sum();
-        // RCAS adds one option label. Its combined row caption is counted above.
-        assert_eq!(seen.len(), 397 + captions);
+        // Includes the two new 16:10 labels. Combined row captions are counted above.
+        assert_eq!(seen.len(), 464 + captions);
     }
 
     #[test]
@@ -760,7 +763,7 @@ mod tests {
         );
         assert_eq!(
             labels(Group::KeyboardMouse),
-            ["Mouse & Keyboard", "Keyboard & Mouse Preset", "Keyboard Driving", "First-Person View"]
+            ["Mouse & Keyboard", "Keyboard & Mouse Preset", "Keyboard Driving", "First-Person FOV (Experimental)", "First-Person View"]
         );
         assert_eq!(
             labels(Group::Controllers),

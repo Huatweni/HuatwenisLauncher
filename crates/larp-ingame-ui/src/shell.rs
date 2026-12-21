@@ -5,6 +5,8 @@ use larp_ui::text::TextSystem;
 use larp_ui::theme::{SPRING_FOCUS, SPRING_SHEET, SPRING_SNAP, SPRING_TOAST};
 use larp_ui::views::Painter;
 
+mod theme;
+
 use crate::achievements::{
     ACHIEVEMENT_TOAST_FADE_S, ACHIEVEMENT_TOAST_HOLD_S, ACHIEVEMENT_TOAST_QUEUE_CAP,
     AchievementFilter, AchievementNotice, AchievementSettingsView, AchievementsSnapshot,
@@ -1574,6 +1576,9 @@ impl OverlayShell {
             error = p
                 .error()
                 .or((p.depth() != 0).then_some(PacketError::ClipDepth));
+            let boot = view.prewarm.is_some_and(|v| v.look == crate::prewarm::PrewarmLook::Boot);
+            let palette = theme::current();
+            packet.map_colors(|color| theme::map(color, palette, boot));
         }
         packet.finish();
         packet.set_atlas_generation(text.atlas().generation());

@@ -111,9 +111,10 @@ pub enum SettingId {
     SharpenMode,
     DsTriggers,
     DsHaptics,
+    FirstPersonFov,
 }
 
-pub const SETTING_COUNT: usize = 41;
+pub const SETTING_COUNT: usize = 42;
 
 impl SettingId {
     pub const ALL: [SettingId; SETTING_COUNT] = [
@@ -158,6 +159,7 @@ impl SettingId {
         SettingId::SharpenMode,
         SettingId::DsTriggers,
         SettingId::DsHaptics,
+        SettingId::FirstPersonFov,
     ];
 
     pub const fn index(self) -> usize {
@@ -693,7 +695,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         advanced: false,
         when: When::Start,
         control: Control::Choice,
-        options: &["Match monitor", "5120x2160", "3840x2160", "5120x1440", "3840x1600", "3440x1440", "2560x1440", "2560x1080", "1920x1080", "1664x936", "1280x720"],
+        options: &["Match monitor", "5120x2160", "3840x2160", "5120x1440", "3840x1600", "3440x1440", "2560x1600", "2560x1440", "2560x1080", "1920x1200", "1920x1080", "1664x936", "1280x720"],
         default: 0,
         blurb: ["Sets the title display size at startup.", "Match monitor uses the launcher display size."],
     },
@@ -835,6 +837,21 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: OFF_ON,
         default: 1,
         blurb: ["Plays game audio through the DualSense haptic motors.", "Changes apply immediately."],
+    },
+    SettingSpec {
+        id: SettingId::FirstPersonFov,
+        label: "First-person FOV (Experimental)",
+        home: Tab::Controls,
+        quick: false,
+        advanced: false,
+        when: When::Now,
+        control: Control::Slider,
+        options: &["Off", "60°", "61°", "62°", "63°", "64°", "65°", "66°", "67°", "68°", "69°", "70°", "71°", "72°", "73°", "74°", "75°", "76°", "77°", "78°", "79°", "80°", "81°", "82°", "83°", "84°", "85°", "86°", "87°", "88°", "89°", "90°", "91°", "92°", "93°", "94°", "95°", "96°", "97°", "98°", "99°", "100°", "101°", "102°", "103°", "104°", "105°", "106°", "107°", "108°", "109°", "110°", "111°", "112°", "113°", "114°", "115°", "116°", "117°", "118°", "119°", "120°"],
+        default: 0,
+        blurb: [
+            "Experimental: base horizontal first-person view at 16:9.",
+            "Off keeps the game's own view. Game build 1.0.2.1 only.",
+        ],
     },
 ];
 
@@ -1111,6 +1128,8 @@ mod tests {
         assert_eq!(s.get(SettingId::PadChord), value::ON, "Start and Select open the quick panel");
         assert_eq!(s.label(SettingId::PadFirstPerson), "L3 + R3");
         assert_eq!(s.label(SettingId::WindowMode), "Borderless");
+        assert_eq!(s.label(SettingId::FirstPersonFov), "Off");
+        assert_eq!(SettingId::FirstPersonFov.spec().options[61], "120\u{b0}");
         assert_eq!(s.label(SettingId::HdrBrightness), "1.00");
         assert_eq!(s.label(SettingId::SharpenMode), "NIS");
         assert_eq!((s.get(SettingId::DsTriggers), s.get(SettingId::DsHaptics)), (value::ON, value::ON));

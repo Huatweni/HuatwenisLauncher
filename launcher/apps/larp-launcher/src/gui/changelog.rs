@@ -7,6 +7,77 @@ pub(crate) const CHANGELOG: u32 = 1070;
 /// (version, date, changes), newest first. The first entry is this build's version.
 pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
     (
+        "1.6.5-TEST6",
+        "21 Dec 2026",
+        &[
+            "Turn on the low-room texture trim by default. Set LARP_TRIM_LOW_ROOM=0 to turn it off.",
+            "Turn on Streamline hitch recovery by default.",
+            "Add the VODKA #4800 resident texture heaps for read-only textures, with fallback and VRAM accounting.",
+            "Launcher: the Update button reads GitHub Releases. Stable builds show a pop-up; TEST builds need Test builds on.",
+        ],
+    ),
+    (
+        "1.6.5-TEST5",
+        "21 Dec 2026",
+        &[
+            "Use LARP_SHADOW_TRACE=1 to log texture waits that may affect shadows. The trace covers all draws.",
+            "Test keeping recently released detailed textures longer within the same cache limit with LARP_KEPT_DETAIL=1.",
+            "Try LARP_DSTORAGE_BARRIER_PRIO=1 to prioritize the final reads of a stalled streaming batch.",
+        ],
+    ),
+    (
+        "1.6.5-TEST4",
+        "21 Dec 2026",
+        &[
+            "Test a 12.5% increase in building and object texture distances when the game uses a scale of 1.0.",
+            "Keep more texture detail cached on supported midrange cards when memory is available.",
+            "Give small mip requests a head start in DirectStorage and add optional texture and read latency logs.",
+        ],
+    ),
+    (
+        "1.6.5-TEST3",
+        "21 Dec 2026",
+        &[
+            "RCAS now limits isolated bright speckles after sharpening when the speckle filter is enabled.",
+            "Frame generation diagnostics now include history resets from the game and missing camera history.",
+        ],
+    ),
+    (
+        "1.6.5-TEST2",
+        "21 Dec 2026",
+        &[
+            "Ported texture filtering and video memory fixes from 0.8.0.",
+            "Added 16:10 display modes, an experimental first-person field of view slider and an optional classic FPS counter.",
+            "Added support for importing wrapped save backups and read-only Windows checks.",
+        ],
+    ),
+    (
+        "1.6.5-TEST",
+        "21 Dec 2026",
+        &[
+            "Removed the \"update available / Download release\" banner and the \"Check for updates\" setting. They came from the upstream larp-more-better release check and could offer to replace this build.",
+        ],
+    ),
+    (
+        "1.6.4-TEST2",
+        "21 Dec 2026",
+        &[
+            "Optional smooth frame pacing (LARP_SMOOTH_PACING=1) for steadier frame times, like VODKA 0.9. Off by default.",
+            "Optional video memory help with frame generation (LARP_VRAM_FG=1) and lower paging priority for idle read-only textures (LARP_RO_TEX_HEAPS=1). Off by default.",
+            "Optional shimmer and headlight speckle clamp (LARP_SPEC_CLAMP=1) and yellow tint reduction (LARP_YELLOW_CAST=0 to 1), needs RCAS sharpening. Off by default.",
+            "Optional sharper fine detail trial for hair and other atlas textures (LARP_HAIR_FIX=1). Off by default.",
+        ],
+    ),
+    (
+        "1.6.4-TEST",
+        "21 Dec 2026",
+        &[
+            "Mouse clicks are now held back while shaders are still being prepared, like Space and controller buttons.",
+            "Optional trial (LARP_TRIM_LOW_ROOM=1): frees unused textures sooner when video memory is almost full. Off by default.",
+            "Optional frame generation trace (LARP_FG_TRACE=1) logs jitter, motion vectors and resets for checking FG quality. Off by default.",
+        ],
+    ),
+    (
         "1.6.3",
         "21 Dec 2026",
         &[

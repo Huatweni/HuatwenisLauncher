@@ -2652,18 +2652,20 @@ impl Presenting {
             let hr = turn.present_swap_chain_for(frame_id, || unsafe {
                 self.swap_chain.Present(sync_interval, flags)
             });
-            crate::host::presented(hr);
-            crate::overlay::ingame::frame_presented_with(1);
+            if crate::host::presented(hr) {
+                crate::overlay::ingame::frame_presented_with(1);
+                PRESENTED.fetch_add(1, Relaxed);
+            }
             turn.presented();
-            PRESENTED.fetch_add(1, Relaxed);
             return true;
         }
         // SAFETY: the swap chain is owned by GRAPHICS and the current buffer was written there;
         // `with_present` serializes Present calls without stalling graphics queue submissions (#100).
         let hr = host.with_present(|| unsafe { self.swap_chain.Present(sync_interval, flags) });
-        crate::host::presented(hr);
-        crate::overlay::ingame::frame_presented_with(1);
-        PRESENTED.fetch_add(1, Relaxed);
+        if crate::host::presented(hr) {
+            crate::overlay::ingame::frame_presented_with(1);
+            PRESENTED.fetch_add(1, Relaxed);
+        }
         true
     }
 
@@ -3076,6 +3078,57 @@ fn ngx_color_buffers_hdr_distinguishes_hdr10_from_sdr_rgb10() {
     assert!(!ngx_color_buffers_hdr(DXGI_FORMAT_R8G8B8A8_UNORM, false));
 }
 
+#[cfg(test)]
+#[test]
+fn fg_trace_is_off_by_default_and_budgets_frames_then_resets() {
+    assert_eq!(parse_fg_trace(None), 0);
+    assert_eq!(parse_fg_trace(Some("0")), 0);
+    assert_eq!(parse_fg_trace(Some("off")), 0);
+    assert_eq!(parse_fg_trace(Some(" on \r\n")), 300);
+    assert_eq!(parse_fg_trace(Some("1")), 300);
+    assert_eq!(parse_fg_trace(Some("50")), 50);
+    assert_eq!(parse_fg_trace(Some("999999")), 5000);
+    let off = (AtomicU32::new(0), AtomicU32::new(0));
+    assert!(!fg_trace_take(&off, true));
+    let b = (AtomicU32::new(2), AtomicU32::new(1));
+    assert!(fg_trace_take(&b, false));
+    assert!(fg_trace_take(&b, false));
+    assert!(!fg_trace_take(&b, false), "frame budget spent");
+    assert!(fg_trace_take(&b, true), "resets still logged");
+    assert!(!fg_trace_take(&b, true), "reset budget spent");
+}
+
+/// Opt-in FG input trace (`LARP_FG_TRACE`): `1`/`on`/`true` logs the first
+/// 300 NGX DLSS-G evaluations, a number logs that many (max 5000); camera-cut
+/// resets keep being logged (up to 200 more) after the frame budget runs out.
+/// Off (0) by default. The trace lets a session prove or rule out a jitter,
+/// motion-vector-scale, reset or HUD-less tag mismatch without a debugger.
+fn parse_fg_trace(raw: Option<&str>) -> u32 {
+    let Some(v) = raw.map(|v| v.trim().to_ascii_lowercase()) else { return 0 };
+    match v.as_str() {
+        "1" | "on" | "true" | "yes" => 300,
+        other => other.parse::<u32>().map_or(0, |n| if n <= 1 { 0 } else { n.min(5000) }),
+    }
+}
+
+/// Frames (`.0`) and extra resets (`.1`) the trace may still log.
+pub(crate) fn fg_trace_budget() -> &'static (AtomicU32, AtomicU32) {
+    static LEFT: OnceLock<(AtomicU32, AtomicU32)> = OnceLock::new();
+    LEFT.get_or_init(|| {
+        let frames = parse_fg_trace(std::env::var("LARP_FG_TRACE").ok().as_deref());
+        if frames > 0 {
+            tracing::info!("fg_trace: LARP_FG_TRACE on, logging {frames} DLSS-G evaluations plus up to 200 resets");
+        }
+        (AtomicU32::new(frames), AtomicU32::new(if frames > 0 { 200 } else { 0 }))
+    })
+}
+
+/// Whether this evaluation should be logged; spends budget.
+pub(crate) fn fg_trace_take(budget: &(AtomicU32, AtomicU32), reset: bool) -> bool {
+    let dec = |a: &AtomicU32| a.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
+    dec(&budget.0) || (reset && dec(&budget.1))
+}
+
 /// Evaluates NGX's generated frame `index` (from 1) on `list`; the result
 /// code.
 fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32 {
@@ -3110,8 +3163,31 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_pointer(c"DLSSG.ClipToLensClip", identity.as_ptr().cast());
     map.set_pointer(c"DLSSG.ClipToPrevClip", e.clip_to_earlier.as_ptr().cast());
     map.set_pointer(c"DLSSG.PrevClipToClip", e.earlier_to_clip.as_ptr().cast());
-    for (name, value) in ngx_motion_params(inputs.vectors_scale, inputs.vectors_size, inputs.jitter) {
+    let motion = ngx_motion_params(inputs.vectors_scale, inputs.vectors_size, inputs.jitter);
+    for (name, value) in motion {
         map.set_f32(name, value);
+    }
+    if fg_trace_take(fg_trace_budget(), e.reset && index == 1) {
+        // `jitter` is the exact value DLSS SR was dispatched with (same
+        // `Dispatched` record, after any LARP_DLSS_JITTER=negate).
+        tracing::info!(
+            target: "fg_trace",
+            index,
+            count = e.count,
+            sr_jitter = format_args!("{} {}", inputs.jitter[0], inputs.jitter[1]),
+            fg_jitter = format_args!("{} {}", motion[0].1, motion[1].1),
+            mvec_scale = format_args!("{} {}", motion[2].1, motion[3].1),
+            vectors_size = format_args!("{}x{}", inputs.vectors_size[0], inputs.vectors_size[1]),
+            reset = e.reset && index == 1,
+            mvec_jittered = inputs.vectors_jittered,
+            depth_inverted = inputs.depth_inverted,
+            hudless = e.hudless.is_some(),
+            ui = e.ui.is_some(),
+            near = view.near,
+            far = view.far,
+            fov = view.fov,
+            "fg_trace"
+        );
     }
     map.set_f32(c"DLSSG.CameraPinholeOffsetX", 0.0);
     map.set_f32(c"DLSSG.CameraPinholeOffsetY", 0.0);
@@ -5219,7 +5295,7 @@ pub(crate) struct ForStreamline {
     earlier: View,
     jitter: [f32; 2],
     vectors_scale: [f32; 2],
-    reset: bool,
+    pub(crate) reset: bool,
     depth_inverted: bool,
     vectors_jittered: bool,
     /// Held until a later present (the copies the tags name).

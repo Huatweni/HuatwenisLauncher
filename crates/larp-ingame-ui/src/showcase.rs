@@ -509,7 +509,14 @@ mod tests {
                     let glass = packet.glass();
                     let corner = glass.iter().find(|g| g.slot == SLOT_CORNER).unwrap();
                     let margin = (crate::paint::HUD_MARGIN * ui_scale(SPEC.width, SPEC.height)) as i32;
-                    assert_eq!(&corner.rect[..2], &[margin, margin]);
+                    assert_eq!(corner.rect[1], margin);
+                    if crate::paint::classic_counter() {
+                        let scale = ui_scale(SPEC.width, SPEC.height);
+                        let sheet = v.sheet_visible_w(SPEC.width as f32 / scale) * scale;
+                        assert!((corner.rect[2] - (SPEC.width as i32 - margin - sheet.round() as i32)).abs() <= 1);
+                    } else {
+                        assert_eq!(corner.rect[0], margin);
+                    }
                     assert!(glass.iter().any(|g| g.slot == SLOT_MIDDLE));
                     assert!(glass.iter().filter(|g| g.slot == SLOT_MIDDLE).all(|g| !overlaps(corner.rect, g.rect)));
                     let (tops, huds, hits) = toast_and_hud_pairs(&packet);

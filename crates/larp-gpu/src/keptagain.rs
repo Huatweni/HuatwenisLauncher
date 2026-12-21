@@ -15,7 +15,9 @@ pub(crate) fn on() -> bool {
     }
     let Some(dedicated) = crate::texheap::card_vram() else { return false };
     *ON.get_or_init(|| {
-        let on = wanted(std::env::var("LARP_KEPT_AGAIN").ok().as_deref(), dedicated);
+        let var = std::env::var("LARP_KEPT_AGAIN").ok();
+        let on = wanted(var.as_deref(), dedicated)
+            || (crate::cardmem::vram_fg() && extended(var.as_deref(), dedicated));
         if on {
             tracing::info!(
                 "LARP_KEPT_AGAIN=1: a kept texture asked for again within {} s of its drop is protected while it is used \
@@ -31,6 +33,24 @@ pub(crate) fn on() -> bool {
         }
         on
     })
+}
+
+fn extended(var: Option<&str>, dedicated: u64) -> bool {
+    dedicated > 0 && dedicated <= 12 << 30 && !var.is_some_and(|v| v.trim() == "0")
+}
+
+pub(crate) fn small_recent(bytes: u64, age_frames: u64) -> bool {
+    bytes <= 256 << 10 && age_frames < 30
+}
+
+#[test]
+fn extended_guard_obeys_opt_out_and_small_copy_age() {
+    assert!(extended(None, 12 << 30));
+    assert!(!extended(Some("0"), 10 << 30));
+    assert!(!extended(None, 16 << 30));
+    assert!(small_recent(256 << 10, 29));
+    assert!(!small_recent(256 << 10, 30));
+    assert!(!small_recent((256 << 10) + 1, 0));
 }
 
 fn wanted(var: Option<&str>, dedicated: u64) -> bool {

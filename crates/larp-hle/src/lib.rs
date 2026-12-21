@@ -42,6 +42,7 @@ pub mod recguard;
 pub mod runtime;
 pub mod scriptevents;
 pub mod mapmouse;
+pub mod water_order;
 pub mod native_pause;
 pub mod native_settings;
 pub mod population;

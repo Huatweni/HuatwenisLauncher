@@ -884,6 +884,26 @@ fn handle(a: &mut AppState, hwnd: HWND, effect: Result<Action>) -> Option<Action
                 let child = handoff(a.root(), &a.hw).context(crate::GameStart)?;
                 a.begin_launch(Box::new(child));
             }
+            Action::StablePrompt(version) => {
+                let text = format!(
+                    "A new stable Huatweni's Launcher build is ready: {version}\n\n\
+                     Your saves and lmb.toml are kept, and the download is checked against its SHA-256.\n\n\
+                     Yes = Update now\nNo = Later\nCancel = Skip this version"
+                );
+                let answer = unsafe {
+                    MessageBoxW(
+                        Some(hwnd),
+                        &HSTRING::from(text),
+                        w!("Huatweni's Launcher update"),
+                        MB_YESNOCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND,
+                    )
+                };
+                a.answer_stable_prompt(match answer {
+                    IDYES => crate::gui::StableAnswer::UpdateNow,
+                    IDCANCEL => crate::gui::StableAnswer::Skip,
+                    _ => crate::gui::StableAnswer::Later,
+                })?;
+            }
             Action::Quit => {
                 a.prepare_close();
                 return Ok(Some(Action::Quit));

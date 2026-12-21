@@ -416,10 +416,34 @@ pub fn run_health_checks(
         });
     }
 
+    if hw.hvci_enabled == Some(true) || hw.vbs_enabled == Some(true) {
+        checks.push(HealthCheck {
+            id: "windows.vbs_hvci".into(),
+            title: if hw.hvci_enabled == Some(true) {
+                "Memory Integrity (HVCI) enabled"
+            } else {
+                "Virtualization-based security (VBS) configured"
+            }.into(),
+            severity: HealthSeverity::Warning,
+            detail: "Windows virtualization security can affect CPU performance. No changes are required.".into(),
+            action: None,
+        });
+    }
+    if hw.power_saver_active == Some(true) {
+        checks.push(HealthCheck {
+            id: "windows.power_plan".into(),
+            title: "Power Saver plan active".into(),
+            severity: HealthSeverity::Warning,
+            detail: "Power Saver can limit CPU speed and increase frame times.".into(),
+            action: None,
+        });
+    }
+
     // Build logs/system.log
+    let on_off = |value: Option<bool>| value.map_or("unknown", |b| if b { "on" } else { "off" });
     let mut log = String::new();
     log.push_str(&format!(
-        "gpu={}\nvendor={}\narch={}\nvram_mib={}\ndriver={}\nram_mib={}\npagefile_mib={}\nhags={}\ndev_mode={}\nrecommended_profile={}\n",
+        "gpu={}\nvendor={}\narch={}\nvram_mib={}\ndriver={}\nram_mib={}\npagefile_mib={}\nhags={}\ndev_mode={}\nrecommended_profile={}\nvbs={}\nhvci={}\npower_saver={}\n",
         hw.gpu.as_deref().unwrap_or("unknown"),
         vendor,
         hw.arch_name(),
@@ -427,13 +451,12 @@ pub fn run_health_checks(
         hw.driver_version.as_deref().unwrap_or("unknown"),
         hw.ram_mib,
         hw.pagefile_mib.unwrap_or(0),
-        hw.hags_enabled
-            .map(|b| if b { "on" } else { "off" })
-            .unwrap_or("unknown"),
-        hw.developer_mode
-            .map(|b| if b { "on" } else { "off" })
-            .unwrap_or("unknown"),
+        on_off(hw.hags_enabled),
+        on_off(hw.developer_mode),
         recommended_profile_for_vram(hw.dedicated_mib),
+        on_off(hw.vbs_enabled),
+        on_off(hw.hvci_enabled),
+        on_off(hw.power_saver_active),
     ));
     if let Some(ram) = ram_info {
         log.push_str(&format!(
@@ -514,7 +537,7 @@ pub fn decode_crash(exit_code: i32, root: &Path) -> CrashDiagnosis {
     let (title, summary, mut actions) = match code {
         0x887A0005 | 0x887A0006 => (
             "GPU Device Removed / Hung (DXGI)".to_string(),
-            "The GPU driver reset or timed out. Check your NVIDIA shader heap (>= 1024 MiB) and GPU driver (>= 621.01), or clear the shader cache.".to_string(),
+            "The GPU driver reset or timed out. Check your NVIDIA shader heap (>= 1024 MiB) and GPU driver (>= 621.01), or clear the shader cache. On NVIDIA, check that Shader Cache Size is not disabled in NVIDIA Control Panel.".to_string(),
             vec![
                 CrashAction::FixNvidiaHeap,
                 CrashAction::ClearShaderCache,
@@ -734,5 +757,27 @@ mod tests {
         let info = parse_smbios_ram(&rec).unwrap();
         assert_eq!(info.configured_mhz, 4800);
         assert!(info.likely_missing_xmp());
+    }
+    #[test]
+    fn windows_preflight_warns_only_for_positive_signals() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        for (hvci, vbs, saver) in [
+            (None, None, None),
+            (Some(false), Some(false), Some(false)),
+            (Some(true), None, Some(true)),
+            (Some(false), Some(true), None),
+        ] {
+            let hw = discover::Hardware {
+                hvci_enabled: hvci,
+                vbs_enabled: vbs,
+                power_saver_active: saver,
+                ..Default::default()
+            };
+            let report = run_health_checks(d.path(), &LmbConfig::default(), &hw, None)?;
+            let has = |id: &str| report.checks.iter().any(|c| c.id == id && c.action.is_none());
+            assert_eq!(has("windows.vbs_hvci"), hvci == Some(true) || vbs == Some(true));
+            assert_eq!(has("windows.power_plan"), saver == Some(true));
+        }
+        Ok(())
     }
 }

@@ -34,6 +34,14 @@ pub(crate) fn parse_trim_enabled(value: Option<&OsStr>) -> bool {
     )
 }
 
+fn trim_pass(tier: Tier, load: Load) -> rules::Pass {
+    // Default ON since 1.6.5-TEST6; `LARP_TRIM_LOW_ROOM=0` restores the old floors.
+    static TRIAL: LazyLock<bool> = LazyLock::new(|| {
+        !matches!(std::env::var("LARP_TRIM_LOW_ROOM").as_deref(), Ok("0" | "off" | "false" | "no"))
+    });
+    rules::pressure_pass(tier, load, *TRIAL)
+}
+
 /// Whether the proactive age-tiered VRAM trimmer is enabled (`LARP_VRAM_TRIM`,
 /// default ON; `0|off|false|no` disables).
 pub(crate) fn on() -> bool {
@@ -93,6 +101,7 @@ pub(crate) struct State {
     second: [u64; 2],
     window: VecDeque<[u64; 2]>,
     quiet_s: u64,
+    burst: u64,
 }
 
 impl Default for State {
@@ -110,6 +119,7 @@ impl State {
             second: [0; 2],
             window: VecDeque::new(),
             quiet_s: 0,
+            burst: 0,
         }
     }
 
@@ -203,15 +213,15 @@ pub(crate) fn step(
     }
 
     out.passed = true;
-    let pass = tier.pass_for(load.budget);
-    let stretch = if tier == Tier::Over { 1 } else { state.stretch };
+    let pass = rules::burst_pass(tier, load, trim_pass(tier, load), state.burst);
+    let stretch = rules::effective_stretch(tier, state.stretch);
     let mut offered = Vec::new();
     sources.offer(
         pass.idle_ms.saturating_mul(stretch),
         pass.idle_frames.saturating_mul(stretch),
         &mut offered,
     );
-    let chosen = rules::choose(&offered, sources.now(), tier, state.stretch, goal, load.budget);
+    let chosen = rules::choose_pass(&offered, sources.now(), tier, state.stretch, goal, pass);
     let mut freed_bytes = 0u64;
     for kind in Kind::ALL {
         let of_kind: Vec<Candidate> = chosen.iter().copied().filter(|c| c.kind == kind).collect();
@@ -432,6 +442,7 @@ impl Sources for Live {
         if tier >= Tier::Warm || freed_bytes > 0 {
             let card_keep = if tier >= Tier::Warm { 0 } else { 1 };
             let _ = crate::heaps::drain_empty_card_heaps(card_keep);
+            crate::directslab::reclaim();
             crate::rt::trim_spare_slabs();
         }
         if tier >= Tier::Critical {
@@ -467,6 +478,29 @@ fn record_tick(tick: &Tick, stretch: u64, at_once: bool, elapsed_us: u64) {
     }
 }
 
+// DXGI already includes resident NGX and frame-gen allocations. Reserve
+// only transient growth for the background scanner. Decay by 8 MiB per
+// regular tick through pauses, leaving hard allocation limits untouched.
+fn burst_reserve(previous: u64, fg: bool, upscaler: u32, urgent: bool) -> u64 {
+    let extra = match upscaler {
+        crate::dlss::DLSS_RR => 128,
+        crate::dlss::DLSS => 64,
+        _ => 0,
+    };
+    let requested = (extra + if fg { 128 } else { 0 }) << 20;
+    requested.max(previous.saturating_sub(if urgent { 0 } else { 8 << 20 }))
+}
+
+#[test]
+fn burst_reserve_stacks_and_eases_after_pause() {
+    let peak = burst_reserve(0, true, crate::dlss::DLSS_RR, false);
+    assert_eq!(peak, 256 << 20);
+    assert_eq!(burst_reserve(peak, false, 0, true), peak);
+    assert_eq!(burst_reserve(peak, false, 0, false), 248 << 20);
+    assert_eq!(burst_reserve(0, true, crate::dlss::DLSS, false), 192 << 20);
+    assert_eq!(burst_reserve(0, false, 0, false), 0);
+}
+
 fn live_tick(at_once: bool, said: &mut Said) {
     if !on() {
         return;
@@ -482,6 +516,11 @@ fn live_tick(at_once: bool, said: &mut Said) {
     let began = Instant::now();
     let (tick, stretch) = {
         let mut state = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if super::vram_fg() {
+            state.burst = burst_reserve(
+                state.burst, crate::dlssfg::asked_of_dlss() > 0, crate::dlss::effective_upscaler(), at_once,
+            );
+        }
         let mut sources = Live { raise_priority: true };
         let tick = step(&mut state, load, &mut sources, at_once, back);
         (tick, state.stretch())
@@ -538,8 +577,8 @@ pub(crate) fn trim_urgent() -> u64 {
 
 fn log_periodic(tier: Tier, was: Tier, load: Option<Load>, stretch: u64, said: &mut Said) {
     let mb = |b: u64| b >> 20;
-    let pass = tier.pass_for(load.map_or(0, |l| l.budget));
-    let eff_stretch = if tier == Tier::Over { 1 } else { stretch };
+    let pass = load.map_or_else(|| tier.pass(), |l| trim_pass(tier, l));
+    let eff_stretch = rules::effective_stretch(tier, stretch);
     let mut since = Vec::with_capacity(Kind::ALL.len());
     for kind in Kind::ALL {
         let t = &TOTAL[kind as usize];

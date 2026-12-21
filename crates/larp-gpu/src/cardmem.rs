@@ -48,6 +48,12 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
+pub(crate) fn vram_fg() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_VRAM_FG").as_deref() == Ok("1"));
+    *ON
+}
+
 pub(crate) mod commit;
 pub(crate) mod trim;
 
@@ -213,12 +219,13 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    title: u64,
     slabs: u64,
     placed: u64,
     looked: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, slabs: 0, placed: 0, looked: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, title: 0, slabs: 0, placed: 0, looked: 0 });
 
 /// The card's room under the target at the last look, with the count of
 /// looks it is from, in one word ([`room`]): the count in the high 32 bits,
@@ -289,6 +296,7 @@ fn look_with(force: bool) -> (std::sync::MutexGuard<'static, Look>, Option<Refre
         non_local: [shared_budget, shared_used],
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    l.title = crate::texheap::title_bytes()[0];
     l.slabs = crate::ownedslab::stats().1;
     publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
     LEDGER.observe(l.figures.map(|f| (f.target(), f.budget, f.used)));
@@ -990,7 +998,7 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
         l.figures,
         l.heaps,
         l.slabs,
-        l.placed,
+        l.placed.saturating_add(crate::texheap::title_bytes()[0].saturating_sub(l.title)),
         crate::texheap::bytes().map(|[heaps, _]| heaps),
         crate::ownedslab::reserved(),
         bytes,

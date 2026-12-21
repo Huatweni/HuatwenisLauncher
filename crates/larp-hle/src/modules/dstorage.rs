@@ -184,7 +184,7 @@ extern "system" fn create_status_array(
     let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries },
+        StatusArray { entries, polls: barrier_enabled().then(|| (0..capacity).map(|_| AtomicU64::new(0)).collect()) },
     );
     put(out, array)
 }
@@ -245,9 +245,21 @@ fn staging_override() -> Option<u64> {
     })
 }
 
+fn staging_floor(ram_gib: Option<u64>) -> u64 {
+    match ram_gib {
+        Some(20..) => 96 << 20,
+        Some(14..) => 64 << 20,
+        _ => STAGING,
+    }
+}
+
+fn effective_staging(requested: u64, explicit: Option<u64>, ram_gib: Option<u64>) -> u64 {
+    explicit.unwrap_or_else(|| requested.max(staging_floor(ram_gib)))
+}
+
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    let effective = staging_override().unwrap_or_else(|| u64::from(size));
+    let effective = effective_staging(u64::from(size), staging_override(), total_ram_gib());
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = effective;
@@ -321,6 +333,9 @@ static LOW_IO_PRIO_REJECTED: AtomicU64 = AtomicU64::new(0);
 
 /// Totals for native pooled handles, sampled once when the title exits.
 pub fn log_low_io_priority_summary() {
+    for index in 0..LATENCY.len() {
+        trace_latency(index, None);
+    }
     let low_io_prio_accepted = LOW_IO_PRIO_ACCEPTED.load(Ordering::Relaxed);
     let low_io_prio_rejected = LOW_IO_PRIO_REJECTED.load(Ordering::Relaxed);
     tracing::info!(
@@ -533,6 +548,17 @@ static FILE_VTABLE: Methods<8> = Methods([
 
 struct StatusArray {
     entries: Box<[AtomicI32]>,
+    polls: Option<Box<[AtomicU64]>>,
+}
+
+fn barrier_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LARP_DSTORAGE_BARRIER_PRIO").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn poll_us() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -541,10 +567,19 @@ type Array = *mut Instance<StatusArray>;
 /// failure, or success.
 extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     // SAFETY: an array we created and the title still holds.
-    let entries = &unsafe { &*this }.state.entries;
-    entries
-        .get(index as usize)
-        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
+    let state = &unsafe { &*this }.state;
+    let index = index as usize;
+    let Some(entry) = state.entries.get(index) else { return E_INVALIDARG };
+    let result = entry.load(Ordering::Acquire);
+    if result == E_PENDING {
+        if let Some(polls) = &state.polls {
+            let first = &polls[index];
+            if first.load(Ordering::Relaxed) == 0 {
+                let _ = first.compare_exchange(0, poll_us(), Ordering::Relaxed, Ordering::Relaxed);
+            }
+        }
+    }
+    result
 }
 
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
@@ -616,7 +651,8 @@ struct Lanes {
     starved: bool,
     /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
     blocked: Option<BlockedWinner>,
-    /// Weighted round robin: each class's virtual time (bytes × cost), and
+    barrier_overrides: u8,
+    /// Weighted round robin: each class's virtual time (bytes Ãƒâ€” cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
     clock: [u64; PRIORITY_CLASSES],
@@ -715,9 +751,10 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
-                    staging: staging_override().unwrap_or(STAGING),
+                    staging: effective_staging(STAGING, staging_override(), total_ram_gib()),
                     starved: false,
                     blocked: None,
+                    barrier_overrides: 0,
                     clock: [0; PRIORITY_CLASSES],
                     now: 0,
                     lane_now: [0; PRIORITY_CLASSES],
@@ -798,6 +835,69 @@ fn set_worker_priority(foreground: bool) {
     unsafe { SetThreadPriority(GetCurrentThread(), priority) };
 }
 
+// Adapt Vodka RC1's age thresholds to our fixed worker pool. Keep the
+// existing immediate mip boost and cap even overdue reads at normal.
+#[cfg(any(windows, test))]
+fn foreground_read(class: usize, mip: bool, age: std::time::Duration) -> bool {
+    class >= 2 || mip || age >= std::time::Duration::from_millis(if class == 0 { 25 } else { 4 })
+}
+
+// Give urgent lane heads a short lead in virtual time. Charge full bytes on
+// dispatch so a continuous mip stream cannot accumulate extra credit. Only
+// lane heads compete: the title supplies no camera coordinates or mip rank.
+fn dispatch_key(clock: u64, class: usize, lane: u64, seq: u64, mip: bool, boost: bool) -> (i128, usize, i128, u64) {
+    const LEAD: i128 = 64 * 1024;
+    let credit = if boost && class >= 2 {
+        LEAD * i128::from(COST[1])
+    } else {
+        0
+    };
+    let lane_credit = if boost && mip { LEAD } else { 0 };
+    (i128::from(clock) - credit, class, i128::from(lane) - lane_credit, seq)
+}
+
+#[derive(Default)]
+struct Latency {
+    queue: Vec<u64>,
+    read: Vec<u64>,
+}
+
+static LATENCY: [Mutex<Latency>; PRIORITY_CLASSES * 2] = [const {
+    Mutex::new(Latency { queue: Vec::new(), read: Vec::new() })
+}; PRIORITY_CLASSES * 2];
+
+fn percentiles(samples: &mut [u64]) -> (u64, u64) {
+    samples.sort_unstable();
+    let n = samples.len();
+    (samples[(n - 1) / 2], samples[(95 * n).div_ceil(100) - 1])
+}
+
+// Take complete windows outside the scheduler lock. Flush partial windows
+// at shutdown so even sparse priority classes appear in the session log.
+fn trace_latency(index: usize, sample: Option<(u64, u64)>) {
+    let mut window = LATENCY[index].lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((queue, read)) = sample {
+        window.queue.push(queue);
+        window.read.push(read);
+        if window.queue.len() < 512 {
+            return;
+        }
+    }
+    if window.queue.is_empty() {
+        return;
+    }
+    let mut batch = std::mem::take(&mut *window);
+    drop(window);
+    let n = batch.queue.len();
+    let (q50, q95) = percentiles(&mut batch.queue);
+    let (r50, r95) = percentiles(&mut batch.read);
+    tracing::info!(
+        "dstorage: latency class={} mip={} n={n} queue_p50_us={q50} queue_p95_us={q95} read_p50_us={r50} read_p95_us={r95}",
+        index / 2,
+        index % 2 == 1
+    );
+}
+
 /// A worker: runs the next read of the most deserving queue.
 #[inline(never)]
 fn work(scheduler: &'static Scheduler) {
@@ -807,6 +907,8 @@ fn work(scheduler: &'static Scheduler) {
     set_worker_priority(false);
     #[cfg(windows)]
     static MIP_NORMAL_PRIO: OnceLock<bool> = OnceLock::new();
+    #[cfg(windows)]
+    let trace = std::env::var("LARP_DSTORAGE_TRACE").is_ok_and(|v| v.trim() == "1");
     #[cfg(windows)]
     let mip_normal_prio = default_on(&MIP_NORMAL_PRIO, "LARP_DSTORAGE_MIP_NORMAL_PRIO");
     let mut lanes = scheduler.lock();
@@ -818,12 +920,20 @@ fn work(scheduler: &'static Scheduler) {
         drop(lanes);
         stats::started(job.queued);
         #[cfg(windows)]
-        let foreground = mip_normal_prio && (job.class >= 2 || matches!(job.into, Some(Destination::Buffer(_))));
+        let foreground = mip_normal_prio
+            && foreground_read(job.class, matches!(job.into, Some(Destination::Buffer(_))), job.queued.elapsed());
         #[cfg(windows)]
         if foreground {
             set_worker_priority(true);
         }
+        let start = trace.then(Stamp::now);
         let result = execute(&job.request, job.into.as_ref());
+        if let Some(start) = start {
+            let read = start.elapsed().as_micros() as u64;
+            let queue = start.duration_since(job.queued).as_micros() as u64;
+            let mip = matches!(job.into, Some(Destination::Buffer(_)));
+            trace_latency(job.class * 2 + usize::from(mip), Some((queue, read)));
+        }
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -869,6 +979,10 @@ impl Lanes {
     /// `staged == 0` for oversized requests).
     #[inline(never)]
     fn start(&mut self) -> Option<Job> {
+        self.start_with_barrier(barrier_enabled())
+    }
+
+    fn start_with_barrier(&mut self, enabled: bool) -> Option<Job> {
         if let Some(blocked) = self.blocked {
             let still_front = self
                 .lanes
@@ -883,19 +997,25 @@ impl Lanes {
         let clock = self.clock;
         let staged = self.staged;
         let staging = self.staging;
-        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
+        static BOOST: OnceLock<bool> = OnceLock::new();
+        let boost = default_on(&BOOST, "LARP_DSTORAGE_MIP_PRIORITY");
+        let key = |l: &Lane, seq: u64, into: &Option<Destination>| {
+            let mip = matches!(into, Some(Destination::Buffer(_)));
+            dispatch_key(clock[l.class], l.class, l.clock, seq, mip, boost)
+        };
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
         let (_, winner_id, winner_seq, winner_staging) = self
             .lanes
             .iter()
             .filter_map(|(&id, l)| {
-                let (seq, req, _, _) = l.reads.front()?;
-                Some((key(l, *seq), id, *seq, staging_bytes(req)))
+                let (seq, req, _, into) = l.reads.front()?;
+                Some((key(l, *seq, into), id, *seq, staging_bytes(req)))
             })
             .min_by_key(|&(k, _, _, _)| k)?;
 
-        let id = if fits(winner_staging) {
+        let was_blocked = self.blocked.is_some();
+        let ordinary = if fits(winner_staging) {
             if self.blocked.is_some_and(|b| b.seq == winner_seq) {
                 self.blocked = None;
             }
@@ -920,8 +1040,8 @@ impl Lanes {
                 .lanes
                 .iter()
                 .filter_map(|(&id, l)| {
-                    let (seq, req, _, _) = l.reads.front()?;
-                    fits(staging_bytes(req)).then_some((key(l, *seq), id))
+                    let (seq, req, _, into) = l.reads.front()?;
+                    fits(staging_bytes(req)).then_some((key(l, *seq, into), id))
                 })
                 .min_by_key(|&(k, _)| k)
                 .map(|(_, id)| id)
@@ -935,6 +1055,33 @@ impl Lanes {
             }
             bypass_id
         };
+        // Adapt Vodka #3791 to weighted dispatch. Never spend a staging
+        // bypass or displace a blocked winner when it finally fits.
+        let id = if enabled && ordinary == winner_id && !was_blocked
+            && self.barrier_overrides < 3
+        {
+            self.lanes.iter().filter_map(|(&id, lane)| {
+                if lane.class != 3 { return None; }
+                let (seq, req, ..) = lane.reads.front()?;
+                let (barrier, status) = lane.statuses.front()?;
+                if seq >= barrier || lane.reads.get(32).is_some_and(|r| r.0 < *barrier)
+                    || !fits(staging_bytes(req)) { return None; }
+                // SAFETY: Status holds the array reference and a validated index.
+                let polls = unsafe { &*status.array }.state.polls.as_ref()?;
+                let first = polls[status.index as usize].load(Ordering::Relaxed);
+                (first != 0 && poll_us().saturating_sub(first) >= 50_000)
+                    .then_some((first, *seq, id))
+            }).min().map_or(ordinary, |(_, _, id)| id)
+        } else { ordinary };
+        if id != ordinary {
+            self.barrier_overrides += 1;
+            static TRACE: OnceLock<bool> = OnceLock::new();
+            if *TRACE.get_or_init(|| std::env::var("LARP_DSTORAGE_TRACE").is_ok_and(|v| v.trim() == "1")) {
+                tracing::info!(lane = id, override_count = self.barrier_overrides, "dstorage: realtime barrier override");
+            }
+        } else if ordinary == winner_id {
+            self.barrier_overrides = 0;
+        }
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
         let (seq, request, queued, into) = lane.reads.pop_front()?;
@@ -1325,6 +1472,10 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
         tracing::warn!(index, "dstorage: status entry out of range");
         return;
     };
+    // SAFETY: the title holds the array and the index was checked above.
+    if let Some(polls) = &unsafe { &*array }.state.polls {
+        polls[index as usize].store(0, Ordering::Relaxed);
+    }
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
     queue(
@@ -1678,8 +1829,13 @@ fn retry_archive(
         return Err(RetryError::Decode);
     }
     let end = offset.checked_add(len as u64).ok_or(RetryError::Decode)?;
-    let tail = if out.len() == 64 << 10 && archive.is_some_and(|name| name.ends_with(".rpf")) {
-        length.unwrap_or(end).saturating_sub(end).min(4) as usize
+    // A 64 KiB chunk may need a short trailer its declared size leaves out.
+    // Smaller pages can also be cut a few bytes short (a known body-mod case:
+    // a 2400-byte page whose declared 418-byte stream needs 423): give such
+    // reads a bounded window past the declared source, never past the file.
+    let tail = if archive.is_some_and(|name| name.ends_with(".rpf")) {
+        let want = if out.len() == 64 << 10 { 4 } else if out.len() <= 1 << 20 { 4096 } else { 0 };
+        length.unwrap_or(end).saturating_sub(end).min(want) as usize
     } else {
         0
     };
@@ -2237,6 +2393,46 @@ mod scratch_tests {
     }
 
     #[test]
+    fn original_handle_recovers_a_short_stream_in_a_small_rpf_page() {
+        // 2400 bytes of mixed data compressed to a stream whose declared length
+        // is five bytes shorter than the stream actually needs: the body-mod
+        // physics page case that used to fail with INVALID_DATA.
+        let mut bytes = vec![0u8; 2400];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = ((i as u32).wrapping_mul(2654435761) >> 13) as u8;
+        }
+        let mut compressed = vec![0; zlib_rs::compress_bound(bytes.len())];
+        let (encoded, state) = zlib_rs::compress_slice(&mut compressed, &bytes, Default::default());
+        assert_eq!(state, zlib_rs::ReturnCode::Ok);
+        let declared = encoded.len() - 5;
+        let lost = &encoded[..declared];
+        let disk = encoded.to_vec();
+        let mut out = vec![0xa5; bytes.len()];
+        assert!(inflate_zlib(lost, &mut out).is_err());
+        let got = retry_archive(lost, &mut out, Some("packs.rpf"), 40, Some(40 + disk.len() as u64), |dest, at| {
+            let start = (at - 40) as usize;
+            let from = disk.get(start..start + dest.len()).ok_or((0, END_OF_FILE))?;
+            dest.copy_from_slice(from);
+            Ok(())
+        });
+        assert_eq!(got, Ok(bytes.len()));
+        assert_eq!(out, bytes);
+        // Non-rpf files keep the old behaviour: the declared window is read
+        // once and no speculative tail read follows it.
+        let mut other = vec![0xa5; bytes.len()];
+        let mut reads = 0;
+        assert_eq!(retry_archive(lost, &mut other, Some("other.bin"), 40, Some(40 + disk.len() as u64), |dest, at| {
+            reads += 1;
+            let start = (at - 40) as usize;
+            let from = disk.get(start..start + dest.len()).ok_or((0, END_OF_FILE))?;
+            dest.copy_from_slice(from);
+            Ok(())
+        }), Err(RetryError::Decode));
+        assert_eq!(reads, 1);
+        assert!(other.iter().all(|&v| v == 0xa5));
+    }
+
+    #[test]
     fn a_source_reads_through_to_its_bytes() {
         let title: &'static [u8] = &[1, 2, 3];
         assert_eq!(&*Source::Title(title), &[1, 2, 3]);
@@ -2300,15 +2496,39 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 }
 
 fn read_exact_at(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<(), (usize, HRESULT)> {
+    read_exact_with(out, offset, |buf, at| file.seek_read(buf, at), release_decoded_under_pressure)
+}
+
+const ERROR_NO_SYSTEM_RESOURCES: i32 = 1450;
+
+#[cold]
+fn release_decoded_under_pressure() {
+    let freed = inflate_cache::purge_inflate_cache();
+    tracing::warn!(freed, "dstorage: archive read hit ERROR_NO_SYSTEM_RESOURCES; released decoded zlib cache");
+}
+
+fn read_exact_with(
+    out: &mut [u8],
+    offset: u64,
+    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    release: impl FnOnce(),
+) -> Result<(), (usize, HRESULT)> {
     if offset.checked_add(out.len() as u64).is_none() {
         return Err((0, END_OF_FILE));
     }
     let mut done = 0;
+    let mut reclaim = Some(release);
     while done < out.len() {
-        match file.seek_read(&mut out[done..], offset + done as u64) {
+        match read(&mut out[done..], offset + done as u64) {
             Ok(0) => return Err((done, END_OF_FILE)),
             Ok(n) => done += n,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) if error.raw_os_error() == Some(ERROR_NO_SYSTEM_RESOURCES) => {
+                let Some(release) = reclaim.take() else {
+                    return Err((done, from_win32(&error)));
+                };
+                release();
+            }
             Err(error) => return Err((done, from_win32(&error))),
         }
     }
@@ -2405,6 +2625,149 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn aged_reads_reach_normal_without_delaying_mips_or_high_classes() {
+        let ms = std::time::Duration::from_millis;
+        assert!(foreground_read(0, true, ms(0)));
+        assert!(foreground_read(2, false, ms(0)));
+        assert!(foreground_read(3, false, ms(0)));
+        assert!(!foreground_read(1, false, ms(3)));
+        assert!(foreground_read(1, false, ms(4)));
+        assert!(!foreground_read(0, false, ms(24)));
+        assert!(foreground_read(0, false, ms(25)));
+    }
+
+    #[test]
+    fn staging_floor_follows_installed_ram_tiers() {
+        assert_eq!(staging_floor(None), STAGING);
+        assert_eq!(staging_floor(Some(8)), STAGING);
+        assert_eq!(staging_floor(Some(13)), STAGING);
+        assert_eq!(staging_floor(Some(14)), 64 << 20);
+        assert_eq!(staging_floor(Some(15)), 64 << 20);
+        assert_eq!(staging_floor(Some(16)), 64 << 20);
+        assert_eq!(staging_floor(Some(19)), 64 << 20);
+        assert_eq!(staging_floor(Some(20)), 96 << 20);
+        assert_eq!(staging_floor(Some(31)), 96 << 20);
+        assert_eq!(staging_floor(Some(32)), 96 << 20);
+        assert_eq!(staging_floor(Some(128)), 96 << 20);
+    }
+
+    #[test]
+    fn effective_staging_raises_the_title_request_to_the_ram_floor() {
+        let title = STAGING;
+        assert_eq!(effective_staging(title, None, None), 32 << 20);
+        assert_eq!(effective_staging(title, None, Some(8)), 32 << 20);
+        assert_eq!(effective_staging(title, None, Some(15)), 64 << 20);
+        assert_eq!(effective_staging(title, None, Some(16)), 64 << 20);
+        assert_eq!(effective_staging(title, None, Some(31)), 96 << 20);
+        assert_eq!(effective_staging(title, None, Some(32)), 96 << 20);
+        assert_eq!(effective_staging(256 << 20, None, Some(32)), 256 << 20);
+        assert_eq!(effective_staging(8 << 20, None, Some(8)), STAGING);
+    }
+
+    #[test]
+    fn archive_pressure_reclaims_once_and_resumes_at_the_unread_suffix() {
+        let released = std::cell::Cell::new(0);
+        let mut out = [0; 4];
+        let mut calls = 0;
+        let result = read_exact_with(
+            &mut out,
+            17,
+            |buf, at| {
+                calls += 1;
+                match calls {
+                    1 => {
+                        assert_eq!(at, 17);
+                        buf[..2].copy_from_slice(b"ab");
+                        Ok(2)
+                    }
+                    2 => Err(std::io::Error::from_raw_os_error(ERROR_NO_SYSTEM_RESOURCES)),
+                    3 => {
+                        assert_eq!(released.get(), 1);
+                        assert_eq!(at, 19);
+                        buf.copy_from_slice(b"cd");
+                        Ok(2)
+                    }
+                    _ => unreachable!(),
+                }
+            },
+            || released.set(released.get() + 1),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(&out, b"abcd");
+        assert_eq!((calls, released.get()), (3, 1));
+    }
+
+    #[test]
+    fn archive_pressure_is_bounded_and_other_errors_pass_through() {
+        let pressure = 0x8007_05aa_u32 as i32;
+        let denied = 0x8007_0005_u32 as i32;
+        for (first, last, expected, done, reclaims) in [
+            (5, Ok(0), denied, 2, 0),
+            (1450, Err(1450), pressure, 3, 1),
+            (1450, Err(5), denied, 3, 1),
+            (1450, Ok(0), END_OF_FILE, 3, 1),
+        ] {
+            let mut out = [0; 4];
+            let mut steps = [Ok(2), Err(first), Ok(1), last].into_iter();
+            let mut releases = 0;
+            let result = read_exact_with(
+                &mut out,
+                17,
+                |buf, at| {
+                    assert_eq!(at + buf.len() as u64, 21);
+                    match steps.next().unwrap() {
+                        Ok(n) => {
+                            buf[..n].fill(1);
+                            Ok(n)
+                        }
+                        Err(code) => Err(std::io::Error::from_raw_os_error(code)),
+                    }
+                },
+                || releases += 1,
+            );
+            assert_eq!(result, Err((done, expected)));
+            assert_eq!(releases, reclaims);
+            assert_eq!(out, if done == 2 { [1, 1, 0, 0] } else { [1, 1, 1, 0] });
+        }
+    }
+
+    #[test]
+    fn archive_reads_keep_retrying_interrupts_without_spending_the_reclaim() {
+        let mut out = [0; 3];
+        let mut steps = [
+            Err(std::io::ErrorKind::Interrupted.into()),
+            Ok(1),
+            Err(std::io::Error::from_raw_os_error(ERROR_NO_SYSTEM_RESOURCES)),
+            Err(std::io::ErrorKind::Interrupted.into()),
+            Ok(2),
+        ]
+        .into_iter();
+        let mut releases = 0;
+        let result = read_exact_with(
+            &mut out,
+            0,
+            |buf, _| {
+                let step: std::io::Result<usize> = steps.next().unwrap();
+                step.inspect(|&n| buf[..n].fill(4))
+            },
+            || releases += 1,
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(out, [4, 4, 4]);
+        assert_eq!(releases, 1);
+        assert_eq!(read_exact_with(&mut out, u64::MAX, |_, _| unreachable!(), || unreachable!()), Err((0, END_OF_FILE)));
+    }
+
+    #[test]
+    fn explicit_staging_override_wins_over_the_ram_floor() {
+        for ram in [None, Some(8), Some(16), Some(32)] {
+            assert_eq!(effective_staging(STAGING, Some(16 << 20), ram), 16 << 20);
+            assert_eq!(effective_staging(STAGING, Some(48 << 20), ram), 48 << 20);
+            assert_eq!(effective_staging(STAGING, Some(512 << 20), ram), 512 << 20);
+        }
+    }
 
     /// A mip buffer's destination is written whole: what the request does
     /// not bring is zeros, whatever the buffer held before.
@@ -2788,6 +3151,7 @@ mod queue_tests {
             staging,
             starved: false,
             blocked: None,
+            barrier_overrides: 0,
             clock: [0; PRIORITY_CLASSES],
             now: 0,
             lane_now: [0; PRIORITY_CLASSES],
@@ -2817,6 +3181,55 @@ mod queue_tests {
             .unsubmitted
             .push(Command::Read(QueuedRequest::new(test_req(source_size, 0)), None));
         lanes.submit(id);
+    }
+
+    #[test]
+    fn mip_and_high_priority_leads_are_bounded_and_reversible() {
+        let bulk = dispatch_key(0, 1, 0, 1, false, true);
+        assert!(dispatch_key(0, 1, 4096, 2, true, true) < bulk);
+        assert!(dispatch_key(0, 1, 65536, 2, true, true) > bulk);
+        assert!(dispatch_key(0, 1, 4096, 2, true, false) > bulk);
+        assert!(dispatch_key(1, 2, 0, 2, false, true) < bulk);
+        assert!(dispatch_key(65536 * COST[1], 2, 0, 2, false, true) > bulk);
+        assert!(dispatch_key(1, 2, 0, 2, false, false) > bulk);
+    }
+
+    #[test]
+    fn latency_percentiles_use_nearest_rank() {
+        assert_eq!(percentiles(&mut [7]), (7, 7));
+        let mut samples: Vec<_> = (1..=100).rev().collect();
+        assert_eq!(percentiles(&mut samples), (50, 95));
+    }
+
+    #[test]
+    fn polled_realtime_tail_is_bounded_and_respects_staging() {
+        let mut lanes = test_lanes(128);
+        lanes.lanes.insert(1, Lane::new(0, 64));
+        lanes.lanes.insert(2, Lane::new(2, 64));
+        for _ in 0..6 {
+            push_read(&mut lanes, 1, 1);
+            push_read(&mut lanes, 2, 8);
+        }
+        lanes.clock[3] = 1 << 30;
+        let array: Array = Instance::create(
+            Object::new("dstorage status array", &STATUS_VTABLE),
+            StatusArray {
+                entries: Box::new([AtomicI32::new(E_PENDING)]),
+                polls: Some(Box::new([AtomicU64::new(0)])),
+            },
+        ).cast();
+        let status = Status { array, index: 0, submitted: Stamp::now() };
+        lanes.lanes.get_mut(&2).unwrap().statuses.push_back((lanes.next_seq, status));
+        assert_eq!(lanes.start_with_barrier(true).unwrap().lane, 1);
+        assert!(!is_complete(array, 0));
+        std::thread::sleep(std::time::Duration::from_millis(51));
+        assert_eq!(lanes.start_with_barrier(false).unwrap().lane, 1);
+        lanes.staging = 4;
+        assert_eq!(lanes.start_with_barrier(true).unwrap().lane, 1);
+        lanes.staging = 128;
+        for expected in [2, 2, 2, 1] {
+            assert_eq!(lanes.start_with_barrier(true).unwrap().lane, expected);
+        }
     }
 
     #[test]

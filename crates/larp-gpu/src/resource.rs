@@ -1372,6 +1372,8 @@ struct Resource {
 /// (console memory outlives the object; a host texture must outlive the
 /// lists that name it).
 pub(crate) struct HostTexture {
+    // 0 normal, 1 demotion queued, 2 idle. A read cancels pending work.
+    paging_state: std::sync::atomic::AtomicU8,
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     /// For a title texture's host copy: the layout the title's barriers in
     /// the lists submitted so far left each subresource in, as the host
@@ -1684,7 +1686,14 @@ struct Hosted {
 impl Hosted {
     fn get_made(&self, trimmable: bool) -> Option<Made> {
         if trimmable {
-            self.made_trimmable.read().unwrap_or_else(|e| e.into_inner()).clone()
+            let made = self.made_trimmable.read().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some((host, _)) = &made
+                && host.paging_state.load(std::sync::atomic::Ordering::Acquire) != 0
+                && host.paging_state.swap(0, std::sync::atomic::Ordering::AcqRel) == 2
+            {
+                paging_hint(host, false);
+            }
+            made
         } else {
             self.made_fixed.get().cloned()
         }
@@ -2452,6 +2461,7 @@ impl HostTexture {
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         let format = desc.Format.0 as u32;
         HostTexture {
+            paging_state: std::sync::atomic::AtomicU8::new(0),
             layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
             shape: shape_of(&texture, &desc),
             view_bounds: (u32::from(desc.MipLevels).max(1), u32::from(desc.DepthOrArraySize).max(1)),
@@ -3144,11 +3154,43 @@ fn copy_held(host: &std::sync::Arc<HostTexture>) -> bool {
         || host.in_alias_pool
 }
 
+// Only committed title copies qualify. Each already owns an implicit
+// heap, so WDDM can page one without evicting adjacent streamed mips.
+// Issue hints outside TEXTURES and made_trimmable locks.
+fn paging_hint(copy: &HostTexture, idle: bool) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::Interface;
+    let Some(host) = crate::host::host_if_initialized() else { return false };
+    let Ok(device) = host.device.cast::<ID3D12Device1>() else { return false };
+    let Ok(object) = copy.texture.cast::<ID3D12Pageable>() else { return false };
+    let priority = if idle { D3D12_RESIDENCY_PRIORITY_LOW } else { D3D12_RESIDENCY_PRIORITY_NORMAL };
+    // SAFETY: the live device owns this committed resource and both arrays
+    // have a single entry retained through the call.
+    unsafe { device.SetResidencyPriority(1, [Some(object)].as_ptr(), &priority).is_ok() }
+}
+
+fn idle_heap_candidate(flags: i32, bytes: u64, held: bool, back: bool) -> bool {
+    !held && !back && flags == 0 && bytes >= 1 << 20
+}
+
+#[test]
+fn idle_heap_priority_excludes_writable_held_small_and_recreated() {
+    assert!(idle_heap_candidate(0, 1 << 20, false, false));
+    assert!(!idle_heap_candidate(4, 1 << 20, false, false));
+    assert!(!idle_heap_candidate(0, 1 << 20, true, false));
+    assert!(!idle_heap_candidate(0, 1 << 20, false, true));
+    assert!(!idle_heap_candidate(0, 256 << 10, false, false));
+}
+
 /// Offers cold re-creatable title texture host copies to the proactive VRAM
 /// trimmer (`Kind::Texture`). Strictly non-blocking (`try_lock` / `try_read`).
 pub(crate) fn trim_offer(ms: u64, frames: u64, out: &mut Vec<crate::cardmem::trim::Candidate>) {
     use std::sync::atomic::Ordering::{Acquire, Relaxed};
     let pool = crate::regions::pool_ranges();
+    static RO: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_RO_TEX_HEAPS").as_deref() == Ok("1"));
+    let hint = *RO && crate::residency::enabled();
+    let mut pending = Vec::new();
     let Ok(all) = TEXTURES.try_lock() else { return };
     for &at in all.iter() {
         // SAFETY: every texture removes itself from `TEXTURES` under this lock in `Drop`.
@@ -3170,6 +3212,23 @@ pub(crate) fn trim_offer(ms: u64, frames: u64, out: &mut Vec<crate::cardmem::tri
             held: copy_held(host),
             back: r.host.back.load(Relaxed),
         });
+        let candidate = out.last().unwrap();
+        if hint && pending.len() < 4
+            && idle_heap_candidate(host.desc.Flags.0, host.bytes, candidate.held, candidate.back)
+            && host.paging_state.compare_exchange(0, 1, Acquire, Relaxed).is_ok()
+        {
+            pending.push(host.clone());
+        }
+    }
+    drop(all);
+    for host in pending {
+        use std::sync::atomic::Ordering::AcqRel;
+        if std::sync::Arc::strong_count(&host) != 2 || !paging_hint(&host, true) {
+            host.paging_state.store(0, std::sync::atomic::Ordering::Release);
+        } else if host.paging_state.compare_exchange(1, 2, AcqRel, Acquire).is_err() {
+            // Reused while the driver call was in flight.
+            paging_hint(&host, false);
+        }
     }
 }
 
@@ -3516,6 +3575,15 @@ fn host_texture(
     let pooled = std::cell::Cell::new(false);
     let placed_rt = std::cell::Cell::new(false);
     let in_pool = pool.map(|(place, _)| place);
+    // Refusal keeps the existing committed allocation and paging fallback.
+    if crate::texheap::title_placeable(
+        d.flags, plain.SampleDesc.Count, !casts.is_empty(), clear_value.is_some(), in_alias_pool || in_pool.is_some(),
+    ) && let Some(t) = crate::texheap::title_texture(host, &plain, state as i32)
+    {
+        name(&t, d.flags, false);
+        crate::host::note_texture(what, &t);
+        return Some((t, Box::default(), false));
+    }
     // A committed read-only texture (no target, depth, or unordered flag) is
     // created not resident and handed to the paging queue (`crate::residency`,
     // `LARP_ASYNC_RESIDENT`), so creation never blocks the title thread on
@@ -3917,6 +3985,7 @@ impl Drop for Resource {
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        crate::hairtables::forget(std::ptr::from_ref::<Resource>(self) as usize);
         let made = self.host.take_made();
         if self.host.census_placed
             && let Some((host, twin)) = made.as_ref()

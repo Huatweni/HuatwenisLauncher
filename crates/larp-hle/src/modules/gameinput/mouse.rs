@@ -833,7 +833,7 @@ fn parse_vk(name: &str) -> Option<u8> {
             return Some(b);
         }
     }
-    if let Some(hex) = s.strip_prefix("0X") {
+    if let Some(hex) = s.strip_prefix("0X").filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit())) {
         if let Ok(v) = u8::from_str_radix(hex, 16) {
             return Some(v);
         }
@@ -1213,7 +1213,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     push_bind(&["interact"], b'E', RIGHT);
     push_bind(&["lb", "weapon_wheel"], 0x09, LEFT_SHOULDER);
     push_bind(&["rb", "cover"], b'Q', RIGHT_SHOULDER);
-    push_bind(&["ls", "crouch"], 0x11, LEFT_STICK);
+    push_bind(&["ls", "walkrunsprint", "walk_run_sprint", "crouch"], 0x11, LEFT_STICK);
     push_bind(&["rs", "look_behind"], b'C', RIGHT_STICK);
     push_bind(&["dpadup", "dpad_up"], 0x26, UP);
     push_bind(&["dpaddown", "dpad_down"], 0x28, DOWN);
@@ -3070,6 +3070,26 @@ fn remove_ini_keys(text: &str, names: &[&str]) -> String {
 /// while the bindings still match it; a file without the key (every file
 /// from before profiles) is the Modern PC default when it binds nothing,
 /// Classic PC when it holds exactly that layout, and Custom otherwise.
+fn normalize_bindings_for_profile_match(mut b: Bindings) -> Bindings {
+    for (vk, _) in &mut b.buttons {
+        *vk = normalize_rebind_vk(*vk);
+    }
+    for vk in &mut b.partial_trigger_vks {
+        *vk = normalize_rebind_vk(*vk);
+    }
+    for vk in &mut b.focus_vks {
+        *vk = normalize_rebind_vk(*vk);
+    }
+    for vk in &mut b.walk_vks {
+        *vk = normalize_rebind_vk(*vk);
+    }
+    b.left_trigger_vk = normalize_rebind_vk(b.left_trigger_vk);
+    b.right_trigger_vk = normalize_rebind_vk(b.right_trigger_vk);
+    b.handbrake_vk = normalize_rebind_vk(b.handbrake_vk);
+    b.right_stick_mouse_vk = normalize_rebind_vk(b.right_stick_mouse_vk);
+    b
+}
+
 fn infer_profile(entries: &HashMap<String, String>) -> Profile {
     let matches = |p: Profile| {
         let preset: HashMap<String, String> = p
@@ -3077,7 +3097,8 @@ fn infer_profile(entries: &HashMap<String, String>) -> Profile {
             .iter()
             .map(|&(k, v)| (k.to_owned(), v.to_owned()))
             .collect();
-        build_bindings(&preset) == build_bindings(&with_preset_additions(entries, p))
+        normalize_bindings_for_profile_match(build_bindings(&preset))
+            == normalize_bindings_for_profile_match(build_bindings(&with_preset_additions(entries, p)))
     };
     match entries.get("profile").and_then(|v| Profile::parse(v)) {
         Some(Profile::Custom) => Profile::Custom,
@@ -3881,13 +3902,11 @@ fn map_route(wheel_only: bool, message: u32) -> MapRoute {
 }
 
 #[cfg(windows)]
-pub(super) fn is_physical_input_window_message(message: u32) -> bool {
+fn mouse_button_message(message: u32) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
     matches!(
         message,
-        wm::WM_INPUT
-            | wm::WM_MOUSEMOVE
-            | wm::WM_LBUTTONDOWN
+        wm::WM_LBUTTONDOWN
             | wm::WM_LBUTTONUP
             | wm::WM_LBUTTONDBLCLK
             | wm::WM_RBUTTONDOWN
@@ -3899,6 +3918,31 @@ pub(super) fn is_physical_input_window_message(message: u32) -> bool {
             | wm::WM_XBUTTONDOWN
             | wm::WM_XBUTTONUP
             | wm::WM_XBUTTONDBLCLK
+    )
+}
+
+// The title can receive clicks directly through its window procedure,
+// bypassing the neutral pad and keyboard readings during shader warmup.
+#[cfg(windows)]
+fn swallow_warmup_button(message: u32, holding: impl FnOnce() -> bool, buttons: &AtomicU32) -> bool {
+    if mouse_button_message(message) && holding() {
+        // A release consumed here must not leave a pre-hold press latched.
+        buttons.store(0, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
+#[cfg(windows)]
+pub(super) fn is_physical_input_window_message(message: u32) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    if mouse_button_message(message) {
+        return true;
+    }
+    matches!(
+        message,
+        wm::WM_INPUT
+            | wm::WM_MOUSEMOVE
             | wm::WM_MOUSEWHEEL
             | wm::WM_MOUSEHWHEEL
             | wm::WM_KEYDOWN
@@ -4041,6 +4085,10 @@ fn window_message(
     }
     if NEED_CURSOR_SYNC.swap(false, Ordering::Relaxed) {
         sync_cursor_at_pointer(hwnd, arrow_may_hide_now());
+    }
+
+    if swallow_warmup_button(message, larp_gpu::pipeline::holding_input, &MOUSE_BUTTONS) {
+        return true;
     }
 
     let mouse = mouse_on();
@@ -4672,8 +4720,18 @@ impl PadPressure {
         } else if !self.latched
             && !blocked
             && clicks == MODIFIER
-            && (mode == PadPressureMode::Forced || !self.observed_analog_trigger)
-            && (pad.left_trigger >= 1.0 || pad.right_trigger >= 1.0)
+            && match mode {
+                PadPressureMode::Forced => pad.left_trigger >= 1.0 || pad.right_trigger >= 1.0,
+                // In Auto mode never hijack LT (ADS): hair-trigger pads or fast LT pulls can
+                // hit 1.0 without an intermediate sample, which previously swallowed L3+R3
+                // Focus mode while aiming (#232).
+                PadPressureMode::Auto => {
+                    !self.observed_analog_trigger
+                        && pad.right_trigger >= 1.0
+                        && pad.left_trigger < 1.0
+                }
+                PadPressureMode::Off => false,
+            }
         {
             self.latched = true;
         }
@@ -5691,6 +5749,27 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn warmup_swallows_mouse_buttons_only_while_held() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        for message in [
+            wm::WM_LBUTTONDOWN, wm::WM_LBUTTONUP, wm::WM_LBUTTONDBLCLK,
+            wm::WM_RBUTTONDOWN, wm::WM_RBUTTONUP, wm::WM_RBUTTONDBLCLK,
+            wm::WM_MBUTTONDOWN, wm::WM_MBUTTONUP, wm::WM_MBUTTONDBLCLK,
+            // X1 and X2 share message IDs and differ only in wParam.
+            wm::WM_XBUTTONDOWN, wm::WM_XBUTTONUP, wm::WM_XBUTTONDBLCLK,
+        ] {
+            let buttons = AtomicU32::new(MB_LEFT | MB_RIGHT | MB_MIDDLE | MB_X1 | MB_X2);
+            assert!(swallow_warmup_button(message, || true, &buttons));
+            assert_eq!(buttons.load(Ordering::Relaxed), 0);
+            assert!(!swallow_warmup_button(message, || false, &buttons));
+        }
+        for message in [wm::WM_INPUT, wm::WM_MOUSEMOVE, wm::WM_MOUSEWHEEL, wm::WM_SETFOCUS] {
+            assert!(!swallow_warmup_button(message, || panic!(), &AtomicU32::new(0)));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn on_the_map_the_wheel_mode_keeps_the_mouse_and_gives_the_map_the_wheel_alone() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
         let buttons = [
@@ -5854,6 +5933,14 @@ mod tests {
         assert_eq!(parse_vk("F5"), Some(0x74));
         assert_eq!(parse_vk("NUM0"), Some(0x60));
         assert_eq!(parse_vk("0x45"), Some(0x45));
+    }
+
+    #[test]
+    fn hex_keys_require_unsigned_digits() {
+        for bad in ["0x+1", "0x-1", "0x", "0x100"] {
+            assert_eq!(parse_vk(bad), None);
+        }
+        assert_eq!(parse_vk(" 0xfA "), Some(0xfa));
     }
 
     #[test]
@@ -7063,5 +7150,30 @@ INPUT_RELOAD = R
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn auto_pad_pressure_does_not_swallow_ads_focus_mode() {
+        let mut pressure = PadPressure::default();
+        let ads_focus = PadState {
+            buttons: LEFT_STICK | RIGHT_STICK,
+            left_trigger: 1.0,
+            ..PadState::default()
+        };
+        assert_eq!(
+            pressure.apply(ads_focus, PadPressureMode::Auto, false),
+            ads_focus,
+            "Auto pad pressure must never swallow L3+R3 Focus mode while aiming with LT (#232)"
+        );
+        // Holding both LT and RT while clicking L3+R3 also must not hijack ADS.
+        let ads_fire_focus = PadState {
+            buttons: LEFT_STICK | RIGHT_STICK,
+            left_trigger: 1.0,
+            right_trigger: 1.0,
+            ..PadState::default()
+        };
+        assert_eq!(
+            pressure.apply(ads_fire_focus, PadPressureMode::Auto, false),
+            ads_fire_focus
+        );
     }
 }

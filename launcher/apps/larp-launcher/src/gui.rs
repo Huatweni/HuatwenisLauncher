@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use larp_launcher::{
     self as core, discover, frontier, launch, migrate, nv_heap, preflight, report, saves,
-    steam_shortcut as steam, store, updater,
+    steam_shortcut as steam, store, update_feed, updater,
 };
 use larp_settings::{legacy, lmb_config::LmbConfig};
 use larp_ui::{
@@ -30,6 +30,8 @@ mod hotkeys;
 mod launching;
 mod legacy_cache;
 mod paint;
+mod splash;
+mod theme_picker;
 mod performance;
 mod rows;
 pub mod smoke;
@@ -100,6 +102,9 @@ const EXT_KEEP: u32 = 61;
 const MIG_DISMISS: u32 = 62;
 const TREE_FIX: u32 = 63;
 const QUAR_RESTORE: u32 = 64;
+/// This personal build must never offer to replace itself with an upstream
+/// larp-more-better release, so the release check and its banner stay off.
+const UPSTREAM_UPDATES: bool = false;
 const UPDATE_APPLY: u32 = 65;
 const UPDATE_OPEN: u32 = 66;
 const CANCEL: u32 = 67;
@@ -117,6 +122,9 @@ const SHADERS: u32 = 78;
 const LAUNCH_DISMISS: u32 = 79;
 const REPORT_REVEAL: u32 = 80;
 const UPDATE_DISMISS: u32 = 81;
+/// Tools: offer Huatweni TEST builds too, and check the update feed now.
+const TEST_BUILDS: u32 = 89;
+const UPDATE_CHECK: u32 = 90;
 const OLD_CACHE: u32 = 82;
 const ROW: u32 = 100;
 const TITLE: u32 = 300;
@@ -198,7 +206,16 @@ pub enum Action {
     DeveloperMode,
     Hide,
     Restore,
+    /// A new stable build is offered: show the Update now / Later / Skip pop-up.
+    StablePrompt(String),
     Quit,
+}
+/// The user's answer to the stable update pop-up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StableAnswer {
+    UpdateNow,
+    Later,
+    Skip,
 }
 #[derive(Clone, Copy, Debug)]
 pub enum Input {
@@ -287,6 +304,10 @@ pub struct AppState {
     health_job: Option<std::thread::JoinHandle<Result<preflight::HealthReport>>>,
     update: Option<updater::ReleaseInfo>,
     update_job: Option<std::thread::JoinHandle<Result<updater::UpdateStatus>>>,
+    /// The running check came from the Tools button, so report "up to date" and errors.
+    update_manual: bool,
+    /// A stable update arrived that the user has not been asked about yet.
+    stable_prompt: bool,
     http: Http,
     page: Page,
     focus: u32,
@@ -329,6 +350,7 @@ pub struct AppState {
     pub hits: HitMap,
     displayed: larp_ui::primitives::Stamp,
     mask: u32,
+    splash: Option<splash::Splash>,
     clock: Instant,
     pub packet: FramePacket,
     pub text: Option<TextSystem>,
@@ -486,6 +508,8 @@ impl AppState {
             health_job: None,
             update: None,
             update_job: None,
+            update_manual: false,
+            stable_prompt: false,
             http,
             page: Page::Home,
             focus: PLAY,
@@ -527,6 +551,7 @@ impl AppState {
             hits: HitMap::default(),
             displayed: Default::default(),
             mask: 0,
+            splash: None,
             clock: Instant::now(),
             packet: FramePacket::with_capacity(),
             text: Some(TextSystem::new()),
@@ -545,6 +570,9 @@ impl AppState {
             os_reduce: false,
         };
         s.load_config();
+        if !smoke && !s.cfg.ui.skip_splash {
+            s.splash = Some(splash::Splash::default());
+        }
         if real_root
             && s.writable()
             && !smoke
@@ -696,7 +724,8 @@ impl AppState {
     }
 
     fn passive_update_check(&mut self, external_updater: Option<&std::ffi::OsStr>) {
-        if !self.smoke
+        if (UPSTREAM_UPDATES || self.has_feed())
+            && !self.smoke
             && self.cfg.ui.check_updates
             && self.release.is_some()
             && updater::startup_check_allowed(external_updater)
@@ -705,19 +734,79 @@ impl AppState {
         }
     }
 
+    /// The owner's own update feed (`[ui] update_feed`); empty means no Huatweni updates.
+    fn has_feed(&self) -> bool {
+        !self.cfg.ui.update_feed.trim().is_empty()
+    }
+
     fn start_update_check(&mut self) {
+        if self.update_job.is_some() {
+            return;
+        }
         let http = self.http.clone();
         let version = self.version.clone();
+        let feed = self.cfg.ui.update_feed.clone();
+        let channel = update_feed::Channel::from_test_builds(self.cfg.ui.test_builds);
         if let Ok(job) = std::thread::Builder::new().spawn(move || {
-            updater::check_for_updates(
-                &version,
-                updater::DEFAULT_RELEASE_API,
-                Some(updater::DEFAULT_FALLBACK_RELEASE_API),
-                &*http,
-            )
+            if !feed.trim().is_empty() {
+                update_feed::check(&feed, channel, &version, &*http)
+            } else if UPSTREAM_UPDATES {
+                updater::check_for_updates(
+                    &version,
+                    updater::DEFAULT_RELEASE_API,
+                    Some(updater::DEFAULT_FALLBACK_RELEASE_API),
+                    &*http,
+                )
+            } else {
+                Ok(updater::UpdateStatus::Skipped("No update feed set".into()))
+            }
         }) {
             self.update_job = Some(job);
         }
+    }
+
+    /// Act on the stable update pop-up. Skip remembers only this version and hides the banner.
+    pub fn answer_stable_prompt(&mut self, answer: StableAnswer) -> Result<()> {
+        let Some(version) = self.update.as_ref().map(|u| u.version.clone()) else {
+            return Ok(());
+        };
+        match answer {
+            StableAnswer::UpdateNow => self.start_update_apply()?,
+            StableAnswer::Later => {}
+            StableAnswer::Skip => {
+                update_feed::skip_version(&self.root, &version)?;
+                self.update = None;
+                self.toast(format!("Skipped {version} · Tools › Check for updates offers it again"), None);
+            }
+        }
+        Ok(())
+    }
+
+    /// Download, hash-check, back up and install the offered build. Refuses while the game runs.
+    fn start_update_apply(&mut self) -> Result<()> {
+        ensure!(self.writable(), "Read only");
+        let root = self.root.clone();
+        launch::ensure_idle(&root).context("Close the game before updating")?;
+        let info = self.update.clone().context("No update available")?;
+        let url = info.asset_url.clone().context("No update package")?;
+        let from_feed = self.has_feed();
+        ensure!(
+            !from_feed || info.asset_sha256.is_some(),
+            "Update has no SHA-256 · not installed"
+        );
+        let http = self.http.clone();
+        self.start("Downloading update", move |_| {
+            let bytes = if from_feed {
+                update_feed::fetch_package(&url, &*http)?
+            } else {
+                http.get_bytes(&url, 1 << 30)?
+            };
+            Ok(Job::Updated(updater::apply_staged_update(
+                &root,
+                &bytes,
+                info.asset_sha256.as_deref(),
+            )?))
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -1212,11 +1301,38 @@ impl AppState {
         }
         if self.update_job.as_ref().is_some_and(|j| j.is_finished()) {
             match self.update_job.take().unwrap().join() {
-                Ok(Ok(updater::UpdateStatus::UpdateAvailable(info))) => self.update = Some(info),
+                Ok(Ok(updater::UpdateStatus::UpdateAvailable(info))) => {
+                    let auto = self.cfg.ui.test_builds
+                        && self.has_feed()
+                        && update_feed::is_test_build(&info.version);
+                    let version = info.version.clone();
+                    self.update = Some(info);
+                    self.stable_prompt = !auto
+                        && self.has_feed()
+                        && update_feed::wants_stable_popup(&self.root, &version);
+                    // TEST channel: install TEST builds without a click when the launcher is
+                    // idle; otherwise (or if it fails) the Update button stays on screen.
+                    if auto && self.task.is_none() && self.launch.is_none() {
+                        if let Err(e) = self.start_update_apply() {
+                            self.log(&format!("Automatic update to {version} not started: {e:#}"));
+                        }
+                    }
+                }
+                Ok(Ok(updater::UpdateStatus::UpToDate(v))) if self.update_manual => {
+                    self.toast(format!("Up to date · {v}"), None)
+                }
+                Ok(Ok(updater::UpdateStatus::Skipped(why))) if self.update_manual => {
+                    self.toast(format!("No update check · {why}"), None)
+                }
                 Ok(Ok(_)) => {}
+                Ok(Err(e)) if self.update_manual => {
+                    self.log(&format!("Update check failed: {e:#}"));
+                    self.toast(format!("Update check failed · {e:#}"), None)
+                }
                 Ok(Err(e)) => self.log(&format!("Update check failed: {e:#}")),
                 Err(_) => self.log("Update check stopped"),
             }
+            self.update_manual = false;
         }
     }
     pub fn poll(&mut self) -> Result<Action> {
@@ -1227,6 +1343,12 @@ impl AppState {
         }
         if let Some(action) = self.poll_launch()? {
             return Ok(action);
+        }
+        if self.stable_prompt && self.task.is_none() && self.launch.is_none() {
+            self.stable_prompt = false;
+            if let Some(u) = self.update.as_ref() {
+                return Ok(Action::StablePrompt(u.version.clone()));
+            }
         }
         if self.task.as_ref().is_none_or(|t| !t.worker.is_finished()) {
             return Ok(Action::None);
@@ -1551,9 +1673,10 @@ impl AppState {
                 });
             }
         }
-        if let Some(u) = &self.update {
+        if let Some(u) = self.update.as_ref().filter(|_| UPSTREAM_UPDATES || self.has_feed()) {
+            let kind = if update_feed::is_test_build(&u.version) { "TEST build" } else { "Update" };
             out.push(Banner {
-                text: format!("{} available", u.tag),
+                text: format!("{kind} {} available", u.tag),
                 buttons: vec![if u.asset_url.is_some() {
                     (UPDATE_APPLY, "Update & preserve saves/lmb.toml")
                 } else {
@@ -1707,19 +1830,24 @@ impl AppState {
                     format!("{RELEASES}/tag/{tag}")
                 }));
             }
-            UPDATE_APPLY => {
-                ensure!(self.writable(), "Read only");
-                let info = self.update.clone().context("No update available")?;
-                let url = info.asset_url.clone().context("No update package")?;
-                let http = self.http.clone();
-                self.start("Downloading update", move |_| {
-                    let bytes = http.get_bytes(&url, 1 << 30)?;
-                    Ok(Job::Updated(updater::apply_staged_update(
-                        &root,
-                        &bytes,
-                        info.asset_sha256.as_deref(),
-                    )?))
+            UPDATE_APPLY => self.start_update_apply()?,
+            UPDATE_CHECK => {
+                ensure!(self.has_feed(), "Set update_feed in lmb.toml [ui] first");
+                self.update_manual = true;
+                self.start_update_check();
+            }
+            TEST_BUILDS => {
+                let on = !self.cfg.ui.test_builds;
+                self.save_now(if on { "TEST builds on" } else { "TEST builds off" }, |c| {
+                    c.ui.test_builds = on;
+                    Ok(())
                 })?;
+                if !on && self.update.as_ref().is_some_and(|u| update_feed::is_test_build(&u.version)) {
+                    self.update = None;
+                }
+                if self.has_feed() {
+                    self.start_update_check();
+                }
             }
             GUARD..CRASH => {
                 let (g, f) = (((id - GUARD) / 4) as usize, ((id - GUARD) % 4) as usize);
@@ -1973,6 +2101,7 @@ impl AppState {
             || self.pending.is_some()
             || self.health_job.is_some()
             || self.update_job.is_some()
+            || self.stable_prompt
             || self.launch.is_some()
             || self.cleanup.pending()
             || self.cleanup.armed()
@@ -2065,6 +2194,9 @@ impl AppState {
         }
     }
     pub fn input(&mut self, input: Input) -> Result<Action> {
+        if self.splash.is_some() {
+            return Ok(self.splash_input(input));
+        }
         if let Input::Wheel(notches) = input {
             self.wheel(notches);
             return Ok(Action::None);

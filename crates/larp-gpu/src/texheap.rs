@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::E_POINTER;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_LAYOUT_COMMON, D3D12_MIP_REGION, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_STATES,
+    D3D12_BARRIER_LAYOUT, D3D12_MIP_REGION, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_STATES,
     ID3D12Device, ID3D12Device10, ID3D12Heap, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
@@ -60,6 +60,7 @@ type PlaceCommonFn = unsafe extern "C" fn(
     *mut c_void,
     u64,
     *const D3D12_RESOURCE_DESC,
+    i32,
     *mut *mut c_void,
 ) -> HRESULT;
 
@@ -68,6 +69,7 @@ unsafe extern "C" fn place_common(
     heap: *mut c_void,
     offset: u64,
     desc: *const D3D12_RESOURCE_DESC,
+    layout: i32,
     out: *mut *mut c_void,
 ) -> HRESULT {
     if out.is_null() {
@@ -109,7 +111,7 @@ unsafe extern "C" fn place_common(
             SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
         };
         let mut made: Option<ID3D12Resource> = None;
-        match device10.CreatePlacedResource2(heap, offset, &desc1, D3D12_BARRIER_LAYOUT_COMMON, None, None, &mut made) {
+        match device10.CreatePlacedResource2(heap, offset, &desc1, D3D12_BARRIER_LAYOUT(layout), None, None, &mut made) {
             Ok(()) => match made {
                 Some(tex) => {
                     *out = tex.into_raw();
@@ -136,6 +138,14 @@ unsafe extern "C" {
         heaps: *mut *mut c_void,
     ) -> HRESULT;
     fn larp_d3d12ma_set_credit(heaps: *mut c_void, credit: extern "C" fn(u64));
+    fn larp_d3d12ma_title_texture(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        desc: *const D3D12_RESOURCE_DESC,
+        layout: i32,
+        ledger: *const LarpLedger,
+        texture: *mut *mut c_void,
+    ) -> HRESULT;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -242,15 +252,51 @@ struct Growth {
     need: crate::cardmem::Need,
     held: Option<crate::cardmem::Reservation>,
     refused: bool,
+    trim_wanted: bool,
 }
 
 impl Growth {
     fn new(need: crate::cardmem::Need) -> Self {
-        Self { need, held: None, refused: false }
+        Self { need, held: None, refused: false, trim_wanted: false }
     }
 
     fn ledger(&mut self) -> LarpLedger {
         LarpLedger { ctx: (self as *mut Self).cast(), reserve: growth_reserve, settle: growth_settle }
+    }
+}
+
+// Upstream 0.8.0: a required texture heap growth past the budget target (or
+// refused) first asks the kept-mip store for a non-blocking forced trim, at
+// most every 500 ms and never while a replaced alias pool is still draining.
+// LARP_PRESSURE_TRIM=0 turns it off.
+const PRESSURE_TRIM_COOLDOWN_MS: u64 = 500;
+static LAST_PRESSURE_TRIM_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn pressure_trim_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_PRESSURE_TRIM").map_or(true, |v| v.trim() != "0");
+        if !on {
+            tracing::info!("texheap: pressure trim off (LARP_PRESSURE_TRIM=0)");
+        }
+        on
+    })
+}
+
+fn should_trim_for_pressure(now_ms: u64, last_trim_ms: &std::sync::atomic::AtomicU64, alias_draining: bool) -> bool {
+    use std::sync::atomic::Ordering;
+    if alias_draining {
+        return false;
+    }
+    let now = now_ms.max(1);
+    loop {
+        let prev = last_trim_ms.load(Ordering::Relaxed);
+        if prev != 0 && now.saturating_sub(prev) < PRESSURE_TRIM_COOLDOWN_MS {
+            return false;
+        }
+        if last_trim_ms.compare_exchange_weak(prev, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            return true;
+        }
     }
 }
 
@@ -259,7 +305,15 @@ extern "C" fn growth_reserve(ctx: *mut c_void, bytes: u64) -> i32 {
     let _timer = begin_detail(Detail::Reserve);
     let growth = unsafe { &mut *ctx.cast::<Growth>() };
     growth.held = None;
-    match crate::cardmem::reserve(bytes, growth.need) {
+    let reserved = crate::cardmem::reserve(bytes, growth.need);
+    if growth.need == crate::cardmem::Need::Required
+        && reserved.as_ref().is_none_or(|held| held.past_target())
+        && pressure_trim_on()
+        && should_trim_for_pressure(crate::host::now_ms(), &LAST_PRESSURE_TRIM_MS, crate::poolheap::has_replaced())
+    {
+        growth.trim_wanted = true;
+    }
+    match reserved {
         Some(held) => {
             let bits = if held.past_target() { LEDGER_PAST } else { LEDGER_WITHIN }
                 | if held.tracked() { LEDGER_TRACKED } else { 0 };
@@ -306,6 +360,18 @@ mod tests {
 
     unsafe extern "C" {
         fn larp_d3d12ma_test_tlsf_best_fit() -> HRESULT;
+    }
+
+    #[test]
+    fn title_placement_excludes_special_resources() {
+        assert!(title_placeable(0, 1, false, false, false));
+        for flag in [1, 2, 4] {
+            assert!(!title_placeable(flag, 1, false, false, false));
+        }
+        assert!(!title_placeable(0, 4, false, false, false));
+        assert!(!title_placeable(0, 1, true, false, false));
+        assert!(!title_placeable(0, 1, false, true, false));
+        assert!(!title_placeable(0, 1, false, false, true));
     }
 
     #[test]
@@ -643,6 +709,30 @@ mod tests {
     }
 
     #[test]
+    fn title_layouts_share_a_resident_heap() -> windows::core::Result<()> {
+        let (device, adapter) = device_and_adapter()?;
+        let mut heaps = std::ptr::null_mut();
+        let desc = texture_desc(512);
+        // SAFETY: keep both resources live through the allocator query.
+        unsafe {
+            larp_d3d12ma_set_place_common(place_common);
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), TINY_CARD_BLOCK, 1, &mut heaps).ok()?;
+            let place = |layout: D3D12_BARRIER_LAYOUT| -> windows::core::Result<ID3D12Resource> {
+                let mut raw = std::ptr::null_mut();
+                larp_d3d12ma_title_texture(heaps, device.as_raw(), &desc, layout.0, &TEST_LEDGER, &mut raw).ok()?;
+                assert!(!raw.is_null());
+                Ok(ID3D12Resource::from_raw(raw))
+            };
+            let _a = place(D3D12_BARRIER_LAYOUT_COMMON)?;
+            let _b = place(D3D12_BARRIER_LAYOUT_COPY_DEST)?;
+            let [total, used] = allocation_bytes(&Allocator(heaps));
+            assert_eq!(total, TINY_CARD_BLOCK);
+            assert!(used > 0 && used < total);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_persistent_texture_has_heaps_of_its_own_and_is_never_moved() -> windows::core::Result<()> {
         let (device, adapter) = device_and_adapter()?;
         let mut heaps = std::ptr::null_mut();
@@ -741,6 +831,39 @@ struct Allocator(*mut c_void);
 unsafe impl Send for Allocator {}
 // SAFETY: as above.
 unsafe impl Sync for Allocator {}
+
+// VODKA #4800. Keep title allocations out of the streamed compactor.
+static TITLE: OnceLock<Allocator> = OnceLock::new();
+
+pub(crate) fn title_placeable(flags: u32, samples: u32, casts: bool, clear: bool, alias: bool) -> bool {
+    flags & 7 == 0 && samples == 1 && !casts && !clear && !alias
+}
+
+pub(crate) fn title_texture(
+    host: &crate::host::Host,
+    desc: &D3D12_RESOURCE_DESC,
+    layout: i32,
+) -> Option<ID3D12Resource> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static FAILED: Mutex<Option<Instant>> = Mutex::new(None);
+    if !crate::perf_flags::env_bool(&ON, "LARP_TITLE_TEXTURES_PLACED", "resident title texture heaps") {
+        return None;
+    }
+    let allocator = allocator_with(&TITLE, &FAILED, || retry_delay(None), Instant::now, || create_allocator(host))?;
+    let mut growth = Growth::new(crate::cardmem::Need::Required);
+    let ledger = growth.ledger();
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: the allocator lives for the process. The ledger and descriptor
+    // are borrowed synchronously, and success transfers one resource reference.
+    unsafe {
+        larp_d3d12ma_title_texture(allocator.0, host.device.as_raw(), desc, layout, &ledger, &mut raw).ok().ok()?;
+        (!raw.is_null()).then(|| ID3D12Resource::from_raw(raw))
+    }
+}
+
+pub(crate) fn title_bytes() -> [u64; 2] {
+    TITLE.get().map_or([0; 2], allocation_bytes)
+}
 
 static ALLOCATOR: OnceLock<Allocator> = OnceLock::new();
 static LAST_INIT_FAILURE: Mutex<Option<Instant>> = Mutex::new(None);
@@ -884,12 +1007,19 @@ pub(crate) fn texture(
                 need == crate::cardmem::Need::Emergency,
             );
         }
-        (made, texture, bytes, how, saved, growth.refused)
+        (made, texture, bytes, how, saved, growth.refused, growth.trim_wanted)
     };
-    let (mut made, mut texture, mut bytes, mut how, mut saved, refused) = place(crate::cardmem::Need::Required);
+    let (mut made, mut texture, mut bytes, mut how, mut saved, mut refused, trim_wanted) =
+        place(crate::cardmem::Need::Required);
+    if trim_wanted {
+        crate::mips::try_trim_for_pressure();
+        if refused && how & HOW_REFUSED != 0 {
+            (made, texture, bytes, how, saved, refused, _) = place(crate::cardmem::Need::Required);
+        }
+    }
     if refused && how & HOW_REFUSED != 0 {
         slow_submit::measure(Detail::Relief, crate::cardmem::relieve);
-        (made, texture, bytes, how, saved, _) = place(crate::cardmem::Need::Emergency);
+        (made, texture, bytes, how, saved, _, _) = place(crate::cardmem::Need::Emergency);
     } else if (made.is_err() || texture.is_null()) && crate::cardmem::commit::is_oom_hresult(made) {
         let mut first = Some(made);
         let retry = crate::cardmem::commit::retry_once_with(
@@ -902,7 +1032,7 @@ pub(crate) fn texture(
                 if let Some(hr) = first.take() {
                     return Err(hr);
                 }
-                let (hr, tex, b, h, sv, _) = place(crate::cardmem::Need::Emergency);
+                let (hr, tex, b, h, sv, _, _) = place(crate::cardmem::Need::Emergency);
                 if hr.is_ok() && !tex.is_null() {
                     Ok((hr, tex, b, h, sv))
                 } else {
@@ -953,11 +1083,14 @@ pub(crate) fn texture(
 /// textures go lowers the second figure and, as a rule, not the card's
 /// memory in use.
 pub(crate) fn bytes() -> Option<[u64; 2]> {
-    let allocator = ALLOCATOR.get()?;
+    ALLOCATOR.get().map(allocation_bytes)
+}
+
+fn allocation_bytes(allocator: &Allocator) -> [u64; 2] {
     let (mut heaps, mut taken) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe { larp_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
-    Some([heaps, taken])
+    [heaps, taken]
 }
 
 /// The pools' heaps, their count and bytes, the bytes of all the
@@ -1701,5 +1834,20 @@ mod relocate_tests {
         assert_eq!(own.card_bytes(), card - TINY_CARD_BLOCK);
         assert!(read_back(host, &moved) == pattern, "the moved texture outlives the old block");
         drop((moved, ours));
+    }
+
+    #[test]
+    fn pressure_trim_respects_cooldown_and_alias_drain() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let last = AtomicU64::new(0);
+        assert!(!super::should_trim_for_pressure(1_000, &last, true));
+        assert_eq!(last.load(Ordering::Relaxed), 0);
+        assert!(super::should_trim_for_pressure(1_000, &last, false));
+        assert!(!super::should_trim_for_pressure(1_000, &last, false));
+        assert!(!super::should_trim_for_pressure(1_499, &last, false));
+        assert!(!super::should_trim_for_pressure(1_500, &last, true));
+        assert!(super::should_trim_for_pressure(1_500, &last, false));
+        assert!(!super::should_trim_for_pressure(1_999, &last, false));
+        assert!(super::should_trim_for_pressure(2_000, &last, false));
     }
 }

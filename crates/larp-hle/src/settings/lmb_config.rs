@@ -1022,7 +1022,7 @@ pub fn game_setting_location<'a>(key: &'a str) -> (&'static str, &'a str) {
     match key {
         "resolution" | "frame_rate" | "hdr_peak_nits" => ("display", key),
         "hdr_game_nits" => ("display", "hdr_paper_white"),
-        "first_person" => ("controls", key),
+        "first_person" | "first_person_fov" => ("controls", key),
         "upscaler"
         | "upscaler_mode"
         | "rr_mode"
@@ -1037,12 +1037,16 @@ pub fn game_setting_location<'a>(key: &'a str) -> (&'static str, &'a str) {
     }
 }
 
+/// Whole degrees `[controls] first_person_fov` accepts; `0` and anything else keep the game's own FOV.
+pub const FIRST_PERSON_FOV_DEGREES: std::ops::RangeInclusive<i64> = 60..=120;
+
 /// Canonical `(section, key, engine_key)` for canonical game settings outside `[graphics.game]`.
 pub const CANONICAL_GAME_KEYS: &[(&str, &str, &str)] = &[
     ("display", "resolution", "resolution"),
     ("display", "frame_rate", "frame_rate"),
     ("display", "hdr_peak_nits", "hdr_peak_nits"),
     ("display", "hdr_paper_white", "hdr_game_nits"),
+    ("controls", "first_person_fov", "first_person_fov"),
     ("controls", "first_person", "first_person"),
     ("graphics", "upscaler", "upscaler"),
     ("graphics", "upscaler_mode", "upscaler_mode"),
@@ -1153,6 +1157,10 @@ pub fn toml_to_engine_game_value(key: &str, val: &LmbValue) -> Option<String> {
                 Some(format!("{t}%"))
             }
         }
+        "first_person_fov" => {
+            let degrees = val.as_i64()?;
+            FIRST_PERSON_FOV_DEGREES.contains(&degrees).then(|| degrees.to_string())
+        }
         "tree_tessellation_enabled" | "motion_blur" | "first_person" => {
             let b = val.as_bool()?;
             Some(if b { "on" } else { "off" }.to_owned())
@@ -1256,6 +1264,9 @@ pub fn engine_game_value_to_toml(key: &str, text: &str) -> Option<LmbValue> {
                 Some(LmbValue::Str(trimmed.to_owned()))
             }
         }
+        "first_person_fov" => Some(LmbValue::Int(
+            t.parse::<i64>().ok().filter(|degrees| FIRST_PERSON_FOV_DEGREES.contains(degrees)).unwrap_or(0),
+        )),
         "tree_tessellation_enabled" | "first_person" => Some(LmbValue::Bool(parse_tolerant_bool(t).unwrap_or(false))),
         _ => {
             if t.is_empty() || t.eq_ignore_ascii_case("default") {
@@ -2874,6 +2885,34 @@ vignette = true
             appended,
             "deadbeef,0ae87df57872cddb,a9f81cb27f8acf70,731a39171b568298"
         );
+    }
+
+    #[test]
+    fn first_person_fov_round_trips_through_controls_and_defaults_to_off() {
+        let game = |text: &str| -> BTreeMap<String, String> { read_game_settings(&LmbDocument::parse(text)).into_iter().collect() };
+        assert_eq!(game("").get("first_person_fov"), None);
+        assert_eq!(game("[controls]\nfirst_person_fov = 0\n").get("first_person_fov"), None);
+        for degrees in [60, 95, 120] {
+            let read = game(&format!("[controls]\nfirst_person_fov = {degrees}\n"));
+            assert_eq!(read.get("first_person_fov").map(String::as_str), Some(degrees.to_string().as_str()));
+        }
+        for invalid in ["59", "121", "-1", "\"wide\"", "true"] {
+            assert_eq!(game(&format!("[controls]\nfirst_person_fov = {invalid}\n")).get("first_person_fov"), None, "{invalid}");
+        }
+
+        let mut doc = LmbDocument::parse("[graphics.game]\nfirst_person_fov = 80\n");
+        set_game_setting(&mut doc, "first_person_fov", "95");
+        let doc = LmbDocument::parse(&doc.serialize());
+        assert_eq!(doc.get("controls", "first_person_fov"), Some(&LmbValue::Int(95)));
+        assert_eq!(doc.get("graphics.game", "first_person_fov"), None);
+        assert_eq!(read_game_settings(&doc).into_iter().find(|(k, _)| k == "first_person_fov").map(|(_, v)| v).as_deref(), Some("95"));
+
+        let mut doc = doc;
+        set_game_setting(&mut doc, "first_person_fov", "default");
+        let doc = LmbDocument::parse(&doc.serialize());
+        assert_eq!(doc.get("controls", "first_person_fov"), Some(&LmbValue::Int(0)));
+        assert!(read_game_settings(&doc).iter().all(|(k, _)| k != "first_person_fov"));
+        assert!(startup("[controls]\nfirst_person_fov = 95\n", &[]).iter().all(|change| !format!("{change:?}").contains("FOV")));
     }
 
     fn startup(doc: &str, inherited: &[&str]) -> Vec<StartupEnv> {

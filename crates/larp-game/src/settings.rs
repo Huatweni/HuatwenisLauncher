@@ -69,6 +69,9 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// Experimental horizontal first-person field of view at 16:9 in whole
+    /// degrees, 60 to 120 (`larp_hle::settings::first_person_fov`); `None` leaves the title's own.
+    FirstPersonFov,
     /// Live ambient and scenario pedestrian density multiplier (`larp_hle::population`).
     CrowdDensity,
     /// Live road and parked vehicle density multiplier (`larp_hle::population`).
@@ -110,6 +113,7 @@ impl Target {
             Target::HdrTonemap { .. } => Some("the launcher's value (no change unless set)"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
+            Target::FirstPersonFov => Some("the game's own"),
             Target::FirstPerson => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
         }
@@ -136,6 +140,7 @@ impl Target {
             | Target::TextureBias
             | Target::HdrTonemap { .. }
             | Target::NvapiCvv
+            | Target::FirstPersonFov
             | Target::FirstPerson
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -315,8 +320,10 @@ pub const SETTINGS: &[Setting] = &[
             c("5120x1440", size(5120, 1440)),
             c("3840x1600", size(3840, 1600)),
             c("3440x1440", size(3440, 1440)),
+            c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
             c("2560x1080", size(2560, 1080)),
+            c("1920x1200", size(1920, 1200)),
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
             c("1280x720", size(1280, 720)),
@@ -813,6 +820,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: DENSITY_SCALE,
         when: When::Now,
         env: Some("LARP_TRAFFIC_DENSITY"),
+    },
+    Setting {
+        key: "first_person_fov",
+        page: Page::Picture,
+        label: "First-person FOV (Experimental)",
+        about: "Experimental. Base horizontal field of view in first person, measured at 16:9; default keeps the game's own. Zoom and aiming keep their ratio. Game build 1.0.2.1 only.",
+        target: Target::FirstPersonFov,
+        choices: &[c("60", 60.0), c("61", 61.0), c("62", 62.0), c("63", 63.0), c("64", 64.0), c("65", 65.0), c("66", 66.0), c("67", 67.0), c("68", 68.0), c("69", 69.0), c("70", 70.0), c("71", 71.0), c("72", 72.0), c("73", 73.0), c("74", 74.0), c("75", 75.0), c("76", 76.0), c("77", 77.0), c("78", 78.0), c("79", 79.0), c("80", 80.0), c("81", 81.0), c("82", 82.0), c("83", 83.0), c("84", 84.0), c("85", 85.0), c("86", 86.0), c("87", 87.0), c("88", 88.0), c("89", 89.0), c("90", 90.0), c("91", 91.0), c("92", 92.0), c("93", 93.0), c("94", 94.0), c("95", 95.0), c("96", 96.0), c("97", 97.0), c("98", 98.0), c("99", 99.0), c("100", 100.0), c("101", 101.0), c("102", 102.0), c("103", 103.0), c("104", 104.0), c("105", 105.0), c("106", 106.0), c("107", 107.0), c("108", 108.0), c("109", 109.0), c("110", 110.0), c("111", 111.0), c("112", 112.0), c("113", 113.0), c("114", 114.0), c("115", 115.0), c("116", 116.0), c("117", 117.0), c("118", 118.0), c("119", 119.0), c("120", 120.0)],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "scaling_mode",

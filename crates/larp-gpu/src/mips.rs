@@ -229,6 +229,7 @@
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
 mod completion;
+mod popin;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
@@ -374,6 +375,9 @@ struct Change {
     found_hashes: Option<Arc<Hashes>>,
     /// With [`kept_check`]: the hashes of the pieces its reads brought.
     hashes: Hashes,
+    /// Its class and opening moment for the pop-in trace ([`popin`]; 0: not traced).
+    class: popin::Class,
+    opened_ms: u64,
 }
 
 /// A handle's record.
@@ -1025,7 +1029,7 @@ fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
 /// Opens a change of `r` to the levels from `first` on, bringing `new`:
 /// with the store's texture of its name if it has one (no read), else a
 /// texture of its own.
-fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
+fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32), class: popin::Class) {
     let shape = crate::texevents::handle_shape(&r.key, first);
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
@@ -1061,6 +1065,8 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         found,
         found_hashes,
         hashes: Hashes::new(),
+        class,
+        opened_ms: popin::opened(class),
     });
 }
 
@@ -1094,7 +1100,7 @@ pub fn hand_out(range: &Range) -> u64 {
     };
     let mips = levels_of(&record);
     with_mips(|m| {
-        open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)));
+        open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)), popin::Class::First);
         insert(m, record)
     })
 }
@@ -1153,7 +1159,8 @@ pub fn set_levels(handle: u64, first: u32) {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         let before = r.target;
         add(if first < before { GROWN } else { SHRUNK }, 1);
-        open_change(&mut m.store, r, first, (first, before.max(first)));
+        let class = if first < before { popin::Class::Sharper } else { popin::Class::Softer };
+        open_change(&mut m.store, r, first, (first, before.max(first)), class);
     });
 }
 
@@ -1945,6 +1952,7 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
 /// ([`Store::release`]). A change found in the store shows its texture with
 /// no copy (module comment, "Kept textures": the order).
 fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
+    popin::completed(c.class, c.found, c.opened_ms);
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
     if c.found {
         let Some(name) = c.name else { return };
@@ -2344,6 +2352,16 @@ impl Store {
     /// is kept. The card is queried once a frame. The ceiling is enforced
     /// at every keep because a frame can release tens of textures.
     fn trim(&mut self) {
+        self.trim_inner(false);
+    }
+
+    /// A trim that re-checks the card even if this frame already looked
+    /// (upstream 0.8.0 pressure trim, [`try_trim_for_pressure`]).
+    fn trim_forced(&mut self) {
+        self.trim_inner(true);
+    }
+
+    fn trim_inner(&mut self, force: bool) {
         use crate::host::slow_submit::{Detail, measure};
         if self.kept.is_empty() {
             return;
@@ -2354,7 +2372,7 @@ impl Store {
             crate::keptagain::HOLDING.store(self.again.holding() as u64, Relaxed);
         }
         let ram_limited = self.limit == KEPT_LARGE_CARD && kept_cap().is_none() && !kept_large_card_ram_ok();
-        if self.looked == Some(frame) && !ram_limited {
+        if should_skip_look(force, self.looked, frame, ram_limited) {
             measure(Detail::TrimLimit, || self.trim_to_limit(frame));
             return;
         }
@@ -2368,9 +2386,11 @@ impl Store {
         };
         self.recheck = crate::cardmem::empty_trim_pending();
         let dedicated = crate::heaps::host_vram().unwrap_or(0);
-        self.limit = kept_limit(
+        self.limit = kept_limit_tiered(
             f.target(), kept_cap(), crate::heaps::large_card(dedicated) && kept_large_card_ram_ok(), dedicated,
+            kept_mid_enabled(),
         );
+        KEPT_LIMIT_APPROX.store(self.limit, Relaxed);
         measure(Detail::TrimLimit, || self.trim_to_limit(frame));
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
@@ -2437,11 +2457,43 @@ impl Store {
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
+        let detail = self.limit != 0 && self.kept_bytes > self.limit && popin::detail_enabled();
+        self.trim_cache(frame, detail);
+    }
+
+    fn trim_cache(&mut self, frame: u64, detail: bool) {
+        let cutoff = self.tick;
         while self.limit == 0 || self.kept_bytes > self.limit {
+            if detail && self.defer_detail(frame, cutoff) {
+                continue;
+            }
             if self.drop_oldest(frame).is_none() {
                 break;
             }
         }
+    }
+
+    // First level is a detail hint, not a camera coordinate. Give at most
+    // four recent detailed releases a second chance per frame, only during
+    // ordinary cache replacement. Never refresh the original release age.
+    fn defer_detail(&mut self, frame: u64, cutoff: u64) -> bool {
+        let Some((&since, &name)) = self.kept.first_key_value() else { return false };
+        if self.limit == 0 || since > cutoff || name.first > 1 || self.kept.len() < 2 {
+            return false;
+        }
+        let Some(s) = self.by_name.get(&name) else { return false };
+        if s.bytes <= 256 << 10 || s.bytes > 4 << 20 || frame.saturating_sub(s.kept_moment >> 32) >= 45 {
+            return false;
+        }
+        if self.passes.0 != frame {
+            self.passes = (frame, 0);
+        }
+        if self.passes.1 >= 4 {
+            return false;
+        }
+        self.rotate_kept(name, since);
+        popin::detail_deferred();
+        true
     }
 
     fn drop_where(&mut self, frame: u64, which: impl Fn(&Stored) -> bool) -> Vec<Stored> {
@@ -2500,12 +2552,19 @@ impl Store {
             return false;
         }
         self.hold_share();
-        let Some(bytes) = self.by_name.get(&name).map(|s| s.bytes) else {
-            return false;
-        };
-        if !self.again.pass_over((name.path, name.index, name.first), bytes, crate::keptagain::now_ms()) {
+        let Some(s) = self.by_name.get(&name) else { return false };
+        // One bounded queue rotation for recent small copies, including
+        // first-time releases. Never renew the timestamp or exceed the cap.
+        let small = crate::cardmem::vram_fg()
+            && crate::keptagain::small_recent(s.bytes, frame.saturating_sub(s.kept_moment >> 32));
+        if !small && !self.again.pass_over((name.path, name.index, name.first), s.bytes, crate::keptagain::now_ms()) {
             return false;
         }
+        self.rotate_kept(name, since);
+        true
+    }
+
+    fn rotate_kept(&mut self, name: Name, since: u64) {
         self.passes.1 += 1;
         self.kept.remove(&since);
         self.tick += 1;
@@ -2514,7 +2573,6 @@ impl Store {
             s.since = tick;
         }
         self.kept.insert(tick, name);
-        true
     }
 
     fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
@@ -2648,6 +2706,38 @@ fn kept_limit(target: u64, cap: Option<u64>, large_card: bool, dedicated: u64) -
 const KEPT_LARGE_CARD: u64 = 2048 << 20;
 const TINY_CARD_KEPT_LIMIT: u64 = 192 << 20;
 
+/// Cards from this much dedicated memory up to the large tier get the mid
+/// kept limit ([`kept_limit_tiered`]): 10 and 12 GB cards, not 8 GB ones.
+const KEPT_MID_MIN_VRAM: u64 = 9 << 30;
+const KEPT_MID_MIN: u64 = 512 << 20;
+const KEPT_MID_MAX: u64 = 1024 << 20;
+
+/// The kept limit last set by a look at the card (for the pop-in trace).
+static KEPT_LIMIT_APPROX: AtomicU64 = AtomicU64::new(0);
+
+/// [`kept_limit`] with the mid tier (`LARP_KEPT_MID_LIMIT`, default on): a
+/// card of 9 GiB or more under the large tier keeps a twelfth of its target
+/// (512 MiB to 1 GiB) where [`kept_limit`] keeps a twenty-fourth (at most
+/// 512 MiB). On a 10 GB card in a dense drive the twenty-fourth (~350 MB)
+/// dropped ~11000 kept textures in 30 s, ~97% of which the title asked for
+/// again: each a read, detile and upload, seen as a texture sharpening
+/// late. The limit only caps the kept side: near the card's target the
+/// store still drops the least recently kept first until the reserve is
+/// free ([`Store::trim`]), so this spends idle memory, not the reserve. An
+/// explicit `LARP_KEPT_MIPS_MB` and the large and tiny tiers stand.
+fn kept_limit_tiered(target: u64, cap: Option<u64>, large_card: bool, dedicated: u64, mid: bool) -> u64 {
+    if mid && cap.is_none() && !large_card && !crate::heaps::large_card(dedicated) && dedicated >= KEPT_MID_MIN_VRAM {
+        (target / 12).clamp(KEPT_MID_MIN, KEPT_MID_MAX)
+    } else {
+        kept_limit(target, cap, large_card, dedicated)
+    }
+}
+
+fn kept_mid_enabled() -> bool {
+    static MID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool_default_on(&MID, "LARP_KEPT_MID_LIMIT", "a larger kept mip cache on 9-19 GB cards")
+}
+
 /// `LARP_MIPS_PRECREATE` (default ON): pre-create host D3D12 textures for
 /// mip handles and loaded handles on the detiling worker (`dstorage` / placing
 /// thread) with no locks held, instead of synchronously on `Host::submit`
@@ -2707,7 +2797,7 @@ fn parse_kept_floor(value: Option<&str>) -> u64 {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap, parse_kept_floor, parse_precreate_flag};
+    use super::{kept_limit, kept_limit_tiered, parse_kept_cap, parse_kept_floor, parse_precreate_flag};
 
     #[test]
     fn large_kept_limit_requires_ram_and_commit_with_hysteresis() {
@@ -2740,6 +2830,26 @@ mod kept_cap_tests {
         let limit_10g = kept_limit(8532 << 20, None, false, 10 << 30);
         assert!(parse_kept_floor(None) < limit_8g, "8 GB floor must not disable eviction");
         assert!(parse_kept_floor(None) < limit_10g, "10 GB floor must not disable eviction");
+    }
+
+    #[test]
+    fn mid_kept_tier_doubles_ten_gb_cards_and_leaves_the_others() {
+        let gb10 = 10051u64 << 20;
+        // RTX 3080 10 GB, TEST3's target: 8378 MB / 12 ~ 698 MB (was ~349 MB).
+        assert_eq!(kept_limit_tiered(8378 << 20, None, false, gb10, true), (8378u64 << 20) / 12);
+        assert_eq!(kept_limit_tiered(8378 << 20, None, false, gb10, false), (8378u64 << 20) / 24);
+        // Clamped to 512 MiB .. 1 GiB.
+        assert_eq!(kept_limit_tiered(4096 << 20, None, false, gb10, true), 512 << 20);
+        assert_eq!(kept_limit_tiered(16 << 30, None, false, 16 << 30, true), 1024 << 20);
+        // 8 GB cards (3060 Ti) keep the old tier.
+        assert_eq!(kept_limit_tiered(6750 << 20, None, false, 8 << 30, true), (6750u64 << 20) / 24);
+        // An explicit cap, and the large tier, stand.
+        assert_eq!(kept_limit_tiered(8378 << 20, Some(256 << 20), false, gb10, true), 256 << 20);
+        assert_eq!(kept_limit_tiered(20 << 30, None, true, 24 << 30, true), 2048 << 20);
+        // A large card whose RAM gate is shut keeps the old fallback, not the mid tier.
+        assert_eq!(kept_limit_tiered(20 << 30, None, false, 24 << 30, true), 512 << 20);
+        // The default floor stays under the mid limit, so pressure can still drain it.
+        assert!(parse_kept_floor(None) < kept_limit_tiered(8378 << 20, None, false, gb10, true));
     }
 
     #[test]
@@ -2855,6 +2965,37 @@ pub(crate) fn hold_telemetry_lock_for_test(f: impl FnOnce()) {
 /// Periodic 1 Hz sweep hook (`host::sweep`): trims kept mip textures when
 /// VRAM approaches or exceeds the card budget target, even if no mip handle
 /// was released since the last frame.
+fn should_skip_look(force: bool, looked: Option<u64>, frame: u64, ram_limited: bool) -> bool {
+    !force && looked == Some(frame) && !ram_limited
+}
+
+/// Non-blocking pressure trim invoked before growing texture heaps over budget
+/// (upstream 0.8.0). Uses `try_lock` on `MIPS` so it can never deadlock
+/// regardless of the caller's lock order.
+pub(crate) fn try_trim_for_pressure() {
+    let mut guard = match MIPS.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    let _held = HeldHere::mark();
+    if let Some(m) = guard.as_mut()
+        && !m.store.kept.is_empty()
+    {
+        m.store.trim_forced();
+    }
+}
+
+#[test]
+fn forced_trim_bypasses_the_same_frame_look_skip_and_try_trim_never_blocks() {
+    assert!(should_skip_look(false, Some(7), 7, false));
+    assert!(!should_skip_look(true, Some(7), 7, false));
+    assert!(!should_skip_look(false, Some(6), 7, false));
+    assert!(!should_skip_look(false, Some(7), 7, true));
+    let _guard = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+    try_trim_for_pressure();
+}
+
 pub(crate) fn trim_if_needed() {
     sample_kept_ram();
     crate::keptagain::second();
@@ -2904,6 +3045,7 @@ pub(crate) fn submission() -> Vec<Op> {
         }
     });
     measure(Detail::MipTrim, crate::cardmem::run_deferred_trims);
+    popin::tick(KEPT_BYTES_APPROX.load(Relaxed), KEPT_LIMIT_APPROX.load(Relaxed));
     ops
 }
 
@@ -3465,6 +3607,22 @@ mod compaction_tests {
             stored(&mut store, name, 1, 0, 1 << 20);
             store.drop_for(1, 64 << 20, 0, recent_allowance(8 << 30, headroom));
             assert_eq!(store.find(name, &[0; 14], 0).is_some(), headroom > 0);
+        }
+    }
+
+    #[test]
+    fn detail_trial_prefers_recent_fine_levels_but_always_meets_limit() {
+        for (frame, enabled, survives) in [(44, true, true), (45, true, false), (1, false, false)] {
+            let mut store = Store { limit: 1 << 20, again: crate::keptagain::Guard::forced(false), ..Store::default() };
+            let fine = Name { path: 1, index: 0, first: 1 };
+            stored(&mut store, fine, 1, 0, 1 << 20);
+            stored(&mut store, Name { first: 2, ..fine }, 1, 0, 1 << 20);
+            store.trim_cache(frame, enabled);
+            assert_eq!(store.by_name.contains_key(&fine), survives);
+            assert_eq!(store.kept_bytes, store.limit);
+            store.limit = 0;
+            store.trim_cache(frame, true);
+            assert!(store.kept.is_empty());
         }
     }
 

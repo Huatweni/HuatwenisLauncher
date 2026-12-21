@@ -5,6 +5,19 @@ use super::*;
 use smoke::{click, fixture, frame};
 use std::sync::{Mutex, atomic::AtomicBool};
 
+#[test]
+fn first_person_fov_roundtrip() {
+    let row = &ROWS[key("first_person_fov")];
+    let mut cfg = LmbConfig::default();
+    for (tick, degrees) in [("60", 60), ("120", 120), ("59", 0)] {
+        (row.set)(&mut cfg, tick);
+        cfg = LmbConfig::parse(&cfg.serialize()).unwrap();
+        assert_eq!(cfg.controls.first_person_fov, degrees);
+        assert_eq!((row.get)(&cfg), tick);
+    }
+    assert_eq!(row.label("59"), "Default");
+}
+
 fn app(dir: &Path) -> Result<AppState> {
     let mut a = fixture(dir, None, dir.join("art"))?;
     a.save_now("Setup complete", |c| {
@@ -50,8 +63,9 @@ fn tab_active(a: &AppState, i: usize) -> bool {
     let img = a.software();
     let (s, _, _) = paint::canvas(img.width, img.height);
     let r = paint::tab_rects()[i];
-    let [red, green, _, _] = pixel(a, (r.x + 8.) * s, (r.y + r.h * 0.5) * s);
-    green > 200 && red < 160
+    let [red, green, blue, _] = pixel(a, (r.x + 8.) * s, (r.y + r.h * 0.5) * s);
+    let accent = Rgba::hex(larp_settings::theme::palette(&a.cfg.ui.ui_theme).accent);
+    red.abs_diff(accent.r) <= 2 && green.abs_diff(accent.g) <= 2 && blue.abs_diff(accent.b) <= 2
 }
 
 struct Fake {
@@ -846,12 +860,12 @@ fn recomplauncher_suppresses_the_startup_update_check() -> Result<()> {
     a.passive_update_check(Some(OsStr::new("1")));
     assert!(a.update_job.is_none());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    // Personal build: the upstream check never starts, whatever the updater env says.
     for allowed in [Some(OsStr::new("0")), None] {
         a.passive_update_check(allowed);
-        let job = a.update_job.take().context("update check did not start")?;
-        assert!(job.join().unwrap().is_err());
+        assert!(a.update_job.is_none());
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
     Ok(())
 }
 
@@ -1237,7 +1251,7 @@ fn migration_tree_and_quarantine_banners() -> Result<()> {
 }
 
 #[test]
-fn update_banner_offers_preserving_update_or_download() -> Result<()> {
+fn upstream_update_banner_is_never_shown() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
     a.update = Some(updater::ReleaseInfo {
@@ -1249,13 +1263,12 @@ fn update_banner_offers_preserving_update_or_download() -> Result<()> {
         asset_sha256: None,
     });
     frame(&mut a)?;
-    assert_eq!(
-        click(&mut a, UPDATE_OPEN)?,
-        Action::Draft(format!("{RELEASES}/tag/v0.7.1"))
-    );
+    assert!(a.banners().iter().all(|b| !b.text.contains("available")));
     a.update.as_mut().unwrap().asset_url = Some("https://example.invalid/lmb.zip".into());
     frame(&mut a)?;
-    assert!(a.banners().iter().any(|b| b.buttons == vec![(UPDATE_APPLY, "Update & preserve saves/lmb.toml")]));
+    assert!(a.banners().iter().all(|b| {
+        b.buttons.iter().all(|(id, _)| *id != UPDATE_APPLY && *id != UPDATE_OPEN)
+    }));
     Ok(())
 }
 

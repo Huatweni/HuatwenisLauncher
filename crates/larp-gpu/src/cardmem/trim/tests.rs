@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::rules::{
-    self, Candidate, EASE_S, GAP, KEPT_FLOOR_MS, Kind, Load, PROTECT_FRAMES, PROTECT_MS,
+    self, Candidate, EASE_S, GAP, KEPT_FLOOR_MS, Kind, OVER_KEPT_FLOOR_MS, OVER_PROTECT_FRAMES, OVER_PROTECT_MS, Load, PROTECT_FRAMES, PROTECT_MS,
     STRETCH_MOST, TICK_MS, Tier, WINDOW_S,
 };
 use super::{Gone, Sources, State, made_again_at, parse_trim_enabled, step};
@@ -324,9 +324,22 @@ fn tier_over_bypasses_stretch_and_back_protection() {
     assert!(PROTECT_MS == 60_000 && PROTECT_FRAMES == 1_800 && KEPT_FLOOR_MS == 10_000);
     assert!(rules::choose(&[back_30s], now, Tier::Critical, 1, 128 * MIB, TIGHT).is_empty());
 
-    // At Tier::Over (2s / 60f): stretch is forced to 1x, back & KEPT_FLOOR bypassed -> both evicted!
-    let over_chosen = rules::choose(&[recent_back_tex, recent_mip], now, Tier::Over, STRETCH_MOST, 128 * MIB, TIGHT);
-    assert_eq!(over_chosen.len(), 2, "Tier::Over must bypass stretch and protection to relieve WDDM spill");
+    // At Tier::Over: recently thrashed (`back`, 3 s) and fresh kept mip (3 s) stay protected
+    // (15 s / 450 f and 5 s floors) and respect stretch backoff (upstream v0.8.0).
+    assert!(rules::choose(&[recent_back_tex, recent_mip], now, Tier::Over, STRETCH_MOST, 128 * MIB, TIGHT).is_empty());
+    assert!(rules::choose(&[recent_back_tex, recent_mip], now, Tier::Over, 1, 128 * MIB, TIGHT).is_empty());
+
+    // Genuinely idle objects are still reclaimed at Tier::Over.
+    let idle_tex_3s = Candidate { back: false, ..recent_back_tex };
+    let stale_mip_6s = Candidate { used: moment(5_000 - 180, 5_000 - 60), ..recent_mip };
+    let stale_back_20s = Candidate { used: moment(5_000 - 600, 5_000 - 200), ..recent_back_tex };
+    assert_eq!((OVER_PROTECT_MS, OVER_PROTECT_FRAMES, OVER_KEPT_FLOOR_MS), (15_000, 450, 5_000));
+    let all = [idle_tex_3s, stale_mip_6s, stale_back_20s];
+    assert_eq!(rules::choose(&all, now, Tier::Over, 1, 128 * MIB, TIGHT).len(), 3);
+    // Max thrash backoff (4x -> 8 s / 240 f): only the 20 s item yields.
+    let backed_off = rules::choose(&all, now, Tier::Over, STRETCH_MOST, 128 * MIB, TIGHT);
+    assert_eq!(backed_off.len(), 1);
+    assert_eq!(backed_off[0].key, stale_back_20s.key);
 }
 
 // =========================================================================

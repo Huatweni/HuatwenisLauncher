@@ -290,6 +290,7 @@ pub mod perf;
 pub mod report;
 pub mod saves;
 pub mod updater;
+pub mod update_feed;
 pub mod steam_shortcut;
 
 mod nvidia;

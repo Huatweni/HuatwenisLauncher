@@ -3,6 +3,7 @@ pub use semver;
 pub use serde_json::Value;
 use sha2::{Digest, Sha256};
 pub type Map<T> = std::collections::BTreeMap<String, T>;
+pub mod theme;
 pub mod schema;
 pub use schema::*;
 pub fn digest(data: &[u8]) -> String {

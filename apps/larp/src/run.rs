@@ -209,6 +209,12 @@ pub fn run(
                 Err(refused) => println!("prompts        live button prompts: {refused}"),
             }
         }
+        if larp_hle::modules::gameinput::DUALSENSE_MOD
+            .iter()
+            .any(|name| deferred_mods.contains_library(name))
+        {
+            larp_hle::modules::gameinput::defer_dualsense_haptics_to_mod();
+        }
         larp_hle::modules::gameinput::install_dualsense_triggers();
     }
     if build.is_some_and(|build| build.blake3 == larp_game::KNOWN_BUILDS[0].blake3) {
@@ -367,10 +373,18 @@ pub fn run(
     crate::letterbox::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());
+    crate::rain::install(
+        &hash,
+        image.base(),
+        image.info().size_of_image as usize,
+        crate::weather::installed(),
+    );
     crate::spawn_spot::install(&hash, image.base(), &deferred_mods);
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
+    // SAFETY: the title image is mapped and its threads have not started.
+    unsafe { larp_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());

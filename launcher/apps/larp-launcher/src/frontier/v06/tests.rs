@@ -113,9 +113,7 @@ fn compare(l: &Legacy, c: &Case) -> Result<()> {
             .or_else(|| game.get(key))
             .map(String::as_str)
             .unwrap_or("");
-        let expected_saved = if c.case == "screen-1920x1200" && key == "resolution" {
-            "1920x1080"
-        } else if key == "rr_mode"
+        let expected_saved = if key == "rr_mode"
             && want.as_deref() == Some("balanced")
             && game
                 .get("rr_mode")
@@ -157,11 +155,7 @@ fn compare(l: &Legacy, c: &Case) -> Result<()> {
     )?;
     args.iter_mut().for_each(normalize);
     ensure!(args == c.args, "argv {args:?} != {:?}", c.args);
-    let mut expected = c.expected.clone();
-    if c.case == "screen-1920x1200" {
-        // v0.7 clamps 16:10 match_monitor (1920x1200 -> 1920x1080) instead of exporting 1920x1200.
-        expected.remove("LARP_RESOLUTION");
-    }
+    let expected = &c.expected;
     for key in got.keys().chain(expected.keys()) {
         ensure!(
             got.get(key) == expected.get(key),

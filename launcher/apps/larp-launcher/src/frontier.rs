@@ -15,8 +15,10 @@ pub const RESOLUTION_WHITELIST: &[&str] = &[
     "1280x720",
     "1664x936",
     "1920x1080",
+    "1920x1200",
     "2560x1080",
     "2560x1440",
+    "2560x1600",
     "3440x1440",
     "3840x1600",
     "3840x2160",
@@ -421,11 +423,13 @@ pub fn is_ultrawide(res: &str) -> bool {
     parse_resolution(res).is_some_and(|(w, h)| w * 9 > h * 16)
 }
 
-/// Clamp `match_monitor` (or explicit resolution on Series S) to a supported mode:
-/// - On 16:10 displays (`w * 10 == h * 16`), clamps to the largest inscribed 16:9 standard mode:
-///   `1920x1200 -> 1920x1080`, `2560x1600 / 2880x1800 -> 2560x1440`, `3840x2400 -> 3840x2160`.
-/// - On `series_s`, never leaks ultrawide (`w * 9 > h * 16`): clamps to largest inscribed 16:9 mode
-///   at or below `2560x1440`.
+/// Clamp `match_monitor` (or explicit resolution on Series S) to a supported mode
+/// matching engine `crates/larp-gpu/src/monitor.rs` (commit `81990ae`):
+/// - On Series X (`!series_s`), native 16:10 outputs `1920x1200` and `2560x1600` pass through
+///   unchanged; unsupported 16:10 sizes (`2880x1800 -> 2560x1440`, `3840x2400 -> 3840x2160`)
+///   clamp to the largest inscribed 16:9 standard mode.
+/// - On `series_s`, 16:10 and ultrawide (`w * 9 > h * 16`) clamp to the largest inscribed 16:9
+///   standard mode at or below `2560x1440`.
 pub fn clamp_match_monitor(screen: &str, series_s: bool) -> String {
     let Some((w, h)) = parse_resolution(screen) else {
         return screen.trim().to_string();
@@ -437,9 +441,13 @@ pub fn clamp_match_monitor(screen: &str, series_s: bool) -> String {
         (1664, 936, "1664x936"),
         (1280, 720, "1280x720"),
     ];
-    let is_16_10 = w * 10 == h * 16;
+    let is_16_10_mode = w * 10 == h * 16;
+    let is_native_16_10 = matches!((w, h), (1920, 1200) | (2560, 1600));
+    if !series_s && is_native_16_10 {
+        return format!("{w}x{h}");
+    }
     let is_uw = w * 9 > h * 16;
-    if is_16_10 || (series_s && is_uw) {
+    if is_16_10_mode || (series_s && is_uw) {
         let cap_w = if series_s && is_uw { w.min(2560) } else { w };
         let cap_h = if series_s && is_uw { h.min(1440) } else { h };
         if let Some(&(_, _, mode)) = STANDARD_16_9
@@ -467,7 +475,7 @@ fn display_resolution(choice: &str, screen: Option<&str>, series_s: bool) -> Opt
     match choice {
         "monitor" | "match_monitor" => screen.map(|s| clamp_match_monitor(s, series_s)),
         "default" | "" => None,
-        res if series_s && is_ultrawide(res) => Some(clamp_match_monitor(res, true)),
+        res if series_s && (is_ultrawide(res) || matches!(res, "1920x1200" | "2560x1600")) => Some(clamp_match_monitor(res, true)),
         res => Some(res.into()),
     }
 }
@@ -1579,6 +1587,10 @@ pub fn v07_env(root: &Path, cfg: &LmbConfig, host: &Host) -> Result<(Map<String>
     }
 
     // UI overlay bootstrap flags
+    out.insert(
+        "LARP_UI_THEME".into(),
+        larp_settings::theme::palette(&cfg.ui.ui_theme).id.into(),
+    );
     if !cfg.ui.advisor {
         out.insert("LARP_NO_ADVISOR".into(), "1".into());
     }
@@ -2032,8 +2044,10 @@ mod tests {
     #[test]
     fn match_monitor_16_10_clamp_2560x1080_and_series_s_guard() {
         assert!(RESOLUTION_WHITELIST.contains(&"2560x1080"));
-        assert_eq!(clamp_match_monitor("1920x1200", false), "1920x1080");
-        assert_eq!(clamp_match_monitor("2560x1600", false), "2560x1440");
+        assert_eq!(clamp_match_monitor("1920x1200", false), "1920x1200");
+        assert_eq!(clamp_match_monitor("1920x1200", true), "1920x1080");
+        assert_eq!(clamp_match_monitor("2560x1600", false), "2560x1600");
+        assert_eq!(clamp_match_monitor("2560x1600", true), "2560x1440");
         assert_eq!(clamp_match_monitor("2880x1800", false), "2560x1440");
         assert_eq!(clamp_match_monitor("3840x2400", false), "3840x2160");
         assert_eq!(clamp_match_monitor("2560x1080", false), "2560x1080");
@@ -2259,6 +2273,8 @@ mod tests {
         let (vars, _) = v07_env(root, &cfg, &host)?;
 
         assert_eq!(vars, baseline);
+        cfg.ui.ui_theme = "light".into();
+        assert_eq!(v07_env(root, &cfg, &host)?.0["LARP_UI_THEME"], "light");
         for locking in [
             "LARP_PERF_OVERLAY",
             "LARP_OVERLAY_PAD_CHORD",

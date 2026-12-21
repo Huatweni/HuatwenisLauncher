@@ -301,6 +301,18 @@ static LIVE: AtomicBool = AtomicBool::new(false);
 static LOD_WANT: AtomicU32 = AtomicU32::new(0);
 /// Image address of the title's world LOD scale global (`0` until `lod_scale_at` sets it).
 static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
+static FIRST_PERSON_FOV: AtomicU8 = AtomicU8::new(0);
+
+/// Experimental horizontal first-person FOV at 16:9 in degrees, or `None` to leave the title's camera untouched.
+pub fn first_person_fov() -> Option<f32> {
+    let degrees = FIRST_PERSON_FOV.load(Ordering::Relaxed);
+    (degrees != 0).then_some(f32::from(degrees))
+}
+
+fn set_first_person_fov(value: Option<f64>) {
+    let degrees = value.filter(|v| (60.0..=120.0).contains(v)).map_or(0, |v| v.round() as u8);
+    FIRST_PERSON_FOV.store(degrees, Ordering::Relaxed);
+}
 /// Number of LOD-scale restorations logged this run (capped at 16).
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// `rt_local_shadows` at the title's first apply + 1 (`0` = not applied yet; `1` = booted off/low).
@@ -584,6 +596,14 @@ fn tree_tessellation_overridden(explicit: Option<f64>, allowed: bool) -> bool {
     !allowed && explicit.is_some_and(|v| v != 0.0)
 }
 
+// Only move the two neutral category scales. A fixed target avoids
+// compounding on repeated title applies. Leave profile-specific scales alone.
+fn detail_distance(key: &str, title: Option<f64>, enabled: bool) -> Option<f64> {
+    (enabled && matches!(key, "tex_lod_scale_objects" | "tex_lod_scale_buildings")
+        && title == Some(1.0))
+        .then_some(1.125)
+}
+
 fn effective_block_value(
     key: &str,
     explicit: Option<f64>,
@@ -612,7 +632,11 @@ fn effective_block_value(
     if key == "taa" && external_upscaler_active && !keep_taa {
         return Some(0.0);
     }
-    floor(key, None, title)
+    static DETAIL: OnceLock<bool> = OnceLock::new();
+    let enabled = *DETAIL.get_or_init(|| {
+        std::env::var("LARP_DETAIL_DISTANCE").map_or(true, |v| v.trim() == "1")
+    });
+    floor(key, detail_distance(key, title, enabled), title)
 }
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -821,6 +845,10 @@ pub fn env_value(s: &Setting, text: &str) -> Option<f64> {
             let v = if text.contains('%') || v > 2.0 { v / 100.0 } else { v };
             v.is_finite().then(|| v.clamp(0.0, 1.5))
         }
+        Target::FirstPersonFov => {
+            let t = text.trim();
+            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value)
+        }
         Target::TextureDetail | Target::FirstPerson => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
@@ -996,6 +1024,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureBias => larp_gpu::sampler::set_upscaler_bias(value.map_or(-1.0, |v| v as f32)),
         Target::HdrTonemap { field } => larp_gpu::tonemap::ask(field, value),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
+        Target::FirstPersonFov => set_first_person_fov(value),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
@@ -1055,7 +1084,7 @@ fn ours_status(target: Target) -> String {
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::HdrTonemap { .. } => larp_gpu::tonemap::status(),
-        Target::RrScale | Target::RrPreset | Target::VramLimit | Target::TextureBias | Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::RrScale | Target::RrPreset | Target::VramLimit | Target::TextureBias | Target::Language | Target::FirstPersonFov | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -1816,6 +1845,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureBias
             | Target::HdrTonemap { .. }
             | Target::NvapiCvv
+            | Target::FirstPersonFov
             | Target::FirstPerson
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -1869,6 +1899,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureBias
             | Target::HdrTonemap { .. }
             | Target::NvapiCvv
+            | Target::FirstPersonFov
             | Target::FirstPerson
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -2110,6 +2141,29 @@ fn thread() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn first_person_fov_in_lmb_toml_reaches_the_layer_at_boot() {
+        use super::{Opt, SETTINGS, Target, parse};
+        let def = SETTINGS.iter().find(|s| s.key == "first_person_fov").unwrap();
+        assert_eq!(def.env, None);
+        let boot = |text: &str| {
+            let doc = super::lmb_config::LmbDocument::parse(text);
+            let mut opts = vec![Opt { def, wanted: None, running: None, launch_value: None, queued: None, title: None, env: None }];
+            for (key, value) in super::lmb_config::read_game_settings(&doc) {
+                if key == def.key {
+                    opts[0].wanted = parse(def, &value).expect("a value of first_person_fov");
+                }
+            }
+            let mut applied = Vec::new();
+            super::apply_startup_with(&mut opts, |t, v| applied.push((t, v)));
+            applied
+        };
+        assert_eq!(boot("[controls]\nfirst_person_fov = 95\n"), [(Target::FirstPersonFov, Some(95.0))]);
+        assert_eq!(boot("[controls]\nfirst_person_fov = 60\n"), [(Target::FirstPersonFov, Some(60.0))]);
+        for unset in ["", "[controls]\nfirst_person_fov = 0\n", "[controls]\nfirst_person_fov = 130\n"] {
+            assert_eq!(boot(unset), [(Target::FirstPersonFov, None)], "{unset}");
+        }
+    }
     use std::path::PathBuf;
 
     use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
@@ -2175,6 +2229,8 @@ mod tests {
                 .map(|idx| size_of(res.choices[idx].value))
         };
         assert_eq!(parsed_dims("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parsed_dims("1920x1200"), Some((1920, 1200)));
+        assert_eq!(parsed_dims("2560x1600"), Some((2560, 1600)));
         assert_eq!(parsed_dims("1440p"), Some((2560, 1440)));
         assert_eq!(parsed_dims("1080P"), Some((1920, 1080)));
         assert_eq!(parsed_dims("936p"), Some((1664, 936)));
@@ -2198,15 +2254,19 @@ mod tests {
     }
 
     #[test]
-    fn a_24_by_10_output_size_is_accepted_and_16_by_10_sizes_are_refused() {
+    fn native_24_by_10_and_16_by_10_output_sizes_are_accepted() {
         let res = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
-        let pick = parse(res, "3840x1600").flatten().expect("valid INI resolution");
-        assert_eq!(size_of(res.choices[pick].value), (3840, 1600));
-        assert_eq!(super::env_value(res, "3840x1600").map(size_of), Some((3840, 1600)));
-        let uw1080 = parse(res, "2560x1080").flatten().expect("valid 21:9 1080p INI resolution");
-        assert_eq!(size_of(res.choices[uw1080].value), (2560, 1080));
-        assert_eq!(super::env_value(res, "2560x1080").map(size_of), Some((2560, 1080)));
-        for refused in ["1920x1200", "2560x1600", "2880x1800", "3840x2400"] {
+        for (name, expected) in [
+            ("3840x1600", (3840, 1600)),
+            ("2560x1080", (2560, 1080)),
+            ("2560x1600", (2560, 1600)),
+            ("1920x1200", (1920, 1200)),
+        ] {
+            let pick = parse(res, name).flatten().expect("valid INI resolution");
+            assert_eq!(size_of(res.choices[pick].value), expected, "{name}");
+            assert_eq!(super::env_value(res, name).map(size_of), Some(expected), "{name}");
+        }
+        for refused in ["2880x1800", "3840x2400"] {
             assert_eq!(parse(res, refused), None, "{refused}");
             assert_eq!(super::env_value(res, refused), None, "{refused}");
         }
@@ -2223,6 +2283,21 @@ mod tests {
     /// ours goes in); an explicit 0, 1 or 2 is written over it. Either way
     /// the title's value is read first. The only test of this module that
     /// sets [`super::STATE`].
+    #[test]
+    fn detail_distance_only_moves_neutral_unset_category_scales() {
+        for key in ["tex_lod_scale_objects", "tex_lod_scale_buildings"] {
+            assert_eq!(super::detail_distance(key, Some(1.0), true), Some(1.125));
+            assert_eq!(super::detail_distance(key, Some(1.0), false), None);
+            for title in [None, Some(0.75), Some(1.125), Some(1.5)] {
+                assert_eq!(super::detail_distance(key, title, true), None);
+            }
+            assert_eq!(super::effective_block_value(key, Some(1.0), false, true, Some(1.0), false), Some(1.0));
+        }
+        for key in ["lod_scale", "tex_lod_scale_global", "tree_quality", "directional_shadow_quality"] {
+            assert_eq!(super::detail_distance(key, Some(1.0), true), None);
+        }
+    }
+
     #[test]
     fn taa_at_default_leaves_the_titles_value_untouched() {
         let taa = SETTINGS

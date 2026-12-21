@@ -11,6 +11,12 @@ cbuffer RcasConfig : register(b0)
     uint kHeight;
     float kSharpness;
     uint kHdrMode;
+    // LARP_SPEC_CLAMP: perceptual margin an isolated pixel may stand above
+    // its brightest cross neighbour (0 = off). Tames headlight speckles and
+    // specular fireflies before RCAS would sharpen them further.
+    float kSpecMargin;
+    // LARP_YELLOW_CAST: 0..1 luma-preserving shift of yellow towards neutral.
+    float kYellow;
 };
 
 Texture2D<float4> in_texture : register(t0);
@@ -63,6 +69,31 @@ float RcasLuma(float3 c)
     return c.b * 0.5f + (c.r * 0.5f + c.g);
 }
 
+// Isolated-speckle clamp: a pixel brighter than all four cross neighbours
+// by more than the margin is pulled down to that limit. Lines and edges keep
+// a bright neighbour along them, so only lone dots are touched.
+float3 RcasSpecClamp(float3 e, float3 mx4, float margin)
+{
+    return margin > 0.0f ? min(e, mx4 + margin) : e;
+}
+
+// Yellow-cast reduction on the linear output: the part of red and green
+// above blue moves towards blue, then luma (Rec. 709) is restored.
+float3 RcasYellow(float3 c, float amount)
+{
+    if (!(amount > 0.0f))
+    {
+        return c;
+    }
+    float y = max(min(c.r, c.g) - c.b, 0.0f) * saturate(amount) * 0.5f;
+    float3 s = c + float3(-0.5f * y, -0.5f * y, y);
+    const float3 w = float3(0.2126f, 0.7152f, 0.0722f);
+    float before = dot(c, w);
+    float after = dot(s, w);
+    s *= after > 1e-6f ? before / after : 1.0f;
+    return max(s, 0.0f);
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 {
@@ -74,7 +105,8 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     int2 maxCoord = int2((int)kWidth - 1, (int)kHeight - 1);
     float4 centerRaw = in_texture.Load(int3(pos, 0));
     float con = kSharpness;
-    if (!(con > 0.0f))
+    bool extras = kSpecMargin > 0.0f || kYellow > 0.0f;
+    if (!(con > 0.0f) && !extras)
     {
         out_texture[pos] = centerRaw;
         return;
@@ -88,6 +120,12 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 e = RcasIn(centerRaw.rgb);
     float3 f = RcasLoad(pos + int2(1, 0), maxCoord);
     float3 h = RcasLoad(pos + int2(0, 1), maxCoord);
+    e = RcasSpecClamp(e, max(max(b, d), max(f, h)), kSpecMargin);
+    if (!(con > 0.0f))
+    {
+        out_texture[pos] = float4(RcasYellow(RcasOut(e), kYellow), centerRaw.a);
+        return;
+    }
 
     // Noise detection (FSR_RCAS_DENOISE).
     float bL = RcasLuma(b), dL = RcasLuma(d), eL = RcasLuma(e), fL = RcasLuma(f), hL = RcasLuma(h);
@@ -107,5 +145,8 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     float rcpL = rcp(4.0f * lobe + 1.0f);
     float3 outU = ((b + d + f + h) * lobe + e) * rcpL;
-    out_texture[pos] = float4(RcasOut(outU), centerRaw.a);
+    // A negative lobe can amplify the isolated highlight again, especially
+    // before the nonlinear HDR expansion. Preserve the same perceptual cap.
+    outU = RcasSpecClamp(outU, mx4, kSpecMargin);
+    out_texture[pos] = float4(RcasYellow(RcasOut(outU), kYellow), centerRaw.a);
 }

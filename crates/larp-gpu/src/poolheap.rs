@@ -169,11 +169,18 @@ struct Ended {
     left: usize,
 }
 
-/// The looks made for the slots of a replaced layout, the second this long
-/// after the first and each later one that much longer after the one before:
-/// the last is 45 seconds after the first.
-const LOOKS: u64 = 10;
-const LOOK_AGAIN_MS: u64 = 1000;
+/// Backoff delays (ms) between looks for view slots still holding a replaced
+/// alias pool layout. Starts aggressively (100 ms -> 2 s across the first five
+/// retries) so resolution/upscaler mode switches reclaim old 600+ MB pools
+/// quickly instead of overlapping in VRAM for 15+ s, while preserving the same
+/// 45 s total span before giving up (upstream 0.8.0, #305).
+const LOOK_DELAYS_MS: &[u64] = &[100, 150, 250, 500, 1_000, 2_000, 3_000, 5_000, 8_000, 10_000, 15_000];
+const LOOKS: u64 = LOOK_DELAYS_MS.len() as u64 + 1;
+
+fn look_delay_ms(looks: u64) -> u64 {
+    let idx = looks.saturating_sub(1) as usize;
+    LOOK_DELAYS_MS.get(idx).copied().unwrap_or(15_000)
+}
 const CHECK_LINGERING_MS: u64 = 10_000;
 
 #[derive(Default)]
@@ -265,7 +272,7 @@ impl State {
             if let Some(slots) = slots(r) {
                 r.slots += slots;
                 r.looks += 1;
-                r.due = now + LOOK_AGAIN_MS * r.looks;
+                r.due = now + look_delay_ms(r.looks);
             }
         }
         let mut ended = self.ended(&left);
@@ -296,12 +303,18 @@ impl State {
         self.lingering_due = if self.lingering.is_empty() { 0 } else { now + CHECK_LINGERING_MS };
     }
 
-    /// Tells [`replaced_due`] what there is to look at.
-    fn publish(&self) {
-        OLDEST.store(self.layouts.iter().map(|l| l.placement).min().unwrap_or(u64::MAX), Relaxed);
+    fn due_times(&self) -> (u64, u64) {
         let scan = self.replaced.iter().map(|r| r.due).min().unwrap_or(u64::MAX);
         let linger = if self.lingering_due == 0 { u64::MAX } else { self.lingering_due };
-        DUE.store(scan.min(linger), Relaxed);
+        (scan, scan.min(linger))
+    }
+
+    /// Tells [`replaced_due`] and [`has_replaced`] what there is to look at.
+    fn publish(&self) {
+        OLDEST.store(self.layouts.iter().map(|l| l.placement).min().unwrap_or(u64::MAX), Relaxed);
+        let (scan, due) = self.due_times();
+        SCAN_DUE.store(scan, Relaxed);
+        DUE.store(due, Relaxed);
     }
 }
 
@@ -312,6 +325,9 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// [`replaced_due`] goes by without the lock.
 static OLDEST: AtomicU64 = AtomicU64::new(u64::MAX);
 static DUE: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Like `DUE` but without lingering generations, so long-lived lingering heaps
+/// do not suppress VRAM pressure handling after active rescans finish.
+static SCAN_DUE: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -441,6 +457,13 @@ pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
     };
     ended.into_iter().for_each(Ended::say);
     (!heaps.is_empty()).then_some(heaps)
+}
+
+/// Whether at least one replaced alias pool layout is actively rescanning for
+/// reclaim (or a newer pool placement has not yet been swept by [`replaced_due`]).
+/// Lingering generations whose bounded rescan window has ended are excluded.
+pub(crate) fn has_replaced() -> bool {
+    SCAN_DUE.load(Relaxed) != u64::MAX || OLDEST.load(Relaxed) < crate::regions::pool_placements()
 }
 
 /// The slots that showed resources in `heaps` ([`replaced_due`]'s at `now`)
@@ -593,11 +616,14 @@ mod replaced_tests {
         let token = Arc::new(());
         s.layouts[0].lifetimes.push(HeapLifetime { token: Arc::downgrade(&token), bytes: 64 << 20 });
         s.replace(2, &[POOL]);
+        let mut now = 0;
         for look in 1..=LOOKS {
-            s.looked(look * LOOK_AGAIN_MS, |_| Some(0), |_| 1);
+            s.looked(now, |_| Some(0), |_| 1);
+            now += look_delay_ms(look);
         }
         assert!(s.replaced.is_empty());
         assert_eq!(s.lingering.len(), 1);
+        assert_eq!(s.due_times(), (u64::MAX, s.lingering_due));
         assert_eq!(s.shared_bytes(), 64 << 20);
         assert_eq!(Arc::strong_count(&token), 1);
         let due = s.lingering_due;
@@ -623,8 +649,8 @@ mod replaced_tests {
 
         // Its slots let go of two resources; the third is still there.
         assert!(s.looked(500, |_| Some(2), |_| 1).is_empty());
-        assert_eq!((s.replaced[0].slots, s.replaced[0].looks, s.replaced[0].due), (2, 1, 500 + LOOK_AGAIN_MS));
-        let ended = s.looked(1500, |_| Some(1), |_| 0);
+        assert_eq!((s.replaced[0].slots, s.replaced[0].looks, s.replaced[0].due), (2, 1, 500 + look_delay_ms(1)));
+        let ended = s.looked(500 + look_delay_ms(1), |_| Some(1), |_| 0);
         assert_eq!(ended.iter().map(|e| (e.left, e.layout.slots, e.layout.looks)).collect::<Vec<_>>(), [(0, 3, 2)]);
         assert_eq!(placements(&s).1, []);
     }
@@ -640,7 +666,7 @@ mod replaced_tests {
         let mut now = 0;
         for look in 1..LOOKS {
             assert!(s.looked(now, of_first, |_| 1).is_empty(), "look {look}");
-            assert_eq!(s.replaced[0].due, now + look * LOOK_AGAIN_MS);
+            assert_eq!(s.replaced[0].due, now + look_delay_ms(look));
             now = s.replaced[0].due;
         }
         assert_eq!(now, 45_000);
@@ -648,6 +674,18 @@ mod replaced_tests {
         assert_eq!(ended.iter().map(|e| (e.layout.placement, e.layout.looks, e.left)).collect::<Vec<_>>(), [(1, LOOKS, 1)]);
         assert_eq!(placements(&s).1, [2]);
         assert_eq!((s.replaced[0].looks, s.replaced[0].due), (0, 0));
+    }
+
+    #[test]
+    fn first_looks_retry_quickly_within_two_seconds() {
+        let mut s = laid_out(&[(POOL, 1)]);
+        s.replace(2, &[POOL]);
+        let mut now = 0;
+        for _ in 0..5 {
+            assert!(s.looked(now, |_| Some(0), |_| 1).is_empty());
+            now = s.replaced[0].due;
+        }
+        assert_eq!(now, 2_000);
     }
 }
 

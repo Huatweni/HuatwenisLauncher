@@ -256,12 +256,25 @@ pub(crate) struct Candidate {
 }
 
 /// Extra idle-age protection granted to objects that previously had to be
-/// re-created after a trim (bypassed at `Tier::Over`).
+/// re-created after a trim.
 pub(crate) const PROTECT_MS: u64 = 60_000;
 pub(crate) const PROTECT_FRAMES: u64 = 1_800;
+/// Reduced (non-zero) protection floor at `Tier::Over` so emergency reclaim can
+/// still drop stale objects without thrashing active road textures every 2 s
+/// (upstream larp-more-better v0.8.0).
+pub(crate) const OVER_PROTECT_MS: u64 = 15_000;
+pub(crate) const OVER_PROTECT_FRAMES: u64 = 450;
 
 /// Minimum age floor for kept mip textures below `Tier::Over`.
 pub(crate) const KEPT_FLOOR_MS: u64 = 10_000;
+/// Reduced (non-zero) kept-mip age floor at `Tier::Over`.
+pub(crate) const OVER_KEPT_FLOOR_MS: u64 = 5_000;
+
+/// Thrash-backoff stretch (`1x..=STRETCH_MOST`), kept at `Tier::Over` too so
+/// active thrashing backs off (2 s -> 4 s -> 8 s) while fresh passes start at 1x.
+pub(crate) fn effective_stretch(_tier: Tier, stretch: u64) -> u64 {
+    stretch.clamp(1, STRETCH_MOST)
+}
 
 /// Returns whether packed `(frame << 32) | tenths` timestamp `used` is at
 /// least `ms` milliseconds and `frames` frames older than `now`.
@@ -270,8 +283,76 @@ pub(crate) fn idle(now: u64, used: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(used >> 32) >= frames && tenths.saturating_mul(100) >= ms
 }
 
-/// Selects oldest, largest eligible candidates up to `goal`, `pass.most_bytes`,
-/// and `pass.most`.
+// Start smaller, earlier critical passes ahead of an FG burst. Do
+// not synthesize an Over event or relax held/remade/kept protections.
+pub(crate) fn burst_pass(tier: Tier, load: Load, normal: Pass, burst: u64) -> Pass {
+    if burst > 0 && tier == Tier::Critical && load.budget <= 12 << 30
+        && load.budget.saturating_sub(load.used) < (400 << 20) + burst
+    {
+        return Pass { idle_ms: 3_000, idle_frames: 75, most: 4, most_bytes: 32 << 20, every: 1 };
+    }
+    normal
+}
+
+#[test]
+fn burst_pass_reclaims_cold_copies_but_skips_busy_remade_and_recent_mips() {
+    let budget = 9 << 30;
+    let load = Load { budget, used: budget - (500 << 20), kept: 0 };
+    let normal = Tier::Critical.pass_for(budget);
+    let pass = burst_pass(Tier::Critical, load, normal, 192 << 20);
+    let cold = Candidate { kind: Kind::Texture, key: [1, 0], used: 0, bytes: 1 << 20, held: false, back: false };
+    let offered = [cold, Candidate { held: true, ..cold }, Candidate { back: true, ..cold },
+        Candidate { kind: Kind::Mips, ..cold }];
+    let select = |pass| choose_pass(&offered, (100 << 32) | 40, Tier::Critical, 1, budget, pass);
+    assert_eq!(select(pass), [cold]);
+    assert!(select(burst_pass(Tier::Critical, load, normal, 0)).is_empty());
+    assert_eq!(burst_pass(Tier::Over, load, Tier::Over.pass(), 192 << 20), Tier::Over.pass());
+}
+
+// A/B trial for sustained low headroom. Keep the usual thrash backoff,
+// recently remade protection and kept-mip floor. Never slow urgent recovery.
+pub(crate) fn pressure_pass(tier: Tier, load: Load, enabled: bool) -> Pass {
+    if enabled && tier == Tier::Critical && roomy(load.budget)
+        && load.used < load.budget && load.budget - load.used < 400 << 20
+    {
+        return Pass { most: 8, most_bytes: 64 << 20, ..tier.pass() };
+    }
+    tier.pass_for(load.budget)
+}
+
+#[test]
+fn low_room_trial_only_shortens_roomy_critical_passes_below_400_mib() {
+    let budget = 9 << 30;
+    let low = Load { budget, used: budget - (399 << 20), kept: 0 };
+    let normal = Tier::Critical.pass_for(budget);
+    let trial = pressure_pass(Tier::Critical, low, true);
+    assert_eq!((trial.idle_ms, trial.idle_frames), (5000, 150));
+    assert_eq!((trial.most, trial.most_bytes), (8, 64 << 20));
+    let cold = Candidate {
+        kind: Kind::Texture, key: [1, 0], used: 0, bytes: 1 << 20, held: false, back: false,
+    };
+    let offered = [
+        cold,
+        Candidate { kind: Kind::Mips, ..cold },
+        Candidate { back: true, ..cold },
+        Candidate { held: true, ..cold },
+    ];
+    let six_seconds = (180 << 32) | 60;
+    let select = |pass, stretch| choose_pass(&offered, six_seconds, Tier::Critical, stretch, budget, pass);
+    assert!(select(normal, 1).is_empty());
+    assert_eq!(select(trial, 1), [cold]);
+    assert!(select(trial, 2).is_empty());
+    assert_eq!(pressure_pass(Tier::Critical, low, false), normal);
+    let edge = Load { used: budget - (400 << 20), ..low };
+    assert_eq!(pressure_pass(Tier::Critical, edge, true), normal);
+    for tier in [Tier::Warm, Tier::Over] {
+        assert_eq!(pressure_pass(tier, low, true), tier.pass_for(budget));
+    }
+    let small = Load { budget: 6 << 30, used: (6 << 30) - 1, kept: 0 };
+    assert_eq!(pressure_pass(Tier::Critical, small, true), Tier::Critical.pass_for(small.budget));
+}
+
+#[cfg(test)]
 pub(crate) fn choose(
     offered: &[Candidate],
     now: u64,
@@ -280,16 +361,30 @@ pub(crate) fn choose(
     goal: u64,
     budget: u64,
 ) -> Vec<Candidate> {
+    choose_pass(offered, now, tier, stretch, goal, tier.pass_for(budget))
+}
+
+/// Selects oldest, largest eligible candidates up to `goal`, `pass.most_bytes`,
+/// and `pass.most`.
+pub(crate) fn choose_pass(
+    offered: &[Candidate],
+    now: u64,
+    tier: Tier,
+    stretch: u64,
+    goal: u64,
+    pass: Pass,
+) -> Vec<Candidate> {
     if goal == 0 {
         return Vec::new();
     }
-    let pass = tier.pass_for(budget);
     let over = tier == Tier::Over;
-    let stretch = if over {
-        1
+    let stretch = effective_stretch(tier, stretch);
+    let (protect_ms, protect_frames) = if over {
+        (OVER_PROTECT_MS, OVER_PROTECT_FRAMES)
     } else {
-        stretch.clamp(1, STRETCH_MOST)
+        (PROTECT_MS, PROTECT_FRAMES)
     };
+    let kept_floor_ms = if over { OVER_KEPT_FLOOR_MS } else { KEPT_FLOOR_MS };
     let (ms, frames) = (
         pass.idle_ms.saturating_mul(stretch),
         pass.idle_frames.saturating_mul(stretch),
@@ -300,8 +395,8 @@ pub(crate) fn choose(
         .filter(|c| {
             !c.held
                 && idle(now, c.used, ms, frames)
-                && (over || !c.back || idle(now, c.used, PROTECT_MS, PROTECT_FRAMES))
-                && (over || c.kind != Kind::Mips || idle(now, c.used, KEPT_FLOOR_MS, 0))
+                && (!c.back || idle(now, c.used, protect_ms, protect_frames))
+                && (c.kind != Kind::Mips || idle(now, c.used, kept_floor_ms, 0))
         })
         .collect();
     eligible.sort_by(|a, b| a.used.cmp(&b.used).then(b.bytes.cmp(&a.bytes)));

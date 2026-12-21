@@ -181,7 +181,7 @@ impl View {
         if self.reduce_motion { 0.0 } else { 1.0 }
     }
 
-    fn sheet_visible_w(&self, fw: f32) -> f32 {
+    pub(crate) fn sheet_visible_w(&self, fw: f32) -> f32 {
         let lane = box_width(fw) + BOX_MARGIN;
         if self.sheet <= VISIBLE {
             0.0
@@ -1216,8 +1216,28 @@ fn compact_rate(stats: &PerfStats, status: &PerfStatus) -> (Line<24>, Line<40>) 
     }
 }
 
+// Read the launcher override once, outside the per-frame formatting path.
+pub(crate) fn classic_counter() -> bool {
+    static CLASSIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CLASSIC.get_or_init(|| std::env::var("LARP_PERF_OVERLAY_STYLE")
+        .is_ok_and(|s| s.trim().eq_ignore_ascii_case("classic")))
+}
+
+fn counter_rect(width: f32, drop: f32, panel: f32, height: f32, classic: bool) -> Rect {
+    let x = if classic { (width - HUD_MARGIN - panel).max(0.0) } else { HUD_MARGIN };
+    Rect::new(x, HUD_MARGIN + drop, panel, height)
+}
+
 fn hud_frames(p: &mut Painter, v: &View) -> (Rect, Rect) {
     let drop = (1.0 - v.hud_vis) * -14.0 * v.motion();
+    if classic_counter() {
+        let available = p.full_w() - v.sheet_visible_w(p.full_w());
+        let w = p.measure(rate_line_with_status(&v.stats, &v.status).as_str(), HUD_TEXT, true);
+        return (
+            counter_rect(available, drop, w + HUD_PAD * 2.0, 32.0, true),
+            counter_rect(available, drop, HUD_EXPANDED_W, expanded_height(&v.status), true),
+        );
+    }
     let (rate, sub) = compact_rate(&v.stats, &v.status);
     let rate_w = p.measure(rate.as_str(), HUD_VALUE, true);
     let sub_w = if sub.as_str().is_empty() { 0.0 } else { 7.0 + p.measure(sub.as_str(), HUD_TEXT, true) };
@@ -1225,8 +1245,8 @@ fn hud_frames(p: &mut Painter, v: &View) -> (Rect, Rect) {
     let line_w = rate_w + sub_w + if cw > 0.0 { 9.0 + cw } else { 0.0 };
     let head_w = p.measure(HUD_TITLE, HUD_SMALL, false) + 14.0 + p.measure(version_text(&v.status).as_str(), HUD_SMALL, false);
     let compact_w = HUD_PAD * 2.0 + line_w.max(head_w);
-    let compact = Rect::new(HUD_MARGIN, HUD_MARGIN + drop, compact_w, HUD_COMPACT_H);
-    let expanded = Rect::new(HUD_MARGIN, HUD_MARGIN + drop, HUD_EXPANDED_W, expanded_height(&v.status));
+    let compact = counter_rect(p.full_w(), drop, compact_w, HUD_COMPACT_H, false);
+    let expanded = counter_rect(p.full_w(), drop, HUD_EXPANDED_W, expanded_height(&v.status), false);
     (compact, expanded)
 }
 
@@ -1266,7 +1286,11 @@ fn hud(p: &mut Painter, v: &View) {
     );
     p.push_clip(r);
     let compact_alpha = (1.0 - morph * 2.5).clamp(0.0, 1.0) * vis;
-    if compact_alpha > VISIBLE {
+    if compact_alpha > VISIBLE && classic_counter() {
+        p.set_opacity(compact_alpha);
+        let line = rate_line_with_status(&v.stats, &v.status);
+        p.text(line.as_str(), compact.x + HUD_PAD, compact.y + 21.0, HUD_TEXT, vd::TEXT_PRIMARY, true);
+    } else if compact_alpha > VISIBLE {
         p.set_opacity(compact_alpha);
         let x = compact.x + HUD_PAD;
         hud_heading(p, &v.status, x, compact.right() - HUD_PAD, compact.y + 17.0);
@@ -2365,6 +2389,14 @@ mod tests {
     use crate::telemetry::FgHealth;
 
     #[test]
+    fn classic_counter_keeps_the_right_margin_when_expanded() {
+        for w in [300.0, HUD_EXPANDED_W] {
+            assert_eq!(counter_rect(1920.0, 0.0, w, 32.0, true).right(), 1920.0 - HUD_MARGIN);
+            assert_eq!(counter_rect(1920.0, 0.0, w, 32.0, false).x, HUD_MARGIN);
+        }
+    }
+
+    #[test]
     fn expanded_hud_displays_unknown_and_measured_gpu_times() {
         assert_eq!(frame_time(None).as_str(), "-");
         assert_eq!(frame_time(Some(7.5)).as_str(), "7.5 ms");
@@ -2759,9 +2791,16 @@ mod tests {
             assert!(line > p.measure(launch, ty::CAPTION, true), "{width}x{height}");
             let r = hud_footprint(&mut p, &v).expect("a shown pill has a footprint");
             let rate = rate_line(&stats);
-            assert!(r.w >= p.measure(rate.as_str(), ty::LABEL, true) + 36.0, "{width}x{height}: the pill is narrower than its line and padding");
-            assert_eq!(r.h, HUD_COMPACT_H, "{width}x{height}: the line wrapped");
-            assert_eq!((r.x, r.y), (HUD_MARGIN, HUD_MARGIN), "{width}x{height}");
+            if classic_counter() {
+                let text = rate_line_with_status(&stats, &status);
+                assert!(r.w >= p.measure(text.as_str(), HUD_TEXT, true));
+                assert_eq!(r.h, 32.0);
+                assert_eq!(r.right(), p.full_w() - HUD_MARGIN);
+            } else {
+                assert!(r.w >= p.measure(rate.as_str(), ty::LABEL, true) + 36.0, "{width}x{height}: the pill is narrower than its line and padding");
+                assert_eq!(r.h, HUD_COMPACT_H, "{width}x{height}: the line wrapped");
+                assert_eq!((r.x, r.y), (HUD_MARGIN, HUD_MARGIN), "{width}x{height}");
+            }
             assert!(r.right() <= p.full_w() - HUD_MARGIN, "{width}x{height}: {} of {}", r.right(), p.full_w());
             overlay(&mut p, &v);
             assert!(p.error().is_none(), "{width}x{height}");

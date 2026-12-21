@@ -469,7 +469,7 @@ pub fn title_id(root: &Path, game_dir: Option<&Path>) -> String {
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
-            (valid_title_id(&name) && entry.file_type().ok()?.is_dir()).then_some(name)
+            (valid_title_id(&name) && name != UNSET_TITLE_ID && entry.file_type().ok()?.is_dir()).then_some(name)
         })
         .min()
         .map(|id| id.to_ascii_uppercase())
@@ -554,6 +554,9 @@ pub struct Hardware {
     #[serde(default)]
     pub hags_enabled: Option<bool>,
     #[serde(default)]
+    pub hvci_enabled: Option<bool>,
+    pub vbs_enabled: Option<bool>,
+    pub power_saver_active: Option<bool>,
     pub developer_mode: Option<bool>,
     #[serde(default)]
     pub dualsense_connected: bool,
@@ -825,6 +828,121 @@ fn query_developer_mode() -> Option<bool> {
     ok.then_some(val == 1)
 }
 
+#[cfg(any(windows, test))]
+fn hvci_from_code_integrity_options(options: u32) -> bool {
+    const CODEINTEGRITY_OPTION_HVCI_KMCI_ENABLED: u32 = 0x0000_0400;
+    options & CODEINTEGRITY_OPTION_HVCI_KMCI_ENABLED != 0
+}
+
+#[cfg(windows)]
+fn read_hklm_dword(subkey: windows::core::PCWSTR, name: windows::core::PCWSTR) -> Option<u32> {
+    use windows::Win32::System::Registry::*;
+
+    let mut value = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey,
+            name,
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    status.is_ok().then_some(value)
+}
+
+#[cfg(windows)]
+fn query_hvci_enabled() -> Option<bool> {
+    use windows::{
+        Wdk::System::SystemInformation::{
+            NtQuerySystemInformation, SystemCodeIntegrityInformation,
+        },
+        core::w,
+    };
+
+    #[repr(C)]
+    struct SystemCodeIntegrityInfo {
+        length: u32,
+        code_integrity_options: u32,
+    }
+
+    let mut info = SystemCodeIntegrityInfo {
+        length: std::mem::size_of::<SystemCodeIntegrityInfo>() as u32,
+        code_integrity_options: 0,
+    };
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SystemCodeIntegrityInformation,
+            (&mut info as *mut SystemCodeIntegrityInfo).cast(),
+            info.length,
+            std::ptr::null_mut(),
+        )
+    };
+    if status.0 >= 0 {
+        return Some(hvci_from_code_integrity_options(
+            info.code_integrity_options,
+        ));
+    }
+    read_hklm_dword(
+        w!(r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity"),
+        w!("Enabled"),
+    )
+    .map(|value| value == 1)
+}
+
+#[cfg(windows)]
+fn query_vbs_enabled(hvci_enabled: Option<bool>) -> Option<bool> {
+    use windows::core::w;
+
+    if hvci_enabled == Some(true) {
+        return Some(true);
+    }
+    read_hklm_dword(
+        w!(r"SYSTEM\CurrentControlSet\Control\DeviceGuard"),
+        w!("EnableVirtualizationBasedSecurity"),
+    )
+    .map(|value| value == 1)
+}
+
+#[cfg(any(windows, test))]
+fn is_power_saver_guid(guid: u128) -> bool {
+    const GUID_MAX_POWER_SAVINGS: u128 = 0xa1841308_3541_4fab_bc81_f71556f20b4a;
+    guid == GUID_MAX_POWER_SAVINGS
+}
+
+#[cfg(windows)]
+fn query_power_saver_active() -> Option<bool> {
+    use windows::{
+        Win32::{
+            Foundation::{HLOCAL, LocalFree},
+            System::Power::PowerGetActiveScheme,
+        },
+        core::GUID,
+    };
+
+    struct ActiveScheme(*mut GUID);
+    impl Drop for ActiveScheme {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = LocalFree(Some(HLOCAL(self.0.cast())));
+                }
+            }
+        }
+    }
+
+    let mut scheme = ActiveScheme(std::ptr::null_mut());
+    let status = unsafe { PowerGetActiveScheme(None, &mut scheme.0) };
+    if !status.is_ok() {
+        return None;
+    }
+    // On success, a non-null pointer refers to a GUID that the guard will free.
+    unsafe { scheme.0.as_ref() }.map(|guid| is_power_saver_guid(guid.to_u128()))
+}
+
 #[cfg(windows)]
 pub fn hardware() -> Hardware {
     use windows::{
@@ -837,7 +955,11 @@ pub fn hardware() -> Hardware {
     fn name(w: &[u16]) -> String {
         String::from_utf16_lossy(&w[..w.iter().position(|x| *x == 0).unwrap_or(w.len())])
     }
+    let hvci_enabled = query_hvci_enabled();
     let mut hw = Hardware {
+        hvci_enabled,
+        vbs_enabled: query_vbs_enabled(hvci_enabled),
+        power_saver_active: query_power_saver_active(),
         ram_mib: memory_mib(),
         pagefile_mib: pagefile_mib(),
         hags_enabled: query_hags_enabled(),
@@ -1733,6 +1855,21 @@ mod tests {
         fs::write(r.join("bin/larp.exe"), b"fork").unwrap();
         assert!(matches!(discover(r), Inventory::ReadOnly(_)));
         assert!(!r.join("logs").exists());
+    }
+
+    #[test]
+    fn hvci_code_integrity_options_require_the_kernel_enforcement_bit() {
+        assert!(hvci_from_code_integrity_options(0x0400));
+        assert!(hvci_from_code_integrity_options(0x0c01));
+        assert!(!hvci_from_code_integrity_options(0));
+        assert!(!hvci_from_code_integrity_options(0x0801));
+    }
+
+    #[test]
+    fn only_the_power_saver_scheme_guid_matches() {
+        assert!(is_power_saver_guid(0xa1841308_3541_4fab_bc81_f71556f20b4a));
+        assert!(!is_power_saver_guid(0x381b4222_f694_41f0_9685_ff5bb260df2e));
+        assert!(!is_power_saver_guid(0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c));
     }
 }
 

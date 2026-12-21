@@ -62,6 +62,27 @@ pub(crate) const MAX_SLICE: u64 = 48 << 10;
 
 const UNDER_16_GIB: u64 = 16 << 30;
 
+/// Growth slack above `2 * live_slice_bytes` allowed for backing slabs (`32 MiB`).
+const SLAB_GROWTH_SLACK: u64 = 32 << 20;
+/// Bounds on total backing VRAM: `1/16` of the card budget, `64..=256 MiB`.
+const SLAB_CAP_MIN: u64 = 64 << 20;
+const SLAB_CAP_MAX: u64 = 256 << 20;
+
+fn slab_cap(card_budget: u64) -> u64 {
+    if card_budget == 0 { SLAB_CAP_MAX } else { (card_budget / 16).clamp(SLAB_CAP_MIN, SLAB_CAP_MAX) }
+}
+
+/// Budget and fragmentation gate for a fresh `4 MiB` slab. A refusal leaves
+/// the copy to the caller's standalone buffer, counted by `cardmem`.
+/// Ported from larp-more-better v0.8.0 (also VODKA v0.9.0-rc.3 c68d37d).
+fn may_grow_slab(live_slice_bytes: u64, slab_bytes: u64, card_budget: u64, over_budget: bool) -> bool {
+    let next = slab_bytes.saturating_add(SLAB_SIZE);
+    if over_budget || next > slab_cap(card_budget) {
+        return false;
+    }
+    next <= live_slice_bytes.saturating_mul(2).saturating_add(SLAB_GROWTH_SLACK)
+}
+
 // memory.rs builds page-wide views with resource and copy bases both at zero.
 const _: () = assert!(MAX_SLICE < crate::pager::PAGE as u64);
 
@@ -153,6 +174,15 @@ impl SlabRanges {
         Some(slice)
     }
 
+    fn free_bytes(&self) -> u64 {
+        (USABLE - self.bump) + self.free.bytes
+    }
+
+    /// One contiguous run fits: the untouched tail or a single free span.
+    fn can_fit(&self, len: u64) -> bool {
+        self.bump + len <= USABLE || self.free.spans.values().any(|&n| n >= len)
+    }
+
     fn retire(&mut self) {
         self.live -= 1;
         self.retiring += 1;
@@ -231,18 +261,28 @@ impl<B> SlabPool<B> {
     }
 }
 
+impl<B> SlabPool<B> {
+    /// The fullest slab with one run that fits `alloc_len`, so sparser slabs
+    /// drain and go back to the system instead of staying pinned by a few
+    /// short-lived slices. Ties go to the oldest.
+    fn pick_fullest_slab(&self, alloc_len: u64) -> Option<u64> {
+        self.slabs
+            .iter()
+            .filter(|(_, slab)| slab.ranges.free_bytes() >= alloc_len && slab.ranges.can_fit(alloc_len))
+            .min_by_key(|(id, slab)| (slab.ranges.free_bytes(), **id))
+            .map(|(&id, _)| id)
+    }
+}
+
 impl SlabPool<MappedSlab> {
-    /// Tries to allocate `alloc_len` from an existing slab (oldest first so
-    /// newest slabs empty and release first). Returns `(slab_id, offset,
-    /// buffer, data, gpu, needs_zero)`.
+    /// Tries to allocate `alloc_len` from the fullest fitting slab. Returns
+    /// `(slab_id, offset, buffer, data, gpu, needs_zero)`.
     fn try_take(&mut self, alloc_len: u64) -> Option<(u64, u64, ID3D12Resource, *mut u8, u64, bool)> {
-        for (&slab_id, slab) in &mut self.slabs {
-            if let Some((offset, needs_zero)) = slab.ranges.take(alloc_len) {
-                let MappedSlab { buffer, data, gpu } = &slab.backing;
-                return Some((slab_id, offset, buffer.clone(), *data, *gpu + offset, needs_zero));
-            }
-        }
-        None
+        let slab_id = self.pick_fullest_slab(alloc_len)?;
+        let slab = self.slabs.get_mut(&slab_id)?;
+        let (offset, needs_zero) = slab.ranges.take(alloc_len)?;
+        let MappedSlab { buffer, data, gpu } = &slab.backing;
+        Some((slab_id, offset, buffer.clone(), *data, *gpu + offset, needs_zero))
     }
 }
 
@@ -456,6 +496,13 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Opti
     let (slab_id, offset, buffer, slab_data, gpu, needs_zero) = match hit {
         Some(h) => h,
         None => {
+            let figures = crate::cardmem::figures_readonly(false);
+            let card_budget = figures.map_or(0, |f| f.budget);
+            let over_budget = crate::cardmem::look_state() == crate::cardmem::LookState::PastBudget
+                || figures.is_some_and(|f| f.budget != 0 && f.used.saturating_add(SLAB_SIZE) > f.target());
+            if !may_grow_slab(STATS[3].load(Ordering::Relaxed), STATS[1].load(Ordering::Relaxed), card_budget, over_budget) {
+                return None;
+            }
             // Allocate a fresh 4 MiB GPU_UPLOAD buffer outside the pool lock.
             let (buf, data) = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, SLAB_SIZE, true)?;
             crate::host::name(&buf, || match kind {
@@ -574,6 +621,39 @@ mod tests {
         }
         assert_eq!(ranges.bump, USABLE);
         assert_eq!(ranges.take(ALIGN), None);
+    }
+
+    #[test]
+    fn may_grow_slab_caps_total_vram_and_blocks_over_budget_growth() {
+        let gib = 1u64 << 30;
+        assert_eq!(slab_cap(0), SLAB_CAP_MAX);
+        assert_eq!(slab_cap(8 * gib), 256 << 20);
+        assert_eq!(slab_cap(512 << 20), SLAB_CAP_MIN);
+        assert!(may_grow_slab(0, 0, 10 * gib, false));
+        assert!(may_grow_slab(0, SLAB_GROWTH_SLACK - SLAB_SIZE, 10 * gib, false));
+        assert!(!may_grow_slab(0, SLAB_GROWTH_SLACK, 10 * gib, false));
+        assert!(may_grow_slab(16 << 20, 60 << 20, 10 * gib, false));
+        assert!(!may_grow_slab(16 << 20, 64 << 20, 10 * gib, false));
+        assert!(!may_grow_slab(64 << 20, 4 << 20, 8 * gib, true));
+        assert!(!may_grow_slab(512 << 20, SLAB_CAP_MAX, 8 * gib, false));
+    }
+
+    #[test]
+    fn pick_fullest_slab_needs_one_contiguous_run_and_breaks_ties_by_age() {
+        let mut pool = SlabPool::<u32>::new();
+        let mut full = SlabRanges { bump: USABLE, ..SlabRanges::default() };
+        full.free.give(0, ALIGN);
+        full.free.give(3 * ALIGN, ALIGN);
+        pool.slabs.insert(1, Slab { backing: 1, ranges: SlabRanges::default() });
+        pool.slabs.insert(2, Slab { backing: 2, ranges: full });
+        // Slab 2 has 2 * ALIGN free but in two runs: only the sparse one fits.
+        assert_eq!(pool.pick_fullest_slab(2 * ALIGN), Some(1));
+        assert_eq!(pool.pick_fullest_slab(ALIGN), Some(2));
+        pool.slabs.get_mut(&2).unwrap().ranges.free.give(ALIGN, ALIGN);
+        assert_eq!(pool.pick_fullest_slab(2 * ALIGN), Some(2));
+        pool.slabs.remove(&1);
+        pool.slabs.get_mut(&2).unwrap().ranges = SlabRanges { bump: USABLE, ..SlabRanges::default() };
+        assert_eq!(pool.pick_fullest_slab(ALIGN), None);
     }
 
     #[test]

@@ -350,6 +350,9 @@ pub(crate) fn now() -> Account {
     let free_of = |i: usize| HEAPS[i].load(Ordering::Relaxed).saturating_sub(IN_HEAPS[i].load(Ordering::Relaxed));
     let mut free = [free_of(0), free_of(1)];
     let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
+    let [title, used] = crate::texheap::title_bytes();
+    pools[Pool::Textures as usize][Place::Card as usize] += used;
+    free[Place::Card as usize] += title.saturating_sub(used);
     let streamed_free = heaps.saturating_sub(taken);
     pools[Pool::Streamed as usize][Place::Card as usize] += taken;
     free[Place::Card as usize] += streamed_free;
@@ -428,6 +431,7 @@ impl MinuteSummary {
         // released before sampling the texture allocator or any other lock.
         let mips = crate::mips::vram_snapshot();
         let texheap = crate::texheap::vram_snapshot();
+        let [title, taken] = crate::texheap::title_bytes();
         let aliases = crate::poolheap::vram_snapshot();
         let pieces = crate::pieces::vram_snapshot();
         let heaps = crate::heaps::vram_snapshot();
@@ -437,9 +441,10 @@ impl MinuteSummary {
         let physical = Physical {
             tagged: read_pools(&BACKING),
             parents: HEAPS.each_ref().map(|bytes| bytes.load(Ordering::Relaxed)),
-            texture_backing: texheap.backing_bytes,
+            texture_backing: texheap.backing_bytes + title,
         };
         let mut used = read_pools(&BYTES);
+        used[Pool::Textures as usize][Place::Card as usize] += taken;
         used[Pool::Streamed as usize][Place::Card as usize] += texheap.taken;
         let untagged = UNTAGGED.load(Ordering::Relaxed);
         Self { elapsed_ms, dxgi, uma, physical, used, aliases, texheap, mips, pieces, heaps, rt, placed_textures, pager, untagged }

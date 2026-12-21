@@ -1461,6 +1461,8 @@ struct State {
     /// Forces `sl::Constants::reset = TRUE` on the next valid tagged frame (set after any
     /// untagged / grace-held frame so Streamline never interpolates across a cut or menu).
     force_reset: bool,
+    last_tag_time: Option<std::time::Instant>,
+    usual_interval: Option<std::time::Duration>,
     recent: crate::pacing::transitions::Recent,
     /// Pending explicit DXGI formats, depth/mvec size, and UI recomposition flag for `set_switch`.
     pending_formats: Option<abi::DlssgFormats>,
@@ -1476,6 +1478,23 @@ struct State {
     /// 1 s retry backoff for refused option requests (armed on ON/re-arm refusals or >= 3 OFF refusals).
     failed_options: Option<(SlOptionsRequest, std::time::Instant)>,
     off_refusals: u32,
+}
+
+// Adapted from LMB v0.8.0 via VODKA rc.3 a73b329 (GPL-3.0-or-later).
+// Reseed after a gap so a slower sustained cadence does not repeatedly reset FG.
+fn history_gap(usual: &mut Option<std::time::Duration>, interval: std::time::Duration) -> bool {
+    if interval > std::time::Duration::from_millis(100) || usual.is_some_and(|step| interval > step * 3) {
+        *usual = None;
+        return true;
+    }
+    if !interval.is_zero() {
+        *usual = Some(usual.map_or(interval, |step| (step * 7 + interval) / 8));
+    }
+    false
+}
+
+fn history_format_changed(old: abi::DlssgFormats, new: abi::DlssgFormats, check_inputs: bool) -> bool {
+    old.color != 0 && (old.color != new.color || (check_inputs && (old.mvec != new.mvec || old.depth != new.depth)))
 }
 
 impl State {
@@ -1734,8 +1753,9 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], shown: &ID3D12Resource,
         hudless_fmt,
         ui_fmt,
     );
-    let color_format_changed =
-        state.applied_formats.color != 0 && state.applied_formats.color != formats.color;
+    static HITCH_RESET: OnceLock<bool> = OnceLock::new();
+    let check_history = crate::perf_flags::env_bool(&HITCH_RESET, "LARP_SL_HITCH_RESET", "Streamline hitch recovery");
+    let format_changed = history_format_changed(state.applied_formats, formats, check_history);
     state.pending_formats = Some(formats);
     state.pending_mvec_depth = inputs.as_ref().map_or(size, |f| f.render);
     state.pending_ui_recomp = ui_capture.is_some();
@@ -1783,10 +1803,19 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], shown: &ID3D12Resource,
         picture: picture_in(crate::planes::aspect_viewport(size), size),
     });
     let reset_needed =
-        state.force_reset || NEEDS_REARM.load(Acquire) || previous_sizes != sizes || color_format_changed;
+        state.force_reset || NEEDS_REARM.load(Acquire) || previous_sizes != sizes || format_changed;
     let mut tag_failure = "paused_no_inputs";
     let tagged = inputs.as_ref().zip(sizes).is_some_and(|(f, sizes)| {
-        let constants = f.constants(reset_needed);
+        if check_history {
+            let now = std::time::Instant::now();
+            let previous = state.last_tag_time.replace(now);
+            if reset_needed || f.reset {
+                state.usual_interval = None;
+            } else if let Some(last) = previous {
+                state.force_reset |= history_gap(&mut state.usual_interval, now.saturating_duration_since(last));
+            }
+        }
+        let constants = f.constants(reset_needed || state.force_reset);
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
         if code != 0 {
@@ -1843,6 +1872,26 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], shown: &ID3D12Resource,
             picture = ?picture,
             "Streamline: the first frame with depth and motion vectors tagged"
         );
+        // Include dispatch resets and missing camera history, even after the initial trace budget.
+        let sdk_reset = constants.reset == abi::boolean(true);
+        if crate::dlssfg::fg_trace_take(crate::dlssfg::fg_trace_budget(), sdk_reset) {
+            tracing::info!(
+                target: "fg_trace",
+                path = "streamline",
+                frame,
+                reset = sdk_reset,
+                reset_input = f.reset,
+                reset_forced = state.force_reset,
+                reset_rearm = NEEDS_REARM.load(Acquire),
+                reset_resize = previous_sizes != Some(sizes),
+                reset_format = format_changed,
+                jitter = ?constants.jitter_offset,
+                mvec_scale = ?constants.mvec_scale,
+                hudless = hudless.is_some(),
+                ui = ui_capture.is_some(),
+                "fg_trace"
+            );
+        }
         true
     });
     let decision = decide_before_present(state.on, wanted, true, tagged, state.untagged_streak, tag_drop_grace());
@@ -2486,6 +2535,37 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn history_format_changes_keep_color_mandatory_and_inputs_switchable() {
+        let old = normalize_dlssg_formats(0, None, None, None, None);
+        let mut new = old;
+        new.mvec += 1;
+        assert!(!history_format_changed(old, new, false));
+        assert!(history_format_changed(old, new, true));
+        new = old;
+        new.depth += 1;
+        assert!(history_format_changed(old, new, true));
+        new.color += 1;
+        assert!(history_format_changed(old, new, false));
+        assert!(!history_format_changed(old, old, true));
+    }
+
+    #[test]
+    fn history_gap_reseeds_after_relative_and_absolute_hitches() {
+        let ms = std::time::Duration::from_millis;
+        let mut usual = None;
+        assert!(!history_gap(&mut usual, ms(0)));
+        assert_eq!(usual, None);
+        assert!(!history_gap(&mut usual, ms(16)));
+        assert!(history_gap(&mut usual, ms(49)));
+        assert!(!history_gap(&mut usual, ms(49)));
+        assert!(!history_gap(&mut usual, ms(100)));
+        assert!(history_gap(&mut usual, ms(101)));
+        assert_eq!(usual, None);
+        assert!(!history_gap(&mut usual, ms(33)));
+        assert!(!history_gap(&mut usual, ms(99)));
+    }
 
     #[test]
     fn picture_change_at_the_same_backbuffer_size_requires_a_reset() {

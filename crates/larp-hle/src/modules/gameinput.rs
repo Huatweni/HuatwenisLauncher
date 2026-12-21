@@ -24,7 +24,9 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod band;
 mod feedback;
+mod feel;
 pub mod mouse;
 mod overlay;
 mod haptics;
@@ -103,6 +105,14 @@ pub fn install_dualsense_triggers() {
         haptics::install();
         install_console_ctrl_handler();
     }
+}
+
+pub use haptics::DUALSENSE_MOD;
+
+/// Leaves the haptics, the pad speaker and the PS5 feel to that mod; call
+/// before [`install_dualsense_triggers`] when it will load.
+pub fn defer_dualsense_haptics_to_mod() {
+    haptics::defer_to_mod();
 }
 
 #[cfg(windows)]

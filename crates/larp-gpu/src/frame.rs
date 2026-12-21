@@ -200,6 +200,16 @@ static PACING_MODE: AtomicU8 = AtomicU8::new(PacingMode::Cap as u8);
 static PACING_TARGET_US: AtomicU64 = AtomicU64::new(0);
 static PACING_INIT: std::sync::Once = std::sync::Once::new();
 
+/// `LARP_SMOOTH_PACING=1` (VODKA 0.9's "smooth frame pacing"): when
+/// `LARP_FRAME_PACING` is unset, picks the phase-locked `Static` pacer, a
+/// steady interval that re-anchors after a late frame instead of bursting
+/// to catch up. An explicit `LARP_FRAME_PACING` always wins.
+fn resolve_pacing_mode(frame_pacing: Option<&str>, smooth: Option<&str>) -> PacingMode {
+    let explicit = frame_pacing.is_some_and(|v| !v.trim().is_empty());
+    let smooth_on = matches!(smooth.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "on" | "true" | "yes"));
+    if !explicit && smooth_on { PacingMode::Static } else { parse_pacing_mode(frame_pacing) }
+}
+
 fn parse_pacing_mode(raw: Option<&str>) -> PacingMode {
     match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("smooth") => PacingMode::Smooth,
@@ -224,7 +234,10 @@ fn parse_pacing_fps_us(raw: Option<&str>) -> Option<u64> {
 
 fn ensure_pacing_initialized() {
     PACING_INIT.call_once(|| {
-        let mode = parse_pacing_mode(std::env::var("LARP_FRAME_PACING").ok().as_deref());
+        let mode = resolve_pacing_mode(
+            std::env::var("LARP_FRAME_PACING").ok().as_deref(),
+            std::env::var("LARP_SMOOTH_PACING").ok().as_deref(),
+        );
         let target_us = parse_pacing_fps_us(std::env::var("LARP_FRAME_PACING_FPS").ok().as_deref()).unwrap_or(0);
         PACING_MODE.store(mode as u8, Ordering::Release);
         PACING_TARGET_US.store(target_us, Ordering::Release);
@@ -232,7 +245,7 @@ fn ensure_pacing_initialized() {
             tracing::info!(
                 ?mode,
                 target_us,
-                "frame pacing: configured (LARP_FRAME_PACING / LARP_FRAME_PACING_FPS)"
+                "frame pacing: configured (LARP_FRAME_PACING / LARP_SMOOTH_PACING / LARP_FRAME_PACING_FPS)"
             );
         }
     });
@@ -1110,6 +1123,31 @@ pub(crate) mod tests {
         set_pacing_override(None);
         assert_eq!((clock_interval(), title_interval()), (title, title));
         apply_live_fps(None);
+    }
+
+    #[test]
+    fn smooth_pacing_flag_picks_static_unless_frame_pacing_is_explicit() {
+        assert_eq!(resolve_pacing_mode(None, None), PacingMode::Cap);
+        assert_eq!(resolve_pacing_mode(None, Some("0")), PacingMode::Cap);
+        assert_eq!(resolve_pacing_mode(None, Some(" 1 ")), PacingMode::Static);
+        assert_eq!(resolve_pacing_mode(Some(""), Some("on")), PacingMode::Static);
+        assert_eq!(resolve_pacing_mode(Some("cap"), Some("1")), PacingMode::Cap);
+        assert_eq!(resolve_pacing_mode(Some("smooth"), Some("1")), PacingMode::Smooth);
+    }
+
+    #[test]
+    fn static_pacing_holds_a_steady_33ms_and_re_anchors_after_a_hitch() {
+        let mut pacer = PacerState::default();
+        let cap = Duration::from_nanos(33_333_333);
+        let t0 = Instant::now();
+        assert_eq!(pacer.pace_static(t0, cap, None), Duration::ZERO);
+        // A 20 ms frame waits out the rest of its 33.3 ms slot.
+        assert_eq!(pacer.pace_static(t0 + Duration::from_millis(20), cap, None), cap - Duration::from_millis(20));
+        // A 120 ms hitch: no wait, and the next slot is a full interval later
+        // rather than a burst of catch-up frames.
+        let late = t0 + cap + Duration::from_millis(120);
+        assert_eq!(pacer.pace_static(late, cap, None), Duration::ZERO);
+        assert_eq!(pacer.pace_static(late + Duration::from_millis(10), cap, None), cap - Duration::from_millis(10));
     }
 
     #[test]

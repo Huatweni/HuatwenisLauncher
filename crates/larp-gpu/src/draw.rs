@@ -5059,6 +5059,18 @@ impl State {
         ready
     }
 
+    /// Remembers the two colour textures bound by the hair resolve
+    /// (`crate::hairtables`).
+    fn note_hair_tables(&self) {
+        if let Some(&Root::Table(first)) = self.compute.first() {
+            crate::hairtables::note(crate::hairtables::VIEWS_AT.map(|at| {
+                let handle = first.checked_add(at)?;
+                self.heap_of(handle)?;
+                crate::descriptor::view(handle)
+            }));
+        }
+    }
+
     /// The bound heap holding `handle`.
     fn heap_of(&self, handle: u64) -> Option<&'static crate::descriptor::Heap> {
         self.heaps
@@ -7378,6 +7390,9 @@ impl State {
         if !p.compute {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
+        }
+        if crate::hairtables::is_resolve(self.pipeline as This) {
+            self.note_hair_tables();
         }
         let use_bind_plan = bind_plan_enabled();
         let read_only = crate::perf_flags::store_provenance() && p.uber.is_none() && !p.stages.is_empty()
@@ -11702,6 +11717,9 @@ impl State {
             (clamped, at)
         };
         let bounded: &ID3D12Resource = clamped.as_ref().unwrap_or(&args.buffer);
+        if kind == DISPATCH && crate::hairtables::is_resolve(pipeline) {
+            self.note_hair_tables();
+        }
         let ran = match kind {
             DRAW | INDEXED => self.prepare_with_pipeline(list, p, kind == INDEXED),
             MESH => self.prepare_with_pipeline(list, p, false),

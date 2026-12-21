@@ -807,7 +807,7 @@ fn verify_matrix_case(
         );
     }
     if cfg.display.resolution == "match_monitor" && gpu.display == (2560, 1600, 165) {
-        assert_eq!(effective, "2560x1440");
+        assert_eq!(effective, if cfg.effective_console() == "series-s" { "2560x1440" } else { "2560x1600" });
     }
     assert!(!g.game.contains_key("resolution"));
 

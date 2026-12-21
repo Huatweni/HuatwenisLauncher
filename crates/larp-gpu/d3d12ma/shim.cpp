@@ -298,8 +298,20 @@ static TextureRequirements texture_requirements(Heaps* heaps, ID3D12Device* devi
 // A texture of `desc` in `state`, placed in a piece of `info`'s size and alignment (what the device
 // answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small`; `how` as
 // `larp_d3d12ma_texture`'s, without the 4.
+struct TextureStart {
+    D3D12_RESOURCE_STATES legacy;
+    int layout;
+    bool enhanced;
+
+    // The streamed path uses -1 as a sentinel for enhanced COMMON.
+    TextureStart(D3D12_RESOURCE_STATES value)
+        : legacy(value), layout(0), enhanced(value == static_cast<D3D12_RESOURCE_STATES>(-1)) {}
+    // Title layouts include UNDEFINED (-1), distinct from COMMON.
+    explicit TextureStart(int value) : legacy(D3D12_RESOURCE_STATE_COMMON), layout(value), enhanced(true) {}
+};
+
 using PlaceCommon = HRESULT (*)(ID3D12Device* device, ID3D12Heap* heap, UINT64 offset,
-                                const D3D12_RESOURCE_DESC* desc, ID3D12Resource** texture);
+                                const D3D12_RESOURCE_DESC* desc, int layout, ID3D12Resource** texture);
 static std::atomic<PlaceCommon> g_place_common{nullptr};
 
 extern "C" void larp_d3d12ma_set_place_common(PlaceCommon fn) {
@@ -307,14 +319,14 @@ extern "C" void larp_d3d12ma_set_place_common(PlaceCommon fn) {
 }
 
 static HRESULT made_at(ID3D12Device* device, Piece* piece, const D3D12_RESOURCE_DESC* desc,
-                       D3D12_RESOURCE_STATES state, ID3D12Resource** texture) {
+                       TextureStart state, ID3D12Resource** texture) {
     *texture = nullptr;
     HRESULT hr;
-    if (state == static_cast<D3D12_RESOURCE_STATES>(-1)) {
+    if (state.enhanced) {
         PlaceCommon common = g_place_common.load(std::memory_order_acquire);
-        hr = common ? common(device, piece->heap, piece->allocation->GetOffset(), desc, texture) : E_INVALIDARG;
+        hr = common ? common(device, piece->heap, piece->allocation->GetOffset(), desc, state.layout, texture) : E_INVALIDARG;
     } else {
-        hr = device->CreatePlacedResource(piece->heap, piece->allocation->GetOffset(), desc, state, nullptr,
+        hr = device->CreatePlacedResource(piece->heap, piece->allocation->GetOffset(), desc, state.legacy, nullptr,
                                           IID_PPV_ARGS(texture));
     }
     if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
@@ -328,7 +340,7 @@ static HRESULT made_at(ID3D12Device* device, Piece* piece, const D3D12_RESOURCE_
 }
 
 static HRESULT made_in(Heaps* heaps, ID3D12Device* device, D3D12MA::Allocation* allocation, int pool, int tier,
-                       UINT64 owed, const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES state,
+                       UINT64 owed, const D3D12_RESOURCE_DESC* desc, TextureStart state,
                        ID3D12Resource** texture) {
     *texture = nullptr;
     Piece* piece = nullptr;
@@ -383,7 +395,7 @@ static HRESULT timed(UINT64* ns, F work) {
 }
 
 static HRESULT committed(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
-                         const D3D12_RESOURCE_ALLOCATION_INFO* info, int target, D3D12_RESOURCE_STATES state,
+                         const D3D12_RESOURCE_ALLOCATION_INFO* info, int target, TextureStart state,
                          const LarpLedger* ledger, ID3D12Resource** texture, UINT32* how, TextureTiming* timing) {
     const int granted = ledger->reserve(ledger->ctx, info->SizeInBytes);
     if (!(granted & (LEDGER_WITHIN | LEDGER_PAST))) {
@@ -405,7 +417,7 @@ static HRESULT committed(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURC
 }
 
 static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
-                     const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, bool stays, D3D12_RESOURCE_STATES state,
+                     const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, bool stays, TextureStart state,
                      const LarpLedger* ledger, ID3D12Resource** texture, UINT32* how, TextureTiming* timing) {
     *texture = nullptr;
     *how = 0;
@@ -457,8 +469,8 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
 // `how` has 16 added when allocation requirements were reused, 4 for a texture placed on
 // 4 KiB, and `saved` is what that took less than the default alignment would have. A texture the
 // device said it places on 4 KiB and then does not is placed at the default alignment.
-extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
-                                           D3D12_RESOURCE_STATES state, BOOL persistent, const LarpLedger* ledger,
+static HRESULT place_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
+                                           TextureStart state, BOOL persistent, const LarpLedger* ledger,
                                            ID3D12Resource** texture, UINT64* bytes, UINT32* how, UINT64* saved, TextureTiming* timing) {
     *texture = nullptr;
     *how = 0;
@@ -483,6 +495,19 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     const HRESULT result = place(heaps, device, &desc, &info.whole, false, persistent != FALSE, state, ledger, texture, how, timing);
     *how |= cached;
     return result;
+}
+
+extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
+                                           D3D12_RESOURCE_STATES state, BOOL persistent, const LarpLedger* ledger,
+                                           ID3D12Resource** texture, UINT64* bytes, UINT32* how, UINT64* saved, TextureTiming* timing) {
+    return place_texture(heaps, device, asked, state, persistent, ledger, texture, bytes, how, saved, timing);
+}
+
+extern "C" HRESULT larp_d3d12ma_title_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
+                                             int layout, const LarpLedger* ledger, ID3D12Resource** texture) {
+    UINT64 bytes = 0, saved = 0;
+    UINT32 how = 0;
+    return place_texture(heaps, device, desc, TextureStart(layout), TRUE, ledger, texture, &bytes, &how, &saved, nullptr);
 }
 
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the

@@ -9,6 +9,7 @@ mod census;
 mod copyback;
 #[cfg(windows)]
 mod cpu_guard;
+mod first_person_fov;
 mod hair;
 mod heap_events;
 mod hooks;
@@ -38,6 +39,7 @@ mod tupdate_trace;
 mod translate;
 mod vehfree;
 mod vehlock;
+mod rain;
 mod weather;
 mod ziplogs;
 

@@ -107,6 +107,7 @@ pub mod cardzones;
 mod fillclose;
 mod formatviews;
 mod hags;
+mod hairtables;
 mod halves;
 pub mod hdr;
 pub mod hdrauto;

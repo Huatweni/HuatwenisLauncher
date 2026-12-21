@@ -10,11 +10,11 @@ pub(crate) const SUB: Rgba = Rgba::hex(0xb3b8d6);
 pub(crate) const CYAN: Rgba = Rgba::hex(0x45e0ff);
 pub(crate) const PINK: Rgba = Rgba::hex(0xff5c9e);
 pub(crate) const AMBER: Rgba = Rgba::hex(0xffb454);
-const BASE: Rgba = Rgba::hex(0x0a0d1a);
+pub(super) const BASE: Rgba = Rgba::hex(0x0a0d1a);
 pub(crate) const PANEL: Rgba = Rgba::hex(0x141a2e);
 pub(crate) const LINE: Rgba = Rgba::hex(0x2b3554);
 pub(crate) const DARK: Rgba = Rgba::hex(0x1a0812);
-const ALERT: Rgba = Rgba::hex(0x4a1730);
+pub(super) const ALERT: Rgba = Rgba::hex(0x4a1730);
 /// Leonida sunset: the play button and the brand mark.
 pub(crate) const GRAD: [Rgba; 3] = [
     Rgba::hex(0xffb454),
@@ -37,7 +37,7 @@ const WARP_H: f32 = 112.;
 const SIDE_X: f32 = 844.;
 const SIDE_W: f32 = 388.;
 
-fn ty(size: f32) -> TypeToken {
+pub(super) fn ty(size: f32) -> TypeToken {
     let size = size.max(16.5);
     TypeToken {
         size,
@@ -334,89 +334,94 @@ impl AppState {
         let mut p = Painter::new(&mut packet, &mut text);
         p.s = s;
         p.begin_slot(SLOT_MIDDLE);
-        if self.page != Page::Home {
-            p.rect(
-                Rect::new(0., 0., w as f32 / s, h as f32 / s),
-                BASE.with_alpha(if matches!(self.page, Page::Setup(_)) {
-                    155
-                } else {
-                    251
-                }),
-                0.,
-            );
-        }
-        let slide = self.spring(900, 19., 0., SPRING_PAGE);
-        if let Page::Setup(n) = self.page {
-            // First-run setup has no sidebar: centred in the window.
-            let sx = (w as f32 / s - 1280.) / 2.;
-            let sy = (h as f32 / s - 800.) / 2.;
-            self.setup(&mut p, sx + slide, sy, n)
+        if self.splash.is_some() {
+            self.paint_splash(&mut p, w as f32 / s, h as f32 / s);
         } else {
-            self.rail(&mut p, h as f32 / s);
-            // The inner pages were laid out under a top bar the sidebar replaced: start them
-            // at the top, level with the sidebar's title.
-            let py = y - PAGE_LIFT;
-            match self.page {
-                Page::Home => self.home(&mut p, x + slide, y),
-                Page::Graphics | Page::Display | Page::Controls | Page::Audio | Page::Overlay => {
-                    self.list(&mut p, x + slide, py)
-                }
-                Page::Tools => self.tools(&mut p, x + slide, py),
-                Page::Hotkeys => self.hotkeys(&mut p, x + slide, y),
-                Page::Changelog => self.changelog(&mut p, x + slide, y),
-                Page::Shader => self.shader(&mut p, x + slide, py),
-                Page::Saves => self.saves(&mut p, x + slide, py),
-                Page::Snapshots => self.history(&mut p, x + slide, py),
-                Page::Performance => self.performance(&mut p, x + slide, py),
-                Page::Launching => self.launching_view(&mut p, x, y),
-                Page::Crash => self.crash_view(&mut p, x + slide, y),
-                Page::Setup(_) => {}
+            if self.page != Page::Home {
+                p.rect(
+                    Rect::new(0., 0., w as f32 / s, h as f32 / s),
+                    BASE.with_alpha(if matches!(self.page, Page::Setup(_)) {
+                        155
+                    } else {
+                        251
+                    }),
+                    0.,
+                );
             }
-        }
-        if let Some(error) = self.save_error.clone()
-            && !self.external
-        {
-            let top = if matches!(self.page, Page::Setup(_)) {
-                24.
+            let slide = self.spring(900, 19., 0., SPRING_PAGE);
+            if let Page::Setup(n) = self.page {
+                // First-run setup has no sidebar: centred in the window.
+                let sx = (w as f32 / s - 1280.) / 2.;
+                let sy = (h as f32 / s - 800.) / 2.;
+                self.setup(&mut p, sx + slide, sy, n)
             } else {
-                81.
-            };
-            let error = fit(&mut p, &error, 1186., 17.);
-            p.rect(Rect::new(x + 35., y + top, 1210., 30.), ALERT, 6.);
-            p.text_center(&error, x + 640., y + top + 21., ty(17.), PINK);
-        }
-        if self.now() >= self.until {
-            self.until = 0.;
-        }
-        if self.until > 0. || self.task.is_some() {
-            let off = self.spring(901, 45., 0., SPRING_TOAST);
-            let r = Rect::new(x + 350., y + 732. + off, 580., 54.);
-            boxy(&mut p, r, Rgba::hex(0x193846));
-            let msg = if let Some(t) = &self.task {
-                let n = t.progress.load(Ordering::Relaxed);
-                if n == 0 {
-                    format!("{}…", t.label)
-                } else {
-                    format!("{} · {n}", t.label)
+                self.rail(&mut p, h as f32 / s);
+                // The inner pages were laid out under a top bar the sidebar replaced: start them
+                // at the top, level with the sidebar's title.
+                let py = y - PAGE_LIFT;
+                match self.page {
+                    Page::Home => self.home(&mut p, x + slide, y),
+                    Page::Graphics | Page::Display | Page::Controls | Page::Audio | Page::Overlay => {
+                        self.list(&mut p, x + slide, py)
+                    }
+                    Page::Tools => self.tools(&mut p, x + slide, py),
+                    Page::Hotkeys => self.hotkeys(&mut p, x + slide, y),
+                    Page::Changelog => self.changelog(&mut p, x + slide, y),
+                    Page::Shader => self.shader(&mut p, x + slide, py),
+                    Page::Saves => self.saves(&mut p, x + slide, py),
+                    Page::Snapshots => self.history(&mut p, x + slide, py),
+                    Page::Performance => self.performance(&mut p, x + slide, py),
+                    Page::Launching => self.launching_view(&mut p, x, y),
+                    Page::Crash => self.crash_view(&mut p, x + slide, y),
+                    Page::Setup(_) => {}
                 }
-            } else {
-                self.message.clone()
-            };
-            let undo = self.undo.is_some() && self.task.is_none();
-            let t = fit(&mut p, &msg, if undo { 435. } else { 540. }, 16.);
-            label(&mut p, &t, r.x + 17., r.y + 33., 16., WHITE);
-            if undo {
-                self.button(
-                    &mut p,
-                    UNDO,
-                    Rect::new(r.right() - 108., r.y + 8., 98., 38.),
-                    "Undo",
-                    true,
-                )
+            }
+            if let Some(error) = self.save_error.clone()
+                && !self.external
+            {
+                let top = if matches!(self.page, Page::Setup(_)) {
+                    24.
+                } else {
+                    81.
+                };
+                let error = fit(&mut p, &error, 1186., 17.);
+                p.rect(Rect::new(x + 35., y + top, 1210., 30.), ALERT, 6.);
+                p.text_center(&error, x + 640., y + top + 21., ty(17.), PINK);
+            }
+            if self.now() >= self.until {
+                self.until = 0.;
+            }
+            if self.until > 0. || self.task.is_some() {
+                let off = self.spring(901, 45., 0., SPRING_TOAST);
+                let r = Rect::new(x + 350., y + 732. + off, 580., 54.);
+                boxy(&mut p, r, Rgba::hex(0x193846));
+                let msg = if let Some(t) = &self.task {
+                    let n = t.progress.load(Ordering::Relaxed);
+                    if n == 0 {
+                        format!("{}…", t.label)
+                    } else {
+                        format!("{} · {n}", t.label)
+                    }
+                } else {
+                    self.message.clone()
+                };
+                let undo = self.undo.is_some() && self.task.is_none();
+                let t = fit(&mut p, &msg, if undo { 435. } else { 540. }, 16.);
+                label(&mut p, &t, r.x + 17., r.y + 33., 16., WHITE);
+                if undo {
+                    self.button(
+                        &mut p,
+                        UNDO,
+                        Rect::new(r.right() - 108., r.y + 8., 98., 38.),
+                        "Undo",
+                        true,
+                    )
+                }
             }
         }
         let err = p.error();
         packet.finish();
+        theme_picker::apply(&mut packet, &self.cfg.ui.ui_theme);
         packet.require_atlas(text.atlas());
         self.packet = packet;
         self.text = Some(text);
@@ -1370,7 +1375,12 @@ impl AppState {
         };
         let intro = if self.intro_plays() { "Off · the Rockstar intro plays" } else { "On · starts at the game's menu" };
         let presence = presence_label(&self.presence_mode()).to_string();
-        let tiles: [(u32, &str, String); 15] = [
+        let test_builds = match (self.cfg.ui.test_builds, self.cfg.ui.update_feed.trim().is_empty()) {
+            (_, true) => "Set update_feed in lmb.toml first".to_string(),
+            (true, false) => "On · TEST builds install by themselves".to_string(),
+            (false, false) => "Off · stable updates only".to_string(),
+        };
+        let tiles: [(u32, &str, String); 16] = [
             (SHADERS, "Shader cache", cache),
             (
                 SAVES,
@@ -1414,6 +1424,7 @@ impl AppState {
                 "Performance",
                 "Last session: fps, stutter, memory".into(),
             ),
+            (TEST_BUILDS, "Test builds", test_builds),
         ];
         for (n, (id, title, sub)) in tiles.iter().enumerate() {
             let (col, row) = ((n % 4) as f32, (n / 4) as f32);
@@ -1422,6 +1433,7 @@ impl AppState {
             let on = match *id {
                 INCLUDE_SAVE => Some(self.include_save),
                 INTRO => Some(!self.intro_plays()),
+                TEST_BUILDS => Some(self.cfg.ui.test_builds),
                 _ => None,
             };
             if *id == PRESENCE {
@@ -1443,6 +1455,13 @@ impl AppState {
             self.button(p, ACCOUNT, Rect::new(x + 48., below, 300., 44.), &name, false);
         }
         self.consent(p, Rect::new(x + 446., below, 382., 46.));
+        let check = match &self.update {
+            Some(u) => format!("Update to {}", u.version),
+            None if self.update_job.is_some() => "Checking for updates…".to_string(),
+            None => format!("Check for updates · {}", self.version),
+        };
+        let id = if self.update.is_some() { UPDATE_APPLY } else { UPDATE_CHECK };
+        self.button(p, id, Rect::new(x + 848., below, 384., 44.), &check, self.update.is_some());
         if let Some(path) = self.last_report.clone() {
             let t = fit(p, &format!("Last report · {}", path.display()), 860., 15.);
             label(p, &t, x + 48., below + 76., 15., SUB);

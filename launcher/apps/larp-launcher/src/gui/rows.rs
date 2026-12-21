@@ -84,8 +84,10 @@ pub(crate) const RESOLUTIONS: &[(&str, &str)] = &[
     ("1280x720", "1280×720"),
     ("1664x936", "1664×936"),
     ("1920x1080", "1920×1080"),
+    ("1920x1200", "1920×1200"),
     ("2560x1080", "2560×1080"),
     ("2560x1440", "2560×1440"),
+    ("2560x1600", "2560×1600"),
     ("3440x1440", "3440×1440"),
     ("3840x1600", "3840×1600"),
     ("3840x2160", "3840×2160"),
@@ -678,6 +680,24 @@ pub(crate) const ROWS: &[Row] = &[
         set: |c, v| c.apply_controls_preset(v),
     },
     Row {
+        key: "first_person_fov",
+        title: "First-person FOV (Experimental)",
+        help: "Horizontal view at 16:9 on game build 1.0.2.1. Move fully left for the game's default.",
+        section: Section::Controls,
+        kind: Kind::Slider {
+            min: 59,
+            max: 120,
+            step: 1,
+            unit: "\u{b0}",
+        },
+        // Reserve the tick before 60 for the game's default (stored as zero).
+        get: |c| c.controls.first_person_fov.max(59).to_string(),
+        set: |c, v| c.controls.first_person_fov = match num(v) {
+            degrees @ 60..=120 => degrees,
+            _ => 0,
+        },
+    },
+    Row {
         key: "kbm_enabled",
         title: "Mouse & keyboard",
         help: "Lets you play with a mouse and keyboard.",
@@ -908,6 +928,24 @@ pub(crate) const ROWS: &[Row] = &[
         set: |c, v| c.ui.hud_specs = on(v),
     },
     Row {
+        key: "ui_theme",
+        title: "UI theme",
+        help: "Applies immediately here and to the HUD, F10 menu and shader bar on next game launch.",
+        section: Section::Overlay,
+        kind: Kind::Choice(larp_settings::theme::CHOICES),
+        get: |c| c.ui.ui_theme.clone(),
+        set: |c, v| c.ui.ui_theme = v.into(),
+    },
+    Row {
+        key: "skip_splash",
+        title: "Skip startup screen",
+        help: "Go straight to the launcher or setup without pressing Start.",
+        section: Section::Overlay,
+        kind: Kind::Toggle,
+        get: |c| flag(c.ui.skip_splash),
+        set: |c, v| c.ui.skip_splash = on(v),
+    },
+    Row {
         key: "reduce_motion",
         title: "Reduce motion",
         help: "Turns off launcher animations.",
@@ -915,15 +953,6 @@ pub(crate) const ROWS: &[Row] = &[
         kind: Kind::Toggle,
         get: |c| flag(c.ui.reduce_motion),
         set: |c, v| c.ui.reduce_motion = on(v),
-    },
-    Row {
-        key: "check_updates",
-        title: "Check for updates",
-        help: "Checks for a newer release when the launcher opens.",
-        section: Section::Overlay,
-        kind: Kind::Toggle,
-        get: |c| flag(c.ui.check_updates),
-        set: |c, v| c.ui.check_updates = on(v),
     },
 ];
 
@@ -949,6 +978,7 @@ impl Row {
             Kind::Slider { .. } if self.key == "hdr_brightness" => {
                 format!("{:.2}×", num::<f32>(raw) / 100.0)
             }
+            Kind::Slider { .. } if self.key == "first_person_fov" && raw == "59" => "Default".into(),
             Kind::Slider { unit, .. } => format!("{raw}{unit}"),
             Kind::Choice(_) if self.key == "dlss_preset" && raw == "j" => "J".into(),
             Kind::Choice(_) if self.key == "streamline" && raw == "auto" => "Automatic (legacy)".into(),

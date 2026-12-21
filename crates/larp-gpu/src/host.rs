@@ -18233,6 +18233,12 @@ impl HostList {
         Self::record_deferred_fill(&mut deferred, dst, src, len, from);
     }
 
+    /// Snapshots an upload whose source the title may reuse before
+    /// submission (`crate::hairtables`).
+    pub(crate) fn fill_now(&self, dst: *mut u8, src: *const u8, len: usize) {
+        fill_at_recording(dst, src, len);
+    }
+
     /// Diagnostics: a bind of `pipeline` names `size` bytes of constants at
     /// title address `address` that the card reads in the heap view
     /// (`crate::constcheck`).
@@ -19730,6 +19736,31 @@ impl Batch {
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 #[track_caller]
+/// Reads as a deferred footprint fill does, but now, while recording. The
+/// list owns the upload memory, so no title-memory write is noted.
+/// (VODKA v0.9.0-rc.3 31c12b6, `crate::hairtables`.)
+pub(crate) fn fill_at_recording(dst: *mut u8, src: *const u8, len: usize) {
+    let src = crate::pieces::readable(src as u64, len as u64, crate::pieces::Reader::Fill) as *const u8;
+    let read = crate::safecopy::step();
+    copy_mapped(dst, src, len, false);
+    #[cfg(feature = "diagnostics")]
+    crate::safecopy::count_step(StepFrom::FillFootprint, read.how(), len);
+    drop(read);
+}
+
+#[test]
+fn fill_at_recording_preserves_recorded_rows_after_source_reuse() {
+    for len in [1, 31, 256, 4096, 8193] {
+        let mut source = vec![0x35u8; len];
+        let mut staging = vec![0xa5u8; len + 2];
+        fill_at_recording(staging[1..].as_mut_ptr(), source.as_ptr(), len);
+        source.fill(0x88);
+        assert_eq!(staging[0], 0xa5);
+        assert_eq!(staging[len + 1], 0xa5);
+        assert!(staging[1..=len].iter().all(|&v| v == 0x35));
+    }
+}
+
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     let _zone = larp_tracy::zone_fine!("copy of title memory");
     // A title copy to or from a piece's address (`crate::pieces`) is made
@@ -23185,7 +23216,7 @@ impl Host {
                 let (sync_interval, flags) = present_sync_and_flags(generating);
                 let held = present_vblanks(p.hwnd, generating || xefg);
                 let sync_interval = vblanks::effective_sync(sync_interval, held);
-                if let (Some(own), Some(staging)) = (p.present_queue.as_deref(), staged.as_ref()) {
+                let accepted = if let (Some(own), Some(staging)) = (p.present_queue.as_deref(), staged.as_ref()) {
                     let turn = own.present();
                     let copied = self.with_queue(crate::queues::GRAPHICS, |g| {
                         turn.copy_to_back(&self.device, g, &buffer, staging)
@@ -23193,8 +23224,9 @@ impl Host {
                     if copied {
                         larp_core::flight::note_present_call();
                         let hr = turn.present_swap_chain(|| p.swap_chain.Present(sync_interval, flags));
-                        presented(hr);
+                        let accepted = presented(hr);
                         turn.presented();
+                        accepted
                     } else {
                         crate::pacing::unpaced!(warn, "presents: skipping Present after failed staging->backbuffer copy on PresentQueue");
                         return held;
@@ -23202,9 +23234,11 @@ impl Host {
                 } else {
                     larp_core::flight::note_present_call();
                     let hr = self.with_present(|| p.swap_chain.Present(sync_interval, flags));
-                    presented(hr);
+                    presented(hr)
+                };
+                if accepted {
+                    crate::overlay::ingame::plain_presented(streamline, xefg);
                 }
-                crate::overlay::ingame::plain_presented(streamline, xefg);
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                     if paced.is_some() {
@@ -23606,11 +23640,24 @@ pub fn probe_primary_gpu() -> Option<(String, u32, Option<u64>)> {
     best.map(|(name, vendor, umd, _)| (name, vendor, umd))
 }
 
-pub(crate) fn presented(result: windows::core::HRESULT) {
+// VODKA rc.3 #4376: DXGI_STATUS_OCCLUDED succeeds without displaying a frame.
+fn accepted_present(result: windows::core::HRESULT) -> bool {
+    result == windows::Win32::Foundation::S_OK
+}
+
+#[test]
+fn accepted_present_excludes_occlusion_and_failures() {
+    use windows::core::HRESULT;
+    assert!(accepted_present(HRESULT(0)));
+    assert!(!accepted_present(HRESULT(0x087A0001)));
+    assert!(!accepted_present(HRESULT(-1)));
+}
+
+pub(crate) fn presented(result: windows::core::HRESULT) -> bool {
     crate::progress::emit_window_ready_once();
-    crate::overlay::perf::presented();
-    if result.0 == 0 {
-        return;
+    if accepted_present(result) {
+        crate::overlay::perf::presented();
+        return true;
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -23622,6 +23669,7 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
             "swap chain: Present did not plainly succeed (said once per result)"
         );
     }
+    false
 }
 
 /// What a list notes as its last use of a texture for every use that

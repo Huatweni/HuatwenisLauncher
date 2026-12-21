@@ -375,6 +375,15 @@ impl FramePacket {
         &self.clips
     }
 
+    /// Apply a palette to recorded primitives without changing geometry or hit testing.
+    pub fn map_colors(&mut self, map: impl Fn(Rgba) -> Rgba) {
+        for quad in &mut self.quads {
+            for color in &mut quad.color {
+                *color = map(Rgba::unpack(*color)).pack();
+            }
+        }
+    }
+
     pub fn quads(&self) -> &[QuadInstance] {
         &self.quads
     }

@@ -7,7 +7,9 @@
 //! (in the queue before a worker takes the request; from the title's
 //! Submit to the status entry it polls), the queue's depth, the staging
 //! refusals and the decoded-result store's counts. A release build keeps
-//! the same calls, which do nothing.
+//! submission time for scheduling but skips diagnostics collection.
+
+pub(super) type Stamp = std::time::Instant;
 
 /// Where a worker's time goes while it runs a request.
 #[derive(Clone, Copy)]
@@ -45,17 +47,7 @@ pub(super) use off::*;
 
 #[cfg(not(feature = "diagnostics"))]
 mod off {
-    use super::{Phase, Served};
-
-    /// When a request or status entry was submitted (nothing kept).
-    #[derive(Clone, Copy)]
-    pub(crate) struct Stamp;
-
-    impl Stamp {
-        pub(crate) fn now() -> Stamp {
-            Stamp
-        }
-    }
+    use super::{Phase, Served, Stamp};
 
     pub(crate) fn timed<T>(_: Phase, f: impl FnOnce() -> T) -> T {
         f()
@@ -75,17 +67,7 @@ mod on {
     use std::time::Instant;
 
     use super::super::{BCPACK, MEMORY_SOURCE, Request, ZLIB, store};
-    use super::{Phase, Served};
-
-    /// When a request or status entry was submitted.
-    #[derive(Clone, Copy)]
-    pub(crate) struct Stamp(Instant);
-
-    impl Stamp {
-        pub(crate) fn now() -> Stamp {
-            Stamp(Instant::now())
-        }
-    }
+    use super::{Phase, Served, Stamp};
 
     const PHASES: usize = 5;
     /// Plain, decoded, stored (failed requests are counted, not timed).
@@ -145,7 +127,7 @@ mod on {
 
     /// A worker takes a request submitted at `queued`.
     pub(crate) fn started(queued: Stamp) {
-        push(&QUEUE_US, queued.0.elapsed().as_micros());
+        push(&QUEUE_US, queued.elapsed().as_micros());
         SINCE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Instant::now);
     }
 
@@ -190,7 +172,7 @@ mod on {
     }
 
     pub(crate) fn status_written(submitted: Stamp) {
-        push(&STATUS_US, submitted.0.elapsed().as_micros());
+        push(&STATUS_US, submitted.elapsed().as_micros());
     }
 
     /// Requests waiting for a worker after a submission.

@@ -2387,7 +2387,101 @@ fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
 /// judged, was not made of it (the host had no memory for it, or the view
 /// does not fit it): it reads null and shows no texture of the registry.
 pub(crate) fn unshown(handle: u64) {
+    shadow_trace::note(shadow_trace::UNSHOWN, 1);
     with_registry(|r| r.forget_slot(handle));
+}
+
+/// `LARP_SHADOW_TRACE=1` (off by default): every 30 s, release builds say
+/// how often a texture slot read null while the title already used the
+/// texture. An alpha-tested shadow caster (trees, fences) drawn through a
+/// null slot loses all its alpha and casts nothing; if the title caches its
+/// far cascades, the shadow stays missing until a nearer cascade redraws
+/// it ("shadows appear close to the camera"). Counts: slots made null with
+/// no texture to show (`unshown`), mip handles whose first texture waited
+/// for its drain with no older one to show (`first_waits`), later textures
+/// that waited behind an older one (`later_waits`), and slots nulled at a
+/// release (`nulled`).
+pub(crate) mod shadow_trace {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub(crate) const UNSHOWN: usize = 0;
+    pub(crate) const FIRST_WAITS: usize = 1;
+    pub(crate) const LATER_WAITS: usize = 2;
+    pub(crate) const NULLED: usize = 3;
+    const NAMES: [&str; 4] = ["unshown", "first_waits", "later_waits", "nulled"];
+    const EVERY_MS: u64 = 30_000;
+
+    static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static TOTALS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = parse(std::env::var("LARP_SHADOW_TRACE").ok().as_deref());
+            if on {
+                tracing::info!("shadow-trace: null texture slot counts every 30 s (LARP_SHADOW_TRACE)");
+            }
+            on
+        })
+    }
+
+    pub(crate) fn parse(v: Option<&str>) -> bool {
+        v.map(|v| v.trim().to_ascii_lowercase()).is_some_and(|v| matches!(v.as_str(), "1" | "on" | "true" | "yes"))
+    }
+
+    fn now_ms() -> u64 {
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+    }
+
+    #[inline]
+    pub(crate) fn note(i: usize, n: u64) {
+        if !on() {
+            return;
+        }
+        COUNTS[i].fetch_add(n, Relaxed);
+        let now = now_ms();
+        let last = LAST_MS.load(Relaxed);
+        if now.saturating_sub(last) < EVERY_MS || LAST_MS.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        let window: Vec<u64> = COUNTS.iter().map(|c| c.swap(0, Relaxed)).collect();
+        let line = line(&window, &TOTALS);
+        tracing::info!("{line}");
+    }
+
+    /// `shadow-trace: unshown=3 (total 10) first_waits=...`
+    pub(crate) fn line(window: &[u64], totals: &[AtomicU64; 4]) -> String {
+        let mut s = String::from("shadow-trace:");
+        for (i, name) in NAMES.iter().enumerate() {
+            let total = totals[i].fetch_add(window[i], Relaxed) + window[i];
+            s.push_str(&format!(" {name}={} (total {total})", window[i]));
+        }
+        s
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn parses_on_values_only() {
+            assert!(parse(Some("1")) && parse(Some(" On ")) && parse(Some("yes")));
+            assert!(!parse(None) && !parse(Some("0")) && !parse(Some("off")) && !parse(Some("")));
+        }
+
+        #[test]
+        fn line_has_window_and_totals() {
+            let totals: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+            let _ = line(&[1, 2, 3, 4], &totals);
+            assert_eq!(
+                line(&[5, 0, 1, 0], &totals),
+                "shadow-trace: unshown=5 (total 6) first_waits=0 (total 2) later_waits=1 (total 4) nulled=0 (total 4)"
+            );
+        }
+    }
 }
 
 /// The title slot at `handle` shows no texture of the registry any more.
@@ -3291,13 +3385,18 @@ pub(crate) fn handle_released(handle: u64) {
 pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>) {
     let serial = SERIAL.fetch_add(1, Relaxed);
     let frame = crate::frame::current();
+    let mut traced_wait = None;
     let replaced = with_registry(|r| {
+        let had_entry = r.entries.contains_key(&handle);
         let waits = hosted.sent.load(Relaxed) == 0
             && (hosted.common_layout
                 || hosted.waits_until_sent()
                 || hosted.has_bg_untile()
-                || r.entries.contains_key(&handle)
+                || had_entry
                 || r.waiting.contains_key(&handle));
+        if waits {
+            traced_wait = Some(if had_entry { shadow_trace::LATER_WAITS } else { shadow_trace::FIRST_WAITS });
+        }
         hosted.enter();
         let entry = Entry {
             key,
@@ -3328,6 +3427,9 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
         }
         true
     });
+    if let Some(i) = traced_wait {
+        shadow_trace::note(i, 1);
+    }
     if replaced {
         told(handle);
     }
@@ -5656,6 +5758,7 @@ fn add(i: usize, n: u64) {
 /// A slot showing a released texture was made null (`Host::texture_send`).
 pub(crate) fn nulled() {
     add(NULLED, 1);
+    shadow_trace::note(shadow_trace::NULLED, 1);
 }
 
 /// Diagnostics: a slot showing a released texture is made null at the end

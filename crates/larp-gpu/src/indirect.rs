@@ -533,11 +533,14 @@ const OVER: &[(&str, OverKind)] = &[
     // TrailMapBlitBlurCombineFade_indirect asks 65,536 groups at any size (VODKA #4224 / #2652):
     // one past the limit, so tire and footprint trails were dropped unsplit.
     ("0f303afc7d91c03a", OverKind::ByContent),          // TrailMapBlitBlurCombineFade_indirect
+    // Upstream 0.8.0 (#4224 follow-up): two more scattering passes that can exceed the limit.
+    ("1a90e86251be0059", OverKind::ByContent),
     ("1f1fbd86759b3da2", OverKind::Tile8x8),            // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
     ("2dc364df5d3278b8", OverKind::FinalGather16x16x8), // FinalGather_0_1_1_0: 115,200 at 1440p
     ("34992f2b65a789a5", OverKind::Tile16x16x4),        // TemporalResolve1_Alpha: 4 * ceil(W/16) * ceil(H/16)
     ("559d9f0184e15fe3", OverKind::ByContent),          // TraceShadowRays_Checkerboard: by content
     ("71883e40620a567a", OverKind::Tile16x16x4),        // TemporalResolve2_Opaque_FrameStatistics: 4 * ceil(W/16) * ceil(H/16)
+    ("731a39171b568298", OverKind::ByContent),
     ("940c2635dc1312f4", OverKind::FinalGather16x16x8), // FinalGather_1_1_1_0: 115,200 at 1440p
     ("b96880482a17f632", OverKind::Tile8x8),            // ProjDecalReduceClassification_Vectorized
     ("c4183d3cbee28e8e", OverKind::Tile8x8),            // ProjDecalResolve_Vectorized
@@ -865,6 +868,16 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_scattering_and_trail_passes_split_in_parts() {
+        assert!(OVER.windows(2).all(|w| w[0].0 < w[1].0));
+        for hash in ["0f303afc7d91c03a", "1a90e86251be0059", "731a39171b568298"] {
+            assert!(OVER.binary_search_by_key(&hash, |&(h, _)| h).is_ok(), "{hash}");
+            assert_eq!(bounded(hash), None, "{hash}");
+            assert_eq!(split_parts(hash), Some(SPLIT), "{hash}");
+        }
+    }
 
     #[test]
     fn c53_smart_split_resolution_bounds() {

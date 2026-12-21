@@ -342,10 +342,55 @@ struct CasConfig {
     height: u32,
     sharpness: f32,
     hdr_mode: u32,
+    /// RCAS only: speckle clamp margin (`LARP_SPEC_CLAMP`), 0 = off. CAS's
+    /// shader declares only the first four and ignores the rest.
+    spec_margin: f32,
+    /// RCAS only: yellow-cast reduction (`LARP_YELLOW_CAST`), 0 = off.
+    yellow: f32,
 }
 
 const CAS_CONSTANTS: u32 = (size_of::<CasConfig>() / 4) as u32;
-const _: () = assert!(CAS_CONSTANTS == 4);
+const _: () = assert!(CAS_CONSTANTS == 6);
+
+/// Perceptual margin (RCAS's input space, 0..1) an isolated pixel may stand
+/// above its brightest cross neighbour before `LARP_SPEC_CLAMP` pulls it
+/// down. Wide enough that far-away lights stay visible, narrow enough for
+/// single-pixel specular fireflies and headlight speckles.
+const SPEC_MARGIN: f32 = 0.25;
+
+/// Parses `LARP_SPEC_CLAMP`: `1`/`on`/`true`/`yes` turns the speckle clamp
+/// on; anything else (unset included) leaves it off.
+fn parse_spec_clamp(raw: Option<&str>) -> f32 {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => SPEC_MARGIN,
+        _ => 0.0,
+    }
+}
+
+/// Parses `LARP_YELLOW_CAST`: a finite amount clamped into 0..1 (0 = off,
+/// the default); `on`/`true`/`yes` means 0.5.
+fn parse_yellow(raw: Option<&str>) -> f32 {
+    let Some(v) = raw.map(|v| v.trim().to_ascii_lowercase()) else { return 0.0 };
+    if matches!(v.as_str(), "on" | "true" | "yes") {
+        return 0.5;
+    }
+    v.parse::<f32>().ok().filter(|f| f.is_finite()).map_or(0.0, |f| f.clamp(0.0, 1.0))
+}
+
+/// The RCAS extras from the environment, read once: (speckle margin, yellow).
+fn extras() -> (f32, f32) {
+    static EXTRAS: OnceLock<(f32, f32)> = OnceLock::new();
+    *EXTRAS.get_or_init(|| {
+        let e = (
+            parse_spec_clamp(std::env::var("LARP_SPEC_CLAMP").ok().as_deref()),
+            parse_yellow(std::env::var("LARP_YELLOW_CAST").ok().as_deref()),
+        );
+        if e != (0.0, 0.0) {
+            tracing::info!(spec_margin = e.0, yellow = e.1, "RCAS extras: LARP_SPEC_CLAMP / LARP_YELLOW_CAST (need LARP_SHARPEN_MODE=rcas)");
+        }
+        e
+    })
+}
 
 fn cas_config(sharpness: f32, width: u32, height: u32, hdr: bool) -> CasConfig {
     CasConfig {
@@ -353,6 +398,8 @@ fn cas_config(sharpness: f32, width: u32, height: u32, hdr: bool) -> CasConfig {
         height,
         sharpness: if sharpness.is_finite() { sharpness.clamp(0.0, 1.0) } else { 0.0 },
         hdr_mode: u32::from(hdr),
+        spec_margin: 0.0,
+        yellow: 0.0,
     }
 }
 
@@ -373,8 +420,13 @@ fn rcas_con(strength: f32) -> f32 {
 
 /// `RcasConfig` root constants for `cas/RCAS_Main.hlsl`: the CAS layout,
 /// with `sharpness` carrying RCAS's `con`.
-fn rcas_config(strength: f32, width: u32, height: u32, hdr: bool) -> CasConfig {
-    CasConfig { width, height, sharpness: rcas_con(strength), hdr_mode: u32::from(hdr) }
+fn rcas_config(strength: f32, width: u32, height: u32, hdr: bool, (spec_margin, yellow): (f32, f32)) -> CasConfig {
+    CasConfig { width, height, sharpness: rcas_con(strength), hdr_mode: u32::from(hdr), spec_margin, yellow }
+}
+
+/// Whether the pass runs: a positive strength, or (RCAS only) an extra on.
+fn runs(strength: f32, mode: Mode, (spec_margin, yellow): (f32, f32)) -> bool {
+    strength > 0.0 || (mode == Mode::Rcas && (spec_margin > 0.0 || yellow > 0.0))
 }
 
 fn rcas_source(hdr: bool) -> String {
@@ -644,7 +696,8 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     HDR.store(hdr, Relaxed);
     let strength = strength();
     let mode = mode();
-    if strength <= 0.0 || FAILURES.blocking(mode).is_some() {
+    let extras = extras();
+    if !runs(strength, mode, extras) || FAILURES.blocking(mode).is_some() {
         return;
     }
     // SAFETY: the host texture of the title's output, alive while the
@@ -659,7 +712,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     let (width, height) = (desc.Width as u32, desc.Height);
     let nis_constants = config(strength, width, height, hdr);
     let cas_constants = match mode {
-        Mode::Rcas => rcas_config(strength, width, height, hdr),
+        Mode::Rcas => rcas_config(strength, width, height, hdr, extras),
         _ => cas_config(strength, width, height, hdr),
     };
     let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
@@ -1098,7 +1151,46 @@ mod tests {
 
 #[cfg(test)]
 mod rcas_tests {
-    use super::{Mode, RCAS_MAIN, parse_mode_name, rcas_con, rcas_config, rcas_source, resolve_mode};
+    use super::{Mode, RCAS_MAIN, SPEC_MARGIN, parse_mode_name, parse_spec_clamp, parse_yellow, rcas_con, rcas_config, rcas_source, resolve_mode, runs};
+
+    #[test]
+    fn spec_clamp_and_yellow_are_off_by_default_and_parse_safely() {
+        assert_eq!(parse_spec_clamp(None), 0.0);
+        assert_eq!(parse_spec_clamp(Some("0")), 0.0);
+        assert_eq!(parse_spec_clamp(Some("bogus")), 0.0);
+        assert_eq!(parse_spec_clamp(Some(" 1 \r\n")), SPEC_MARGIN);
+        assert_eq!(parse_spec_clamp(Some("ON")), SPEC_MARGIN);
+        assert_eq!(parse_yellow(None), 0.0);
+        assert_eq!(parse_yellow(Some("0")), 0.0);
+        assert_eq!(parse_yellow(Some("0.3")), 0.3);
+        assert_eq!(parse_yellow(Some("7")), 1.0);
+        assert_eq!(parse_yellow(Some("-1")), 0.0);
+        assert_eq!(parse_yellow(Some("NaN")), 0.0);
+        assert_eq!(parse_yellow(Some("on")), 0.5);
+        let c = rcas_config(0.2, 2560, 1440, false, (SPEC_MARGIN, 0.3));
+        assert_eq!((c.spec_margin, c.yellow), (SPEC_MARGIN, 0.3));
+    }
+
+    #[test]
+    fn extras_run_rcas_even_at_zero_strength_but_never_cas_or_nis() {
+        assert!(!runs(0.0, Mode::Rcas, (0.0, 0.0)));
+        assert!(runs(0.0, Mode::Rcas, (SPEC_MARGIN, 0.0)));
+        assert!(runs(0.0, Mode::Rcas, (0.0, 0.2)));
+        assert!(!runs(0.0, Mode::Cas, (SPEC_MARGIN, 0.2)));
+        assert!(!runs(0.0, Mode::Nis, (SPEC_MARGIN, 0.2)));
+        assert!(runs(0.2, Mode::Cas, (0.0, 0.0)));
+    }
+
+    #[test]
+    fn rcas_shader_applies_the_clamp_before_sharpening_and_yellow_on_output() {
+        assert!(RCAS_MAIN.contains("float kSpecMargin;") && RCAS_MAIN.contains("float kYellow;"));
+        let clamp = RCAS_MAIN.find("e = RcasSpecClamp(").expect("clamp call");
+        let lobe = RCAS_MAIN.find("float rcpL").expect("lobe");
+        assert!(clamp < lobe, "speckles are clamped before RCAS sharpens them");
+        let final_clamp = RCAS_MAIN.find("outU = RcasSpecClamp(outU, mx4, kSpecMargin)").expect("output clamp");
+        assert!(lobe < final_clamp && final_clamp < RCAS_MAIN.find("RcasOut(outU)").unwrap());
+        assert_eq!(RCAS_MAIN.matches("RcasYellow(RcasOut(").count(), 2);
+    }
 
     #[test]
     fn rcas_mode_parses_and_defaults_stay_cas() {
@@ -1121,7 +1213,7 @@ mod rcas_tests {
         assert!((rcas_con(0.5) - 0.5).abs() < 1e-6);
         // VODKA's observed 0.20: 1.6 stops.
         assert!((rcas_con(0.2) - 2f32.powf(-1.6)).abs() < 1e-6);
-        let c = rcas_config(0.2, 2560, 1440, true);
+        let c = rcas_config(0.2, 2560, 1440, true, (0.0, 0.0));
         assert_eq!((c.width, c.height, c.hdr_mode), (2560, 1440, 1));
         assert!((c.sharpness - rcas_con(0.2)).abs() < 1e-6);
     }
