@@ -1,6 +1,6 @@
 # Huatweni's Launcher 2.0.0
 
-A Windows launcher for the larp runtime. Pick a quality preset, check your system and launch from one window. The installer includes the launcher, engines and runtime support files. Bring your own legally obtained Xbox Series GDK game files.
+Huatweni's Launcher combines **LMB (larp-more-better)** and **VODKA** in one Windows port. Pick a quality preset, check your system and launch from one window. The installer includes the launcher, engines and runtime support files. Bring your own legally obtained Xbox Series GDK game files.
 
 [Download the Windows installer](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v2.0.0) | [Release history](https://github.com/Huatweni/HuatwenisLauncher/releases) | [Credits](CREDITS.md)
 
@@ -33,6 +33,16 @@ Save settings under your own name, switch between profiles or delete old ones. E
 
 Use **Graphics**, **Display** and **HDR** for image quality and output. **Controls** covers key bindings and controllers. **Audio** and **Tools** group sound options and utilities. Open **UI** for theme previews and overlay settings.
 
+## Frame generation
+
+Start with frame generation off and choose a preset that keeps normal gameplay smooth. Generated frames can make motion look smoother, but input still depends on the real frame rate.
+
+- **RTX 20 and 30 series** select the optional MFG Unlocker download during setup for DLSS frame generation. Setup checks the download against a pinned SHA-256 hash. The ZIPs omit this component.
+- **RTX 40 and 50 series** use the built-in DLSS frame generation path. No separate unlocker download is needed.
+- **Other GPUs** can try FSR frame generation where supported.
+
+Check **System > Runtimes** and **Overview**, then restart the game after changing the upscaler or frame generation. If motion looks unstable, compare the same scene with frame generation off.
+
 ## Mods
 
 **Catalog** offers VISE and two Luau scripts, No Filter and Sorry Officer. Install VISE first. Install only software you trust. Mods run with your account's permissions when you play.
@@ -47,6 +57,13 @@ Downloads use HTTPS and a pinned SHA-256 digest. The launcher stages each file i
 - **Runtimes** checks required components and offers downloads for missing items.
 - **Benchmarking** downloads VIrage on first use. Choose a track and compare runs with the same route, time of day and resolution. Results go to **logs\benchmarks**.
 - **Logs** exports up to 200 recent session summaries as text. Review paths and personal details before sharing a report.
+
+## Known bugs
+
+- Switching upscalers during play can cause a large frame rate drop. Restart with the intended upscaler selected.
+- Frame generation can show artifacts or briefly stop after a long hitch. The RTX 3080 path still needs gameplay confirmation on this release.
+- Dense areas can stutter when video memory runs low. Texture pop-in is also under investigation.
+- Some installations report that the mod menu no longer opens. Back up hand-installed plugins before changing loaders.
 
 ## Troubleshooting
 
