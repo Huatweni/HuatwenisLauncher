@@ -142,6 +142,17 @@ fn sleep_unfocused(dur: Duration) {
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
+mod framepace;
+
+pub fn frame_pacing() -> bool {
+    framepace::enabled()
+}
+
+pub fn set_frame_pacing(on: bool) {
+    framepace::set(on);
+}
+
+const FLIP: u32 = 2;
 const ORIGIN: u32 = 0;
 /// Make the frame's token even if the wait times out (the title starts the
 /// frame early).
@@ -839,6 +850,36 @@ pub(crate) extern "system" fn wait(
     })
 }
 
+// Adapt VODKA #2566 to our existing clock. Keep the cap and tick selection
+// intact. An active driver limiter, VSync hold or FG owns its own cadence.
+#[derive(Default)]
+struct AdaptiveFlip {
+    key: Option<(u64, Duration)>,
+    controller: framepace::Pacer,
+}
+
+impl AdaptiveFlip {
+    fn plan(&mut self, next: &mut Tick, now: Instant, limit: Duration, enabled: bool) {
+        let key = enabled.then_some((next.generation, next.interval));
+        if self.key != key {
+            self.controller = framepace::Pacer::default();
+            self.key = key;
+        }
+        if enabled {
+            let us = next.interval.as_micros().clamp(1, u32::MAX as u128) as u32;
+            if let Some(wait) = self.controller.arrived(now, us) {
+                next.wait = next.wait.max(wait.min(limit));
+            }
+        }
+    }
+}
+
+static ADAPTIVE: Mutex<Option<AdaptiveFlip>> = Mutex::new(None);
+
+fn adaptive_allowed(mode: PacingMode, generating: bool, driver_cap: bool, vsync_hold: bool) -> bool {
+    mode == PacingMode::Cap && !generating && !driver_cap && !vsync_hold
+}
+
 fn wait_for(kind: u32, timeout_ms: u32, flags: u32, begin: impl FnOnce(u64)) -> HRESULT {
     let origin = kind == ORIGIN;
     let mut next = next_tick(kind);
@@ -871,7 +912,24 @@ fn wait_for(kind: u32, timeout_ms: u32, flags: u32, begin: impl FnOnce(u64)) -> 
         next.tick -= 1;
         next.wait = Duration::ZERO;
     }
-    crate::framewaits::slept(next.wait.min(limit).as_micros() as u64);
+    // Only learn from blocking flips. Skip concurrent waits instead of
+    // serializing them. Keep the extra hold out of native cap accounting.
+    let native_wait = next.wait;
+    let mut sample = if kind == FLIP && is_blocking_wait && next.wait <= limit {
+        let enabled = frame_pacing() && !unfocused_throttled() && adaptive_allowed(
+            mode,
+            crate::dlssfg::asked_count() != 0 || crate::xefg::presents() || crate::framewarp::wanted(),
+            crate::reflex::active_reflex_cap_pacing(),
+            VBLANK_HOLD_NS.load(Ordering::Acquire) != 0,
+        );
+        ADAPTIVE.try_lock().ok().filter(|slot| enabled || slot.is_some()).and_then(|mut slot| {
+            slot.get_or_insert_with(AdaptiveFlip::default).plan(&mut next, Instant::now(), limit, enabled);
+            enabled.then_some(slot)
+        })
+    } else {
+        None
+    };
+    crate::framewaits::slept(native_wait.min(limit).as_micros() as u64);
     crate::host::heal_window_focus();
     let unfocused = unfocused_throttled();
     let hr = if next.wait > limit {
@@ -879,6 +937,9 @@ fn wait_for(kind: u32, timeout_ms: u32, flags: u32, begin: impl FnOnce(u64)) -> 
         TIMEOUT
     } else {
         sleep_for(next.wait, unfocused);
+        if let Some(state) = sample.as_deref_mut().and_then(Option::as_mut) {
+            state.controller.released(Instant::now());
+        }
         publish(kind, &next);
         S_OK
     };
@@ -926,6 +987,25 @@ pub(crate) extern "system" fn statistics(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_yields_to_other_timing_owners_and_forgets_old_samples() {
+        let cap = PacingMode::Cap;
+        assert!(adaptive_allowed(cap, false, false, false));
+        assert!(!adaptive_allowed(cap, true, false, false));
+        assert!(!adaptive_allowed(cap, false, true, false));
+        assert!(!adaptive_allowed(cap, false, false, true));
+        assert!(!adaptive_allowed(PacingMode::Static, false, false, false));
+        assert!(!adaptive_allowed(PacingMode::Smooth, false, false, false));
+        let mut state = AdaptiveFlip::default();
+        let limit = Duration::from_millis(17);
+        let mut tick = Tick { generation: 1, interval: limit, wait: limit, tick: 1 };
+        state.plan(&mut tick, Instant::now(), limit, true);
+        assert!(state.key.is_some());
+        state.plan(&mut tick, Instant::now(), limit, false);
+        assert!(state.key.is_none());
+        assert_eq!(tick.wait, limit);
+    }
 
     #[test]
     fn missing_frame_statistics_are_unavailable_and_leave_output_untouched() {

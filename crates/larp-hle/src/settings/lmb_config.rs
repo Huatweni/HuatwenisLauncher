@@ -1341,6 +1341,7 @@ pub(super) fn prompt_choice(raw: &str) -> Option<&'static str> {
 }
 
 const MENU_BOOL_KEYS: &[(&str, &str, &str, bool)] = &[
+    ("display", "adaptive_pacing", "adaptive_pacing", true),
     ("display", "vsync", "vsync", false),
     ("graphics", "heatwave", "heatwave", true),
     ("graphics", "vignette", "vignette", true),
@@ -2108,6 +2109,9 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
             push("LARP_FRAME_PACING", "auto".to_owned());
         }
     }
+    if let Some(adaptive_pacing) = doc.get_bool("display", "adaptive_pacing") {
+        push("LARP_ADAPTIVE_PACING", if adaptive_pacing { "1" } else { "0" }.to_owned());
+    }
     if let Some(vsync) = doc.get_bool("display", "vsync") {
         push("LARP_VSYNC", if vsync { "1" } else { "0" }.to_owned());
     }
@@ -2639,6 +2643,19 @@ pub fn set_control_entry(doc: &mut LmbDocument, key: &str, value: Option<&str>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_pacing_menu_roundtrip_and_startup() {
+        let mut doc = LmbDocument::new();
+        assert!(!read_menu_values(&doc).contains_key("adaptive_pacing"));
+        for choice in ["0", "1"] {
+            set_menu_value(&mut doc, "adaptive_pacing", Some(choice));
+            let saved = LmbDocument::parse(&doc.serialize());
+            assert_eq!(read_menu_values(&saved)["adaptive_pacing"], choice);
+            let plan = build_startup_plan(&saved, false);
+            assert!(plan.menu_vars.iter().any(|(key, value)| *key == "LARP_ADAPTIVE_PACING" && value == choice));
+        }
+    }
 
     #[test]
     fn dlss_auto_leaves_startup_unset_and_preset_m_stays_explicit() {

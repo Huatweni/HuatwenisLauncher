@@ -100,6 +100,7 @@ pub enum SettingId {
     DepthOfField,
     Vignette,
     Resolution,
+    AdaptivePacing,
     Vsync,
     RtGiUltra,
     ControlPreset,
@@ -114,7 +115,7 @@ pub enum SettingId {
     FirstPersonFov,
 }
 
-pub const SETTING_COUNT: usize = 42;
+pub const SETTING_COUNT: usize = 43;
 
 impl SettingId {
     pub const ALL: [SettingId; SETTING_COUNT] = [
@@ -148,6 +149,7 @@ impl SettingId {
         SettingId::DepthOfField,
         SettingId::Vignette,
         SettingId::Resolution,
+        SettingId::AdaptivePacing,
         SettingId::Vsync,
         SettingId::RtGiUltra,
         SettingId::ControlPreset,
@@ -698,6 +700,18 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["Match monitor", "5120x2160", "3840x2160", "5120x1440", "3840x1600", "3440x1440", "2560x1600", "2560x1440", "2560x1080", "1920x1200", "1920x1080", "1664x936", "1280x720"],
         default: 0,
         blurb: ["Sets the title display size at startup.", "Match monitor uses the launcher display size."],
+    },
+    SettingSpec {
+        id: SettingId::AdaptivePacing,
+        label: "Smooth frame pacing",
+        home: Tab::Display,
+        quick: false,
+        advanced: false,
+        when: When::Now,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 1,
+        blurb: ["Evens out CPU-limited frames.", "Paused with frame generation or explicit pacing."],
     },
     SettingSpec {
         id: SettingId::Vsync,

@@ -2499,20 +2499,61 @@ fn read_exact_at(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<()
     read_exact_with(out, offset, |buf, at| file.seek_read(buf, at), release_decoded_under_pressure)
 }
 
+// VODKA #4657 (@VGLALALA / @ddxsuperman), extending #2619 (Elijah-J).
+// One immediate retry after reclamation, then at most 1487 ms across the entire read.
+const RETRY_WAITS_MS: [u64; 8] = [2, 5, 10, 20, 50, 100, 300, 1000];
+
+/// Transient Windows resource errors where a read may succeed after shedding
+/// cached memory or waiting briefly:
+/// `ERROR_NOT_ENOUGH_MEMORY` (8), `ERROR_OUTOFMEMORY` (14),
+/// `ERROR_NO_SYSTEM_RESOURCES` (1450), `ERROR_NONPAGED_SYSTEM_RESOURCES` (1451),
+/// `ERROR_PAGED_SYSTEM_RESOURCES` (1452), `ERROR_WORKING_SET_QUOTA` (1453),
+/// `ERROR_COMMITMENT_LIMIT` (1455).
+fn is_transient_resource_error(error: &std::io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_COMMITMENT_LIMIT, ERROR_NONPAGED_SYSTEM_RESOURCES, ERROR_NOT_ENOUGH_MEMORY,
+        ERROR_NO_SYSTEM_RESOURCES, ERROR_OUTOFMEMORY, ERROR_PAGED_SYSTEM_RESOURCES,
+        ERROR_WORKING_SET_QUOTA,
+    };
+    matches!(
+        error.raw_os_error(),
+        Some(code)
+            if code == ERROR_NOT_ENOUGH_MEMORY as i32
+                || code == ERROR_OUTOFMEMORY as i32
+                || code == ERROR_NO_SYSTEM_RESOURCES as i32
+                || code == ERROR_NONPAGED_SYSTEM_RESOURCES as i32
+                || code == ERROR_PAGED_SYSTEM_RESOURCES as i32
+                || code == ERROR_WORKING_SET_QUOTA as i32
+                || code == ERROR_COMMITMENT_LIMIT as i32
+    )
+}
+
+#[cfg(test)]
 const ERROR_NO_SYSTEM_RESOURCES: i32 = 1450;
 
 #[cold]
 fn release_decoded_under_pressure() {
     let freed = inflate_cache::purge_inflate_cache();
-    tracing::warn!(freed, "dstorage: archive read hit ERROR_NO_SYSTEM_RESOURCES; released decoded zlib cache");
+    tracing::warn!(freed, "dstorage: archive read hit resource pressure; released decoded zlib cache");
 }
 
 fn read_exact_with(
     out: &mut [u8],
     offset: u64,
-    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
     release: impl FnOnce(),
 ) -> Result<(), (usize, HRESULT)> {
+    read_with_backoff(out, offset, read, release, std::thread::sleep)
+}
+
+fn read_with_backoff(
+    out: &mut [u8],
+    offset: u64,
+    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    release: impl FnOnce(),
+    mut wait: impl FnMut(std::time::Duration),
+) -> Result<(), (usize, HRESULT)> {
+    let mut delays = RETRY_WAITS_MS.into_iter();
     if offset.checked_add(out.len() as u64).is_none() {
         return Err((0, END_OF_FILE));
     }
@@ -2523,11 +2564,14 @@ fn read_exact_with(
             Ok(0) => return Err((done, END_OF_FILE)),
             Ok(n) => done += n,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) if error.raw_os_error() == Some(ERROR_NO_SYSTEM_RESOURCES) => {
-                let Some(release) = reclaim.take() else {
+            Err(error) if is_transient_resource_error(&error) => {
+                if let Some(release) = reclaim.take() {
+                    release();
+                } else if let Some(ms) = delays.next() {
+                    wait(std::time::Duration::from_millis(ms));
+                } else {
                     return Err((done, from_win32(&error)));
-                };
-                release();
+                }
             }
             Err(error) => return Err((done, from_win32(&error))),
         }
@@ -2701,11 +2745,31 @@ mod queue_tests {
 
     #[test]
     fn archive_pressure_is_bounded_and_other_errors_pass_through() {
-        let pressure = 0x8007_05aa_u32 as i32;
+        for code in [8, 14, 1450, 1451, 1452, 1453, 1455] {
+            let mut calls = 0;
+            let mut delays = Vec::new();
+            let error = std::io::Error::from_raw_os_error(code);
+            let result = read_with_backoff(
+                &mut [0; 4],
+                17,
+                |buf, at| {
+                    calls += 1;
+                    if calls == 3 {
+                        return Ok(2);
+                    }
+                    assert_eq!(at + buf.len() as u64, 21);
+                    Err(std::io::Error::from_raw_os_error(code))
+                },
+                || {},
+                |d| delays.push(d.as_millis() as u64),
+            );
+            assert_eq!(result, Err((2, from_win32(&error))));
+            assert_eq!(delays, RETRY_WAITS_MS);
+            assert_eq!(calls, 3 + RETRY_WAITS_MS.len());
+        }
         let denied = 0x8007_0005_u32 as i32;
         for (first, last, expected, done, reclaims) in [
             (5, Ok(0), denied, 2, 0),
-            (1450, Err(1450), pressure, 3, 1),
             (1450, Err(5), denied, 3, 1),
             (1450, Ok(0), END_OF_FILE, 3, 1),
         ] {

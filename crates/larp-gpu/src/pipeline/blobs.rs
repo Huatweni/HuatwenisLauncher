@@ -1905,10 +1905,10 @@ fn locked_blob_protection_only_applies_to_transient_windows_errors() {
     for code in [32, 33] {
         let locked = || Err(Error::from_raw_os_error(code));
         assert!(matches!(validate_disk_read(locked(), true), Found::Locked));
-        assert!(matches!(validate_disk_read(locked(), false), Found::Damaged));
+        assert!(matches!(validate_disk_read(locked(), false), Found::ReadError));
     }
     assert!(matches!(validate_disk_read(Err(ErrorKind::NotFound.into()), true), Found::Absent));
-    assert!(matches!(validate_disk_read(Err(ErrorKind::PermissionDenied.into()), true), Found::Damaged));
+    assert!(matches!(validate_disk_read(Err(ErrorKind::PermissionDenied.into()), true), Found::ReadError));
     assert!(matches!(validate_disk_read(Ok(vec![0]), true), Found::Damaged));
 }
 

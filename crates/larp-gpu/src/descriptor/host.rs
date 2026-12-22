@@ -4132,7 +4132,7 @@ fn view_over_taken(view: &View, address: u64, len: u64, extent: Option<(u64, u64
     let (claimed, claimed_has_copy) = match extent {
         Some((base, width)) => (
             format!("{base:#x}+{width:#x}"),
-            crate::shadow::found(base, width).is_some(),
+            crate::shadow::found_for_heap_pick(base, width).is_some(),
         ),
         None => ("none".to_owned(), false),
     };

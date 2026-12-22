@@ -1527,7 +1527,7 @@ impl State {
     ) {
         // While shaders compile on the full-screen boot screen, the title sees nothing
         // pressed: a click or Space on its title screen would start loading early.
-        let value = if larp_gpu::overlay::ingame::boot_compile_active() {
+        let value = if warmup_blocks_input() {
             value.map(|v| match v {
                 Value::Pad(_) => Value::Pad(PadState::default()),
                 Value::Keys(_) => Value::Keys(Vec::new()),

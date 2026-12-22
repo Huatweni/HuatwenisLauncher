@@ -162,6 +162,12 @@ pub mod rootsize;
 mod rt;
 pub use host::{adapter_info, host_started, log_native_fence_wait_summary};
 pub mod sysprobe;
+
+/// Whether host copies of an alias pool the title has replaced are still
+/// being let go: another frame reset now would stack a further set on them.
+pub fn old_pool_on_card() -> bool {
+    poolheap::has_replaced()
+}
 pub mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;

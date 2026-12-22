@@ -240,6 +240,9 @@ unsafe impl Send for Paging {}
 
 static ASYNC_SUPPORTED: AtomicBool = AtomicBool::new(true);
 static PAGING_BACKOFF: AtomicBool = AtomicBool::new(false);
+// A room sample predating a paging timeout cannot establish that the
+// next burst fits. Room generations are 32-bit, so MAX never matches.
+static STALLED_LOOK: AtomicU64 = AtomicU64::new(u64::MAX);
 const SETTLE_WAIT: Duration = Duration::from_millis(50);
 const GATE_WAIT: Duration = Duration::from_secs(2);
 const PAGING_FALLBACK_POLL: Duration = Duration::from_millis(1);
@@ -295,8 +298,13 @@ fn may_page_async(room: Option<u64>, backing_off: bool) -> bool {
     !backing_off && room != Some(0)
 }
 
+fn paging_ready((generation, room): (u64, Option<u64>), draining: bool, stalled: u64) -> bool {
+    generation != stalled && may_page_async(room, draining)
+}
+
 fn admits_async_paging() -> bool {
-    may_page_async(crate::cardmem::room().1, PAGING_BACKOFF.load(Ordering::Acquire))
+    let draining = PAGING_BACKOFF.load(Ordering::Acquire);
+    paging_ready(crate::cardmem::room(), draining, STALLED_LOOK.load(Ordering::Acquire))
 }
 
 /// A resource created with `CREATE_NOT_RESIDENT` must be enqueued via [`enqueue`]
@@ -655,9 +663,11 @@ fn wait_for(fence: &ID3D12Fence, value: u64, deadline: Instant) -> windows::core
     {
         let p = paging();
         let first = !p.pending.is_empty() && !PAGING_BACKOFF.swap(true, Ordering::AcqRel);
+        let (generation, room) = crate::cardmem::room();
+        STALLED_LOOK.store(generation, Ordering::Release);
         drop(p);
         if first {
-            tracing::warn!(value, "residency: paging fence timed out; pausing async paging until the queue drains");
+            tracing::warn!(value, ?room, "residency: paging fence timed out; waiting for queue drain and fresh budget");
         }
     }
     result
@@ -900,6 +910,17 @@ mod tests {
         assert!(gate_uses_queue_wait(Some(0x1000), 0x1000));
         assert!(!gate_uses_queue_wait(Some(0x2000), 0x1000));
         assert!(!gate_uses_queue_wait(None, 0x1000));
+    }
+
+    #[test]
+    fn paging_timeout_requires_both_drain_and_fresh_budget() {
+        let room = Some(256 << 20);
+        assert!(super::paging_ready((0, room), false, u64::MAX));
+        assert!(!super::paging_ready((7, room), false, 7));
+        assert!(!super::paging_ready((8, room), true, 7));
+        assert!(!super::paging_ready((8, Some(0)), false, 7));
+        assert!(super::paging_ready((8, room), false, 7));
+        assert!(super::paging_ready((8, None), false, 7));
     }
 
     #[test]

@@ -1417,7 +1417,7 @@ fn cpu_bypass_enabled() -> bool {
     })
 }
 
-fn active_reflex_cap_pacing() -> bool {
+pub(crate) fn active_reflex_cap_pacing() -> bool {
     if crate::pacing::active() {
         SLEEP_ARM.lock().unwrap_or_else(PoisonError::into_inner).limit_us != 0
     } else {

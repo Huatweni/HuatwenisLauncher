@@ -400,10 +400,21 @@ fn snapshot_water_bias(list: &HostList, source: energy::BufferSlice<'_>) -> Opti
         D3D12_RESOURCE_STATE_COMMON,
     ).ok()?;
     crate::barriers::flush(list);
-    crate::barriers::card_copy_before(list, Some(source.resource), &buffer, false);
+    // A non-UAV backing cannot participate in a UAV access barrier.
+    // SAFETY: the source is held for the duration of this recording.
+    let uav = unsafe { source.resource.GetDesc() }.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    let writers = uav.then_some(source.resource);
+    use crate::barriers::{ACCESS_COMMON, ACCESS_COPY_SOURCE, Buffer, SYNC_ALL, SYNC_COPY, record_buffers};
+    if !uav {
+        record_buffers(list, &[Buffer::whole([SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_SOURCE], source.resource)]);
+    }
+    crate::barriers::card_copy_before(list, writers, &buffer, false);
     // SAFETY: the validated source range and the dedicated destination are kept by the list.
     unsafe { list.list.CopyBufferRegion(&buffer, 0, source.resource, source.offset, size) };
-    crate::barriers::card_copy_after(list, Some(source.resource), &buffer);
+    crate::barriers::card_copy_after(list, writers, &buffer);
+    if !uav {
+        record_buffers(list, &[Buffer::whole([SYNC_COPY, SYNC_ALL], [ACCESS_COPY_SOURCE, ACCESS_COMMON], source.resource)]);
+    }
     list.mark_work();
     list.keep(source.resource);
     list.keep(&buffer);

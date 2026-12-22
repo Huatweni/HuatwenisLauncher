@@ -1617,6 +1617,11 @@ mod tests {
             let made = counters().promoted_copies;
             touch_b(at + offset);
             assert!(SPAN_TABLE.demoted(gate));
+            // Fault in the demand-zero pages before measuring repeat reads. Windows
+            // can report the first access to each fresh page through GetWriteWatch.
+            for address in (at..at + size).step_by(4096) {
+                touch_b(address);
+            }
             for (from, len) in [(at + 0x100, 0), (at, size), (at + offset, size - offset)] {
                 let copy = crate::shadow::find(from, len).expect("a copy of the promoted range");
                 assert_eq!(copy.span(), (at, size));
