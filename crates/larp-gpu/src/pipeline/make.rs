@@ -418,16 +418,31 @@ fn keep_lasting_pipelines_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         let value = std::env::var("LARP_KEEP_LASTING_PIPELINES").ok();
-        let on = !offline_preload() && keep_lasting_pipelines(value.as_deref(), total_ram_mib);
+        let low_memory = std::env::var("LARP_LOW_MEMORY").ok();
+        let on = !offline_preload()
+            && keep_lasting_pipelines_with_low_memory(value.as_deref(), low_memory.as_deref(), total_ram_mib);
         tracing::info!(on, "pipelines: retain blocking graphics pipelines (LARP_KEEP_LASTING_PIPELINES)");
         on
     })
 }
 
+#[cfg(test)]
 fn keep_lasting_pipelines(value: Option<&str>, ram_mib: impl FnOnce() -> Option<u64>) -> bool {
+    keep_lasting_pipelines_with_low_memory(value, None, ram_mib)
+}
+
+fn keep_lasting_pipelines_with_low_memory(
+    value: Option<&str>,
+    low_memory: Option<&str>,
+    ram_mib: impl FnOnce() -> Option<u64>,
+) -> bool {
     match value {
         Some(value) => parse_keep_drawn_pipelines(Some(value)),
-        None => ram_mib().is_some_and(|ram| ram > 32_768),
+        None => match low_memory.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("1" | "on" | "yes" | "true") => false,
+            Some("0" | "off" | "no" | "false") => true,
+            _ => ram_mib().is_some_and(|ram| ram > 32_768),
+        },
     }
 }
 
@@ -1228,9 +1243,34 @@ fn claim(p: &Pending) -> bool {
 ///
 /// Its creation is counted towards the in-play split
 /// ([`super::blobs::in_play`]).
+fn panic_summary(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+/// Runs `work` inside `catch_unwind` so a panic during shader translation or
+/// driver PSO creation never kills a compile worker or leaves `p.done`,
+/// `BUSY`, or `WAITING` stuck forever (which would hang the menu hold).
+fn make_caught(p: &Pending, work: impl FnOnce()) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        tracing::error!(
+            key = %p.key,
+            panic = %panic_summary(&*payload),
+            "pipeline: compile worker panicked; marking pipeline failed so waiters and menu hold do not hang"
+        );
+        p.maker.store(0, Ordering::Release);
+        p.finish_with(None);
+    }
+}
+
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    super::blobs::in_play(|| p.make());
+    make_caught(p, || super::blobs::in_play(|| p.make()));
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
@@ -1581,7 +1621,7 @@ fn demand_only() -> bool {
 
 fn listed() {
     if demand_only() {
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
         crate::drivercache::gameplay_entered_unheld();
         tracing::info!("pipelines: demand-only mode active (LARP_PIPELINE_DEMAND_ONLY=1)");
         return;
@@ -1624,11 +1664,11 @@ fn listed() {
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
     }
     progress();
 }
@@ -1653,6 +1693,57 @@ pub fn holding_input() -> bool {
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
+
+const FINISH_DISPLAY: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct BootFinish {
+    empty: Option<(u64, Instant)>,
+    visible: Option<Instant>,
+}
+
+impl BootFinish {
+    // Restart even if a small batch arrived and drained between samples.
+    fn ready(&mut self, now: Instant, made: u64, drained: bool, native: bool, presented: bool) -> bool {
+        if !drained {
+            *self = Self::default();
+            return false;
+        }
+        if self.empty.is_none_or(|(count, _)| count != made) {
+            self.empty = Some((made, now));
+            self.visible = None;
+        }
+        let elapsed = now.duration_since(self.empty.unwrap().1);
+        if !native || made == 0 {
+            return true;
+        }
+        if presented {
+            self.visible.get_or_insert(now);
+        }
+        match self.visible {
+            Some(start) => now.duration_since(start) >= FINISH_DISPLAY,
+            // A minimized window or failed renderer must never strand startup.
+            None => elapsed >= HOLD_EMPTY + FINISH_DISPLAY,
+        }
+    }
+}
+
+#[test]
+fn boot_finish_waits_for_a_presented_frame_and_restarts_on_more_work() {
+    let mut gate = BootFinish::default();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    assert!(!gate.ready(t, 99, false, true, true));
+    assert!(!gate.ready(at(500), 100, true, true, false));
+    assert!(!gate.ready(at(1000), 100, true, true, true));
+    assert!(!gate.ready(at(2999), 100, true, true, true));
+    assert!(gate.ready(at(3000), 100, true, true, true));
+    assert!(!gate.ready(at(3001), 101, true, true, false));
+    assert!(!gate.ready(at(3010), 101, false, true, false));
+    assert!(!gate.ready(at(3020), 101, true, true, false));
+    assert!(gate.ready(at(8020), 101, true, true, false));
+    assert!(gate.ready(at(9000), 200, true, false, false));
+}
 
 /// Signalled only when the last queued pipeline is finished ([`finished`]),
 /// for [`wait_until_all_made`]: on `DONE` the title's thread would wake at
@@ -1762,7 +1853,7 @@ fn progress() {
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
-        let mut empty_since: Option<Instant> = None;
+        let mut finish = BootFinish::default();
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
@@ -1789,10 +1880,30 @@ fn progress() {
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
             let loading_cache = loaded > 0 && loaded >= compiled;
             let hold = HOLD.load(Ordering::Relaxed);
+            let native = !bench && crate::overlay::ingame::draws_prewarm();
+            let boot = crate::overlay::ingame::boot_compile_active();
+            let listed = LISTED_QUEUED.load(Ordering::Acquire);
+            let now = Instant::now();
+            let ready = finish.ready(
+                now, made, waiting == 0 && (hold || boot) && (!hold || listed),
+                native, crate::overlay::ingame::completed_boot_frame(of),
+            );
             if waiting == 0 {
-                let since = *empty_since.get_or_insert_with(Instant::now);
-                if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
-                    QUEUE.set_hold(false);
+                // Preserve startup's three-second quiet period. Later loading batches
+                // have no queue hold, but their full-screen finish still owns input.
+                if boot && !ready && !hold {
+                    crate::overlay::ingame::report_prewarm(PrewarmReport::active(made, of, loading_cache, PrewarmLook::Boot));
+                    continue;
+                }
+                if hold && ready && finish.empty.is_some_and(|(_, since)| now.duration_since(since) >= HOLD_EMPTY) {
+                    // Enqueues increment WAITING under this same lock.
+                    {
+                        let _queue = QUEUE.lock();
+                        if WAITING.load(Ordering::Relaxed) != 0 || FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from) != made {
+                            continue;
+                        }
+                        HOLD.store(false, Ordering::Release);
+                    }
                     crate::drivercache::gameplay_entered();
                     lower_all_workers_below_normal();
                     tracing::info!(
@@ -1818,8 +1929,6 @@ fn progress() {
                     }
                     continue;
                 }
-            } else {
-                empty_since = None;
             }
             if hold || waiting > 0 {
                 if loading_cache {
@@ -1840,13 +1949,16 @@ fn progress() {
             }
             let loading_screen = !bench && crate::overlay::ingame::on_loading_screen();
             let look = prewarm_look(hold, waiting, of, loading_screen, show_compile_banner_in_gameplay());
-            let native = !bench && crate::overlay::ingame::draws_prewarm();
             let legacy = match look {
                 Some(look) if native => {
                     // While the startup list is still being queued, `made + waiting`
                     // is near `made` and reads as almost done: report the total as
                     // unknown (the screen pulses) until every listed pipeline is queued.
-                    let shown_of = if hold && !LISTED_QUEUED.load(Ordering::Relaxed) { 0 } else { of };
+                    // Reserve the last two seconds of the quiet period for the cats.
+                    let settling = hold && waiting == 0 && finish.empty.is_some_and(|(_, since)| {
+                        now.duration_since(since) < HOLD_EMPTY - FINISH_DISPLAY
+                    });
+                    let shown_of = if hold && !listed { 0 } else if settling { of + 1 } else { of };
                     crate::overlay::ingame::report_prewarm(PrewarmReport::active(made, shown_of, loading_cache, look));
                     false
                 }
@@ -2363,7 +2475,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
-            p.make();
+            make_caught(p, || p.make());
         }
         return;
     }
@@ -2531,7 +2643,7 @@ fn active_workers(pool: usize, steady: usize, play_cap: usize, presented: u64, h
 /// `LARP_WORKER_STACK_MB=<n>` sets it (`0`: the default); unset, 64 MiB
 /// under Wine, the default elsewhere. Reserved, not committed: it costs
 /// address space, not memory.
-fn worker_stack() -> Option<usize> {
+pub(super) fn worker_stack() -> Option<usize> {
     let mb = std::env::var("LARP_WORKER_STACK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
     match mb {
         Some(0) => None,
@@ -2918,11 +3030,15 @@ fn workers() -> bool {
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         if speculative {
-                            hydration.as_mut().expect("idle pass owns the claim").make(&p);
+                            make_caught(&p, || {
+                                hydration.as_mut().expect("idle pass owns the claim").make(&p);
+                            });
                         } else {
-                            let _making = Making::new(&p.maker, worker_id(i));
-                            let _blob = BlobBackground::enter(i, &p, requested);
-                            p.make();
+                            make_caught(&p, || {
+                                let _making = Making::new(&p.maker, worker_id(i));
+                                let _blob = BlobBackground::enter(i, &p, requested);
+                                p.make();
+                            });
                         }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         raised = after_made(lock, mark, raised);
@@ -4176,6 +4292,7 @@ mod tests {
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
             rr_strip: OnceLock::new(),
+            rr_raw: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
     }
@@ -4415,6 +4532,7 @@ mod tests {
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
             rr_strip: OnceLock::new(),
+            rr_raw: OnceLock::new(),
         });
         let pair = |vertex: Arc<Shader>, pixel: Arc<Shader>| Arc::new(Pending::new(vec![vertex, pixel], None));
         let asked = pair(shader("vertex", "asked"), shader("pixel", "asked"));
@@ -4461,6 +4579,7 @@ mod tests {
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
                 rr_strip: OnceLock::new(),
+                rr_raw: OnceLock::new(),
             })
         };
         let drawn_with = |vertex: Arc<Shader>, pixel: Arc<Shader>| {
@@ -4510,6 +4629,7 @@ mod tests {
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
             rr_strip: OnceLock::new(),
+            rr_raw: OnceLock::new(),
         })
     }
 
@@ -4999,6 +5119,9 @@ mod tests {
         assert!(keep_lasting_pipelines(None, || Some(32_769)));
         assert!(keep_lasting_pipelines(Some("1"), || panic!("explicit on skips RAM detection")));
         assert!(!keep_lasting_pipelines(Some("0"), || panic!("explicit off skips RAM detection")));
+        assert!(keep_lasting_pipelines_with_low_memory(None, Some("0"), || Some(16_384)));
+        assert!(!keep_lasting_pipelines_with_low_memory(None, Some("1"), || Some(65_536)));
+        assert!(!keep_lasting_pipelines_with_low_memory(None, None, || Some(16_384)));
     }
 
     #[test]
@@ -5498,5 +5621,24 @@ mod leave_out_tests {
             );
             assert!(super::parse_amd_leave_out(Some(bad), true, false).is_empty());
         }
+    }
+
+    #[test]
+    fn make_caught_marks_panicking_pipeline_done_and_clears_maker() {
+        use super::{Ordering, Pending, make_caught};
+        let ok = Pending::new(Vec::new(), None);
+        ok.maker.store(5, Ordering::Release);
+        let mut ran = false;
+        make_caught(&ok, || ran = true);
+        assert!(ran);
+        assert!(!ok.is_done(), "non-panicking work owns its own completion");
+        assert_eq!(ok.maker.load(Ordering::Acquire), 5);
+
+        let panicked = Pending::new(Vec::new(), None);
+        panicked.maker.store(9, Ordering::Release);
+        make_caught(&panicked, || panic!("simulated compile worker panic"));
+        assert!(panicked.is_done(), "panicking worker must mark pipeline done so waiters wake");
+        assert!(matches!(panicked.made.get(), Some(None)), "failed pipeline must record None");
+        assert_eq!(panicked.maker.load(Ordering::Acquire), 0, "maker id must clear on panic");
     }
 }

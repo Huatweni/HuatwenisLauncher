@@ -50,9 +50,9 @@ use rows::{Kind, ROWS, Section};
 /// The built-in quality presets (Low End PC, Series S, Series X, PS5 Pro); user presets live in
 /// `gui/presets.rs`.
 pub(crate) const PRESETS: [(&str, &str, &str); 4] = larp_settings::presets::BUILTINS;
-/// The main tabs along the top, and the page each one opens.
-const MAIN_TABS: [&str; 4] = ["HOME", "SETTINGS", "MODS", "SYSTEM"];
-const PAGES: [Page; 4] = [Page::Home, Page::Graphics, Page::Mods, Page::System];
+/// The main tabs down the left side, and the page each one opens.
+const MAIN_TABS: [&str; 5] = ["HOME", "SETTINGS", "MODS", "SAVES", "SYSTEM"];
+const PAGES: [Page; 5] = [Page::Home, Page::Graphics, Page::Mods, Page::Saves, Page::System];
 /// SETTINGS' sub tabs.
 const SETTINGS_TABS: [&str; 7] = ["Graphics", "Display", "HDR", "Controls", "Audio", "Tools", "UI"];
 const SETTINGS_PAGES: [Page; 7] = [
@@ -128,7 +128,6 @@ const CACHE_CLEAR: u32 = 69;
 const LOGS: u32 = 70;
 const LMB_FILE: u32 = 71;
 const OVERRIDES: u32 = 72;
-const SAVES: u32 = 73;
 const HISTORY: u32 = 74;
 const OVERLAY_PAGE: u32 = 75;
 const SAVE_BACKUP: u32 = 76;
@@ -182,7 +181,7 @@ pub(crate) enum Page {
     Crash,
 }
 impl Page {
-    /// The main tab (HOME, SETTINGS, MODS, SYSTEM) a page belongs to.
+    /// The main tab (HOME, SETTINGS, MODS, SAVES, SYSTEM) a page belongs to.
     fn tab(self) -> Option<usize> {
         match self {
             Page::Home => Some(0),
@@ -194,12 +193,12 @@ impl Page {
             | Page::Audio
             | Page::Tools
             | Page::Shader
-            | Page::Saves
             | Page::Snapshots
             | Page::Overlay
             | Page::Performance => Some(1),
             Page::Mods => Some(2),
-            Page::System => Some(3),
+            Page::Saves => Some(3),
+            Page::System => Some(4),
             _ => None,
         }
     }
@@ -211,7 +210,7 @@ impl Page {
             Page::Hdr => Some(2),
             Page::Controls | Page::Hotkeys => Some(3),
             Page::Audio => Some(4),
-            Page::Tools | Page::Shader | Page::Saves | Page::Snapshots | Page::Performance => Some(5),
+            Page::Tools | Page::Shader | Page::Snapshots | Page::Performance => Some(5),
             Page::Overlay => Some(6),
             _ => None,
         }
@@ -380,6 +379,8 @@ pub struct AppState {
     backups: Vec<PathBuf>,
     last_report: Option<PathBuf>,
     developer_mode: Option<bool>,
+    /// The optional Beer RR engine is installed.
+    beer: bool,
     undo: Option<String>,
     message: String,
     until: f64,
@@ -526,6 +527,7 @@ impl AppState {
             } else {
                 std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
             },
+            beer: root.join(discover::BEER_RR).is_file(),
             root,
             art,
             smoke,
@@ -992,6 +994,7 @@ impl AppState {
     }
     pub(crate) fn activated(&mut self) {
         self.refresh_developer_mode();
+        self.beer = self.root.join(discover::BEER_RR).is_file();
         self.check_external();
     }
     pub fn check_external(&mut self) {
@@ -1060,6 +1063,9 @@ impl AppState {
         let key = ROWS[i].key;
         if key == "ui_theme" {
             return false;
+        }
+        if key == "rr_raw" {
+            return self.beer && self.hw.is_rtx();
         }
         if key == "rr_mode" && self.cfg.graphics.upscaler != "dlss-rr" {
             return false;
@@ -1296,7 +1302,7 @@ impl AppState {
                 self.first_row()
             }
             Page::Mods => NAV + 2,
-            Page::System => NAV + 3,
+            Page::System => NAV + 4,
             Page::Tools => SHADERS,
             Page::Shader => CACHE_PICK,
             Page::Saves => SAVE_BACKUP,
@@ -1307,6 +1313,9 @@ impl AppState {
             Page::Hotkeys => hotkeys::HK_GROUP,
             Page::Changelog => changelog::CHANGELOG,
         };
+        if page == Page::Saves {
+            self.refresh_saves();
+        }
         if page == Page::Hotkeys {
             self.hk.selected = None;
             self.hk.info = None;
@@ -1778,7 +1787,7 @@ impl AppState {
             10000..=19999 => return self.presets_click(id, dir, fraction),
             20000..=29999 => return self.system_click(id, dir, fraction),
             30000..=39999 => return self.mods_click(id, dir, fraction),
-            NAV..=23 => self.goto(PAGES[(id - NAV) as usize]),
+            NAV..=24 => self.goto(PAGES[(id - NAV) as usize]),
             SUB_NAV..=33 => {
                 let i = (id - SUB_NAV) as usize;
                 match self.page.tab() {
@@ -1850,7 +1859,7 @@ impl AppState {
             BACK if self.page == Setup(1) && !self.cfg.meta.setup_done => return Ok(Action::Quit),
             BACK => self.goto(match self.page {
                 Setup(n) if n > 1 => Setup(n - 1),
-                Shader | Saves | Snapshots | Performance => Tools,
+                Shader | Snapshots | Performance => Tools,
                 Controls => Hotkeys,
                 _ => Home,
             }),
@@ -1987,10 +1996,6 @@ impl AppState {
                 return self.crash_fix(fix);
             }
             SHADERS => self.goto(Shader),
-            SAVES => {
-                self.refresh_saves();
-                self.goto(Saves)
-            }
             HISTORY => {
                 self.snapshots = store::list_snapshots(&root)?;
                 self.goto(Snapshots)

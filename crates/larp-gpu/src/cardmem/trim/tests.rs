@@ -85,9 +85,10 @@ impl Sources for FakeSources {
         gone
     }
 
-    fn release_empty_heaps(&mut self, tier: Tier, _freed_bytes: u64) {
+    fn release_empty_heaps(&mut self, tier: Tier, _freed_bytes: u64) -> u64 {
         self.release_heap_calls += 1;
         self.last_release_tier = Some(tier);
+        0
     }
 }
 
@@ -1040,15 +1041,18 @@ mod hw_d3d12_tests {
                 }
                 gone
             }
-            fn release_empty_heaps(&mut self, tier: Tier, _freed_bytes: u64) {
+            fn release_empty_heaps(&mut self, tier: Tier, _freed_bytes: u64) -> u64 {
+                let mut reclaimed = 0u64;
                 if tier >= Tier::Warm {
                     for s in &mut self.slabs {
                         if s.resource.is_none() && s.heap.is_some() {
                             drop(s.heap.take());
                             self.released_heaps += 1;
+                            reclaimed = reclaimed.saturating_add(s.bytes);
                         }
                     }
                 }
+                reclaimed
             }
         }
 

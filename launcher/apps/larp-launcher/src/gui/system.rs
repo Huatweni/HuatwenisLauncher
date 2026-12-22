@@ -197,7 +197,7 @@ impl AppState {
             Tone::Secondary,
         );
         for i in 0..self.system.rows.len() {
-            let y = a.y + 64. + i as f32 * 85.;
+            let y = a.y + 58. + i as f32 * 78.;
             let r = &self.system.rows[i];
             let (name, ok, detail) = (r.name, r.ok, r.detail);
             self.card(p, Rect::new(a.x, y, a.w, 66.), false);
@@ -221,7 +221,7 @@ impl AppState {
                 );
             }
         }
-        self.text(p,"Visual C++ comes from Microsoft. For bundled DLLs, download Setup and choose the current install folder.",a.x,a.bottom()-43.,Size::Small,Ink::Dim);
+        self.text(p,"Visual C++ comes from Microsoft. For bundled DLLs, download Setup and choose the current install folder.",a.x,a.bottom()-34.,Size::Small,Ink::Dim);
     }
     fn logs_page(&mut self, p: &mut Painter, a: Rect) {
         self.heading(p, a.x, a.y + 31., "Play sessions");

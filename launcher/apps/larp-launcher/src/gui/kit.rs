@@ -63,11 +63,11 @@ pub(crate) enum Check {
 
 pub(crate) fn tok(size: Size) -> TypeToken {
     let (size, semibold) = match size {
-        Size::Display => (34., true),
-        Size::Title => (26., true),
-        Size::H => (18., true),
-        Size::Body => (15., false),
-        Size::Small => (12.5, false),
+        Size::Display => (32., true),
+        Size::Title => (23., true),
+        Size::H => (17., true),
+        Size::Body => (14.5, false),
+        Size::Small => (12., false),
     };
     TypeToken {
         size,
@@ -107,22 +107,9 @@ pub(crate) fn clip_text(p: &mut Painter, s: &str, w: f32, token: TypeToken) -> S
     t
 }
 
-/// A parallelogram leaning right ("/" edges). `under` is the colour behind it: the cut
-/// corners are painted with it, so it must match what is drawn there.
-pub(crate) fn slant(p: &mut Painter, r: Rect, color: Rgba, under: Rgba) {
-    p.rect(r, color, 0.);
-    cut(p, r, under);
-}
-/// Cut a rectangle's top-left and bottom-right corners into slants, painting `under`.
-pub(crate) fn cut(p: &mut Painter, r: Rect, under: Rgba) {
-    let k = (r.h * SLANT).round();
-    // Top-left corner: the inner half of a down-pointing triangle centred on the left edge.
-    p.shape(Rect::new(r.x - k, r.y, 2. * k, r.h), Shape::TriangleDown, under);
-    // Bottom-right corner: the inner half of an up-pointing triangle on the right edge.
-    p.shape(Rect::new(r.right() - k, r.y, 2. * k, r.h), Shape::TriangleUp, under);
-    // The triangles' tips leave the rectangle's soft edge showing at the two kept corners.
-    p.rect(Rect::new(r.x - 2., r.bottom() - 5., 2., 6.), under, 0.);
-    p.rect(Rect::new(r.right(), r.y - 1., 2., 6.), under, 0.);
+/// The lean of a slanted shape `h` tall.
+pub(crate) fn lean(h: f32) -> f32 {
+    (h * SLANT).round()
 }
 /// The fine diagonal hatch that gives buttons their texture, parallel to the slanted edges.
 /// `from` is where (0..1 across the width) the hatch starts; it fades in towards the right.
@@ -138,17 +125,16 @@ pub(crate) fn hatch(p: &mut Painter, r: Rect, color: Rgba, from: f32, strength: 
         x += pitch;
     }
 }
-fn sheen(p: &mut Painter, r: Rect, a: f32) {
-    p.gradient(
-        Rect::new(r.x, r.y, r.w, r.h * 0.55),
-        [
-            Rgba::hex(0xffffff).alpha(a),
-            Rgba::hex(0xffffff).alpha(a * 0.35),
-            Rgba::hex(0xffffff).alpha(0.),
-        ],
-        90.,
-        0.,
-    );
+/// The solid light fill of a primary action: shaded towards its foot, hatched, and glowing by
+/// `glow` (0..1). Only tokens with changed opacity are used, so every theme recolours it.
+pub(crate) fn primary_fill(p: &mut Painter, r: Rect, glow: f32) {
+    let k = lean(r.h);
+    if glow > 0.01 {
+        p.slant_glow(r, k, r.h * 0.62, TEXT.alpha(0.20 * glow));
+        p.slant_glow(r, k, r.h * 0.24, TEXT.alpha(0.42 * glow));
+    }
+    p.slant(r, k, TEXT);
+    p.slant_shaded(r, k, ON_ACCENT.alpha(0.), ON_ACCENT.alpha(0.16 - 0.10 * glow));
 }
 
 impl AppState {
@@ -173,7 +159,7 @@ impl AppState {
     pub(crate) fn heading(&mut self, p: &mut Painter, x: f32, y: f32, s: &str) {
         p.text(s, x, y, tok(Size::Title), TEXT, false);
     }
-    /// A slanted, textured button over `under` (BG unless it sits on a card).
+    /// A slanted, textured button.
     pub(crate) fn btn(&mut self, p: &mut Painter, id: u32, r: Rect, label: &str, tone: Tone) {
         self.btn_on(p, id, r, label, tone, BG)
     }
@@ -184,52 +170,48 @@ impl AppState {
         r: Rect,
         label: &str,
         tone: Tone,
-        under: Rgba,
+        _under: Rgba,
     ) {
         let h = self.hover_t(id);
-        let r = if self.pressed(id) { r.inset(1., 1.) } else { r };
+        let k = lean(r.h);
         let text = match tone {
             Tone::Primary => {
-                p.rect(r, TEXT, 0.);
-                p.rect(r, ACCENT.alpha(0.14 * h), 0.);
+                primary_fill(p, r, h);
                 ON_ACCENT
             }
             Tone::Secondary => {
-                p.rect(r, SURFACE_HI, 0.);
-                p.rect(r, TEXT.alpha(0.05 + 0.08 * h), 0.);
+                p.slant(r, k, SURFACE_HI);
+                p.slant_shaded(r, k, TEXT.alpha(0.055 + 0.08 * h), TEXT.alpha(0.01 + 0.06 * h));
                 TEXT
             }
             Tone::Ghost => {
-                p.rect(r, LINE, 0.);
-                p.rect(r, TEXT.alpha(0.25 * h), 0.);
+                p.slant(r, k, TEXT.alpha(0.02 + 0.06 * h));
+                p.slant_frame(r, k, 1.5, LINE);
+                p.slant_frame(r, k, 1.5, TEXT.alpha(0.35 * h));
                 TEXT
             }
             Tone::Danger => {
-                p.rect(r, BAD.alpha(0.20 + 0.12 * h), 0.);
+                p.slant(r, k, BAD.alpha(0.20 + 0.12 * h));
                 BAD
             }
         };
-        if tone == Tone::Ghost {
-            // The inner fill, cut with the outline colour, leaves a slanted 1.5 px outline.
-            let inner = r.inset(1.5, 1.5);
-            p.rect(inner, under, 0.);
-            p.rect(inner, TEXT.alpha(0.04 * h), 0.);
-            cut(p, inner, LINE);
-        } else {
-            sheen(p, r, if tone == Tone::Primary { 0.16 } else { 0.07 });
-            let hatch_c = if tone == Tone::Primary { ON_ACCENT } else { TEXT };
-            if r.w >= 90. {
-                hatch(p, r, hatch_c, 0.62, 0.10 + 0.06 * h);
-            }
+        if tone != Tone::Ghost && r.w >= 90. {
+            let c = if tone == Tone::Primary { ON_ACCENT } else { TEXT };
+            let a = if tone == Tone::Primary { 0.10 } else { 0.05 };
+            hatch(p, r, c, 0.62, a + 0.05 * h);
         }
-        cut(p, r, under);
+        if self.pressed(id) {
+            p.slant(r, k, BG.alpha(0.18));
+        }
         let size = (r.h * 0.36).clamp(13., 24.);
         let token = bold(size);
+        p.heavy = tone == Tone::Primary;
         let t = clip_text(p, label, r.w - r.h * 0.9, token);
         p.text_center(&t, r.x + r.w * 0.5, r.y + r.h * 0.5 + size * 0.36, token, text);
+        p.heavy = false;
         if id != 0 {
             p.hit(id, Part::Button, r);
-            self.ring(p, id, r);
+            self.slant_ring(p, id, r);
         }
     }
     /// A plain rounded button for dense rows (menus, list actions).
@@ -253,6 +235,14 @@ impl AppState {
             return;
         }
         p.border(r.inset(-3., -3.), ACCENT, 2., 8., Some((ACCENT.alpha(0.22), 6.)));
+    }
+    /// The focus ring of a slanted button, following its edges.
+    pub(crate) fn slant_ring(&mut self, p: &mut Painter, id: u32, r: Rect) {
+        if self.mode == InputMode::Pointer || !self.highlighted(id) {
+            return;
+        }
+        let o = r.inset(-5., -4.);
+        p.slant_frame(o, lean(o.h), 2., ACCENT);
     }
     /// An on/off switch, 46 x 24.
     pub(crate) fn switch(&mut self, p: &mut Painter, id: u32, x: f32, y: f32, on: bool) {
@@ -415,7 +405,7 @@ impl AppState {
         let w = anchor.w.max(220.);
         let h = items.len() as f32 * row + 12.;
         let open = self.kspring(base_id, 6, 1., SPRING_TOAST).clamp(0., 1.);
-        let below = anchor.bottom() + 6. + h < 870.;
+        let below = anchor.bottom() + 6. + h < super::paint::CANVAS_H - 10.;
         let y = if below { anchor.bottom() + 6. } else { anchor.y - 6. - h };
         let drift = (1. - open) * if below { -8. } else { 8. };
         let r = Rect::new(anchor.x, y + drift, w, h);

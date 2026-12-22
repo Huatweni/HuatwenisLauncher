@@ -263,6 +263,8 @@ fn exhaustive_every_tab_every_row_every_choice_persists_through_lmb_toml() -> Re
         gpu: hw.clone(),
         ..Default::default()
     };
+    fs::create_dir_all(dir.path().join("bin"))?;
+    fs::write(dir.path().join(discover::BEER_RR), b"non-executable fixture")?;
     let mut a = configured_app(dir.path(), &hw)?;
     frame(&mut a)?;
     visit(&mut a, NAV, Page::Home)?;
@@ -316,9 +318,10 @@ fn exhaustive_every_tab_every_row_every_choice_persists_through_lmb_toml() -> Re
             click(&mut a, CACHE_RESET)?;
             assert!(assert_saved(&mut a)?.meta.cache_dir.is_empty());
             visit(&mut a, BACK, Page::Tools)?;
-            visit(&mut a, SAVES, Page::Saves)?;
+            visit(&mut a, NAV + 3, Page::Saves)?;
             assert_eq!(click(&mut a, SAVE_PICK)?, Action::PickSave);
-            visit(&mut a, BACK, Page::Tools)?;
+            visit(&mut a, NAV + 1, Page::Graphics)?;
+            visit(&mut a, SUB_NAV + 5, Page::Tools)?;
             visit(&mut a, HISTORY, Page::Snapshots)?;
             visit(&mut a, BACK, Page::Tools)?;
         }
@@ -342,8 +345,8 @@ fn exhaustive_every_tab_every_row_every_choice_persists_through_lmb_toml() -> Re
                     };
                     enable_conditional_rows(&mut a, i, wanted, &host)?;
                 }
-                "frame_pacing" | "frame_rate" | "vsync" => {
-                    // Pacing edits can change the other two display settings.
+                "rr_raw" | "frame_pacing" | "frame_rate" | "vsync" => {
+                    // Beer RR and pacing edits can change other settings.
                     choices += exercise_rows(&mut a, &[i], &host)?;
                 }
                 _ => independent.push(i),

@@ -470,6 +470,11 @@ fn clamp_ultra_setting(
 }
 
 fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
+    if key == "reflection_quality" && crate::rrtitle::armed() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| println!("settings       reflection_quality held at Ultra: raw reflections run only at that level"));
+        return Some(3.0);
+    }
     static SUN_FREE: OnceLock<bool> = OnceLock::new();
     static SUN_SHADOWS_CLAMP: OnceLock<bool> = OnceLock::new();
     static SOFT_SHADOWS_CLAMP: OnceLock<bool> = OnceLock::new();
@@ -1603,6 +1608,7 @@ fn alt_enter_switched(borderless: bool) {
 /// The title's settings manager is hooked: its apply always, its update's
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
+    HOOKED.store(true, Ordering::Relaxed);
     LIVE.store(live, Ordering::Relaxed);
     if let Some(s) = state().as_mut() {
         s.manager = Some(manager);
@@ -2026,6 +2032,7 @@ pub unsafe fn updating(manager: usize) {
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
     lod_scale_once();
+    crate::rrtitle::probe();
     crate::rtultra::frame();
     #[cfg(feature = "diagnostics")]
     count::asked();
@@ -2538,70 +2545,6 @@ mod tests {
         assert_eq!(f32::from_bits(global), 2.5);
     }
 
-    #[test]
-    fn skodar_frame_generator_applies_before_upscaler_and_texture_bias() {
-        use super::{Opt, apply_startup_with, file, ours, parse};
-        use larp_game::settings::When;
-
-        let parsed = file::File::parse("[picture]\nupscaler = dlss\ntexture_bias = auto\nframe_generator = skodar\n");
-        let mut opts: Vec<Opt> = SETTINGS
-            .iter()
-            .map(|def| Opt { def, wanted: None, running: None, launch_value: None, queued: None, title: None, env: None })
-            .collect();
-        for e in parsed.entries() {
-            let o = opts.iter_mut().find(|o| o.def.key == e.key).expect("known key");
-            o.wanted = parse(o.def, e.value).expect("valid value");
-        }
-
-        let mut seen = Vec::new();
-        let mut skodar_before_upscaler = None;
-        let mut skodar_before_texture_bias = None;
-        apply_startup_with(&mut opts, |target, value| {
-            seen.push((target, value));
-            if target == Target::Upscaler {
-                skodar_before_upscaler = Some(larp_gpu::dlssfg::skodar_asked());
-            }
-            if target == Target::TextureBias {
-                skodar_before_texture_bias = Some(larp_gpu::dlssfg::skodar_asked());
-            }
-            if matches!(
-                target,
-                Target::FrameGenerator | Target::Upscaler | Target::UpscalerScale | Target::TextureBias
-            ) {
-                ours(target, value);
-            }
-        });
-
-        let pos = |t: Target| seen.iter().position(|(x, _)| *x == t).expect("target applied");
-        assert!(pos(Target::FrameGenerator) < pos(Target::Upscaler));
-        assert!(pos(Target::FrameGenerator) < pos(Target::UpscalerScale));
-        assert!(pos(Target::FrameGenerator) < pos(Target::TextureBias));
-        assert!(pos(Target::NvapiCvv) < pos(Target::Upscaler));
-        assert_eq!(skodar_before_upscaler, Some(true));
-        assert_eq!(skodar_before_texture_bias, Some(true));
-        assert!(larp_gpu::dlssfg::skodar_asked());
-
-        // Restore global generator state so sibling tests are unaffected.
-        larp_gpu::dlssfg::ask_generator(None);
-        larp_gpu::dlss::ask_upscaler(None);
-        larp_gpu::sampler::set_upscaler_bias(-1.0);
-
-        // Verify F10 metadata: switching to or from skodar reports When::Start,
-        // while switching between live generators stays When::Now.
-        let fg_def = SETTINGS.iter().find(|s| s.key == "frame_generator").unwrap();
-        let dlss = parse(fg_def, "dlss").unwrap();
-        let fsr = parse(fg_def, "fsr").unwrap();
-        let skodar = parse(fg_def, "skodar").unwrap();
-        let mut opt = Opt { def: fg_def, wanted: dlss, running: dlss, launch_value: None, queued: None, title: None, env: None };
-        assert_eq!(opt.when(true), When::Now);
-        opt.wanted = fsr;
-        assert_eq!(opt.when(true), When::Now);
-        opt.wanted = skodar;
-        assert!(matches!(opt.when(true), When::Start(_)));
-        opt.running = skodar;
-        opt.wanted = dlss;
-        assert!(matches!(opt.when(true), When::Start(_)));
-    }
 
     #[test]
     fn only_a_generator_other_than_dlss_waits_for_the_restart_under_the_streamline_proxy() {
@@ -2836,3 +2779,25 @@ mod tests {
         assert_eq!(opts[3].wanted, parse(gamma, "2.2").unwrap(), "gamma 2.2 maps to choice 1.0, not 2.2");
     }
 }
+
+// The Ray Reconstruction raw-reflection path (`rrtitle`, from larp-more-better
+// v0.8.x) asks the settings layer these two things.
+
+/// The upscaler the saved menu settings ask for, if they name one.
+pub(crate) fn boot_upscaler() -> Option<u32> {
+    let state = state();
+    let opt = state.as_ref()?.opts.iter().find(|o| o.def.target == Target::Upscaler)?;
+    opt.written().map(|v| v as u32)
+}
+
+/// Whether the title's settings hook is in place.
+pub(crate) fn applied() -> bool {
+    HOOKED.load(Ordering::Relaxed)
+}
+
+/// Whether `LARP_RT_GI_ULTRA` opts in to Ultra GI.
+pub(crate) fn gi_ultra_requested() -> bool {
+    gi_ultra_allowed(std::env::var("LARP_RT_GI_ULTRA").ok().as_deref())
+}
+
+static HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

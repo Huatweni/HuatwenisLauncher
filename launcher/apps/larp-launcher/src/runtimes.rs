@@ -91,10 +91,16 @@ pub fn scan(root: &Path) -> Vec<Check> {
         SETUP,
         false,
     );
+    group(
+        "Intel XeSS (optional)",
+        &["xess/libxess.dll", "xess/libxess_fg.dll", "xess/libxell.dll"],
+        SETUP,
+        false,
+    );
     rows
 }
 pub fn plugins(root: &Path, gpu: &str, rows: &[Check]) -> Vec<(&'static str, bool)> {
-    let mut list: Vec<_> = rows.iter().skip(4).map(|r| (r.name, r.ok)).collect();
+    let mut list: Vec<_> = rows.iter().skip(4).take(2).map(|r| (r.name, r.ok)).collect();
     if ["RTX 20", "RTX 30", "TITAN RTX"]
         .iter()
         .any(|s| gpu.contains(s))
@@ -116,6 +122,18 @@ pub fn plugins(root: &Path, gpu: &str, rows: &[Check]) -> Vec<(&'static str, boo
     ));
     list
 }
+#[test]
+fn optional_xess_is_separate_from_required_plugins() {
+    let dir = tempfile::tempdir().unwrap();
+    let rows = scan(dir.path());
+    let intel = rows.iter().find(|r| r.name.starts_with("Intel")).unwrap();
+    assert!(!intel.ok);
+    assert_eq!(intel.detail, "xess/libxess.dll");
+    let plugins = plugins(dir.path(), "RTX 4090", &rows);
+    assert!(plugins.iter().any(|(name, _)| name.starts_with("DLSS")));
+    assert!(!plugins.iter().any(|(name, _)| name.starts_with("Intel")));
+}
+
 #[test]
 fn rejects_empty_dll() {
     let d = tempfile::tempdir().unwrap();

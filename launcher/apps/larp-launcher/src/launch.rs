@@ -67,7 +67,7 @@ pub fn ensure_idle(root: &Path) -> Result<()> {
         let n = p.name().to_string_lossy().to_ascii_lowercase();
         if matches!(
             n.as_str(),
-            "larp.exe" | "larp-znver5.exe" | "larp-alderlake.exe" | "larp"
+            "larp.exe" | "larp-znver5.exe" | "larp-alderlake.exe" | "larp-beer-rr.exe" | "larp"
         ) {
             // The read-only profile/cpu-variant queries use the same executable as the game.
             if p.cmd()
@@ -387,6 +387,55 @@ fn play_uses_verified_engine_capabilities_and_migrates_under_its_launch_lock() -
     Ok(())
 }
 
+#[test]
+fn beer_rr_engine_starts_only_when_wanted_possible_and_installed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::create_dir_all(root.join("bin"))?;
+    fs::write(root.join("bin/version.json"), r#"{"version":"v0.7.0"}"#)?;
+    fs::write(root.join("bin/larp.exe"), b"engine")?;
+    let hardware = |vendor, gpu: &str| discover::Hardware {
+        vendor: Some(vendor),
+        gpu: Some(gpu.into()),
+        ..Default::default()
+    };
+    let rtx = hardware(0x10de, "NVIDIA GeForce RTX 3080");
+    let started = |cfg: &LmbConfig, hw: &discover::Hardware| -> Result<bool> {
+        let mut r = discover::verify_for_launch_with_options(root, false)?;
+        let host = frontier::Host { gpu: hw.clone(), ..Default::default() };
+        let (mut vars, _) = frontier::v07_env(root, cfg, &host)?;
+        let normal = vars.clone();
+        choose_beer_rr(root, cfg, hw, &mut r, &mut vars)?;
+        let beer = r.exe.ends_with("larp-beer-rr.exe");
+        assert!(r.image.is_some());
+        if beer {
+            assert_eq!(r.hash, digest(b"beer"));
+            assert_eq!((&*vars["LARP_RR_RAW"], &*vars["LARP_RR_RAW_TITLE"]), ("1", "beer"));
+            assert_eq!(
+                Path::new(&vars["LARP_CACHE_DIR"]),
+                Path::new(&normal["LARP_CACHE_DIR"]).join("beer-rr")
+            );
+        } else {
+            assert_eq!(r.hash, digest(b"engine"));
+            assert_eq!(vars, normal);
+            assert!(!vars.contains_key("LARP_RR_RAW"));
+        }
+        Ok(beer)
+    };
+    let stock = LmbConfig::default();
+    let mut cfg = stock.clone();
+    cfg.graphics.set_beer_rr(true);
+    assert!(!started(&cfg, &rtx)?, "engine is not installed");
+    fs::write(root.join(discover::BEER_RR), b"beer")?;
+    assert!(started(&cfg, &rtx)?);
+    assert!(!started(&stock, &rtx)?);
+    assert!(!started(&cfg, &hardware(0x10de, "NVIDIA GeForce GTX 1660"))?);
+    assert!(!started(&cfg, &hardware(0x1002, "AMD Radeon RX 7900 XTX"))?);
+    cfg.graphics.rt_ultra = "off".into();
+    assert!(!started(&cfg, &rtx)?);
+    Ok(())
+}
+
 impl LaunchPlan {
     /// Engine exe, argv, engine variables and process environment (for the VIrage benchmark).
     pub(crate) fn benchmark_parts(&self) -> (&Path, &[String], &Map<String>, &Map<String>) {
@@ -396,6 +445,22 @@ impl LaunchPlan {
 
 pub fn preflight(root: &Path, hw: &discover::Hardware) -> Result<LaunchPlan> {
     prepare(root, None, false, || Ok(hw.clone()))
+}
+
+/// Swap in the Beer RR engine and its variables when it is wanted and can run here.
+/// On an error the normal engine stays in place.
+fn choose_beer_rr(
+    root: &Path,
+    cfg: &LmbConfig,
+    hw: &discover::Hardware,
+    r: &mut Release,
+    vars: &mut Map<String>,
+) -> Result<()> {
+    if frontier::beer_rr(root, cfg, hw) {
+        discover::use_beer_rr(root, r)?;
+        frontier::beer_rr_env(vars);
+    }
+    Ok(())
 }
 
 fn prepare(
@@ -459,13 +524,20 @@ fn prepare(
 
         let hw = hardware()?;
         let runtime_exes = preflight::runtime_exe_paths(root);
-        let _ = preflight::ensure_gpu_preference(&runtime_exes);
-        let _ = preflight::ensure_game_bar_registration(&runtime_exes);
+        // Tests launch from temporary folders; keep those out of the user's Windows settings.
+        if !cfg!(test) {
+            let _ = preflight::ensure_gpu_preference(&runtime_exes);
+            let _ = preflight::ensure_game_bar_registration(&runtime_exes);
+        }
         let _ = preflight::run_health_checks(root, &cfg, &hw, None);
 
         let host = frontier::Host::probe(root, cfg.effective_console() == "series-s", hw.clone());
-        let (vars, mut warnings) = frontier::v07_env(root, &cfg, &host)?;
+        let (mut vars, mut warnings) = frontier::v07_env(root, &cfg, &host)?;
         warnings.extend(mig.warnings);
+        // After an illegal instruction only the universal engine is safe to try.
+        if !force_v3 && let Err(err) = choose_beer_rr(root, &cfg, &hw, &mut r, &mut vars) {
+            warnings.push(format!("Beer RR engine not used: {err:#}"));
+        }
         crate::nvidia::check_v07(root, &cfg, &hw)?;
 
         let argv = args_v07(root, &title, &cfg)?;
@@ -897,6 +969,14 @@ fn play_inner(
     atomic(&root.join("logs/session.json"), &canonical(&session)?)?;
     if let Some(memory) = &memory {
         launcher_log(root, memory);
+    }
+    let id = vars.get("LARP_UI_THEME").map(String::as_str).unwrap_or_default();
+    if let Err(err) = crate::mods::prepare_menu(root, id) {
+        launcher_log(root, &format!("Menu preparation: {err:#}"));
+    }
+    let palette = larp_settings::theme::palette(id);
+    if !larp_settings::theme::is_builtin(palette.id) {
+        vars.insert("LARP_UI_PALETTE".into(), larp_settings::theme::to_theme_file(palette));
     }
     let play_log = crate::session_log::Session::start(root);
     let mut child = match spawn(root, &r.exe, &argv, &vars, &env, files) {

@@ -1,13 +1,13 @@
-//! The 2.0 window chrome: brand and main tabs along the top, the sub tabs and setting search
-//! under them, and the bottom bar (version menu, status, PLAY with its caret menu).
+//! The window chrome: logo and main tabs down the left side, the sub tabs and setting search
+//! along the top, and the bottom bar (version menu, status, PLAY with its caret menu).
 use super::kit::*;
 use super::*;
 
-pub(crate) const TOP_H: f32 = 72.;
-pub(crate) const SUB_H: f32 = 46.;
+pub(crate) const SIDEBAR_W: f32 = 176.;
+pub(crate) const SUB_H: f32 = 52.;
 /// Where page content starts and the bottom bar begins (canvas units).
-pub(crate) const CONTENT_TOP: f32 = TOP_H + SUB_H + 4.;
-pub(crate) const BOTTOM_TOP: f32 = 808.;
+pub(crate) const CONTENT_TOP: f32 = SUB_H + 4.;
+pub(crate) const BOTTOM_TOP: f32 = 742.;
 
 /// The area a page module paints into.
 pub(crate) fn content(x: f32) -> Rect {
@@ -31,57 +31,44 @@ impl AppState {
             Some(0) => presets::PRESETS_TABS,
             Some(1) => &SETTINGS_TABS,
             Some(2) => mods::MODS_TABS,
-            Some(3) => system::SYSTEM_TABS,
+            Some(3) => &["Save manager"],
+            Some(4) => system::SYSTEM_TABS,
             _ => &[],
         }
     }
     fn sub_selected(&self) -> Option<usize> {
         match self.page.tab() {
-            Some(0) => Some(0),
+            Some(0) | Some(3) => Some(0),
             Some(1) => self.page.settings_tab(),
-            Some(2) | Some(3) => Some(self.sub),
+            Some(2) | Some(4) => Some(self.sub),
             _ => None,
         }
     }
 
-    /// Brand, main tabs, sub tabs and search. `fw` is the full window width in canvas units.
-    pub(crate) fn top_bar(&mut self, p: &mut Painter, x: f32, fw: f32) {
-        p.rect(Rect::new(0., 0., fw, TOP_H + SUB_H), BG, 0.);
-        // Brand: a slanted white mark with an "H", then the name.
-        let mark = Rect::new(x + 48., 20., 40., 32.);
-        p.rect(mark, TEXT, 0.);
-        hatch(p, mark, ON_ACCENT, 0.55, 0.18);
-        cut(p, mark, BG);
-        p.text_center("H", mark.x + 20., mark.y + 24., bold(20.), ON_ACCENT);
-        p.text("HUATWENI", x + 100., 46., bold(25.), TEXT, false);
-        p.text("LAUNCHER", x + 101., 61., bold(10.5), TEXT_MUTE, false);
+    /// The logo and the main tabs, pinned to the left edge.
+    pub(crate) fn sidebar(&mut self, p: &mut Painter, fh: f32) {
+        p.rect(Rect::new(0., 0., SIDEBAR_W, fh), SURFACE, 0.);
+        p.rect(Rect::new(SIDEBAR_W - 1., 0., 1., fh), LINE, 0.);
+        p.logo(Rect::new(24., 18., SIDEBAR_W - 48., 98.), 1.);
 
         let live = !matches!(self.page, Page::Setup(_) | Page::Launching | Page::Crash);
         let current = self.page.tab();
-        let left = x + 270.;
-        let mut rects = [Rect::new(0., 0., 0., 0.); 4];
-        let mut at = left;
-        for (i, t) in MAIN_TABS.iter().enumerate() {
-            let w = p.measure(t, bold(21.), false) + 44.;
-            rects[i] = Rect::new(at, 16., w, 42.);
-            at += w + 6.;
+        let rect = |i: usize| Rect::new(14., 142. + i as f32 * 54., SIDEBAR_W - 28., 44.);
+        let k = lean(44.);
+        let slide = current.map(|c| self.spring(0x4700_0001, rect(c).y, rect(c).y, SPRING_SNAP));
+        if let Some(y) = slide {
+            let r = Rect::new(rect(0).x, y, rect(0).w, 44.);
+            primary_fill(p, r, 0.);
+            hatch(p, r, ON_ACCENT, 0.7, 0.12);
         }
-        if let Some(c) = current {
-            let r = rects[c];
-            let hx = self.spring(0x4700_0001, r.x, r.x, SPRING_SNAP);
-            let hw = self.spring(0x4700_0002, r.w, r.w, SPRING_SNAP);
-            let hr = Rect::new(hx, r.y, hw, r.h);
-            p.rect(hr, TEXT, 0.);
-            hatch(p, hr, ON_ACCENT, 0.7, 0.12);
-            cut(p, hr, BG);
-        }
-        let hl = current.map(|c| rects[c]);
         for (i, t) in MAIN_TABS.iter().enumerate() {
-            let r = rects[i];
+            let r = rect(i);
             let id = NAV + i as u32;
-            let on = current == Some(i)
-                && hl.is_some_and(|h| (self.spring(0x4700_0001, h.x, h.x, SPRING_SNAP) - r.x).abs() < r.w * 0.5);
+            let on = current == Some(i) && slide.is_some_and(|y| (y - r.y).abs() < r.h * 0.5);
             let h = if live { self.hover_t(id) } else { 0. };
+            if !on && h > 0.01 {
+                p.slant(r, k, TEXT.alpha(0.07 * h));
+            }
             let c = if on {
                 ON_ACCENT
             } else if h > 0.5 {
@@ -89,29 +76,35 @@ impl AppState {
             } else {
                 TEXT_DIM
             };
-            p.text_center(t, r.x + r.w * 0.5, r.y + 29., bold(21.), c);
+            p.heavy = on;
+            p.text(t, r.x + 24., r.y + 28., bold(16.), c, false);
+            p.heavy = false;
             if live {
                 p.hit(id, Part::Tab, r);
-                self.ring(p, id, r);
+                self.slant_ring(p, id, r);
             }
         }
-        // The graphics card, quietly, on the right.
+        // The graphics card, quietly, at the foot.
         if let Some(gpu) = self.hw.gpu.clone() {
             let gpu = gpu.replace("NVIDIA GeForce ", "").replace("AMD Radeon ", "Radeon ");
-            let vram = self
-                .hw
-                .dedicated_mib
-                .map(|m| format!(" · {:.0} GB", m as f64 / 1024.))
-                .unwrap_or_default();
-            let s = clip_text(p, &format!("{gpu}{vram}"), 260., tok(Size::Small));
-            p.text_right(&s, x + 1232., 44., tok(Size::Small), TEXT_MUTE, false);
+            let gpu = clip_text(p, &gpu, SIDEBAR_W - 44., tok(Size::Small));
+            p.text(&gpu, 24., BOTTOM_TOP - 36., tok(Size::Small), TEXT_DIM, false);
+            if let Some(m) = self.hw.dedicated_mib {
+                let vram = format!("{:.0} GB video memory", m as f64 / 1024.);
+                p.text(&vram, 24., BOTTOM_TOP - 18., tok(Size::Small), TEXT_MUTE, false);
+            }
         }
+    }
 
+    /// Sub tabs and search. `fw` is the full window width in canvas units.
+    pub(crate) fn top_bar(&mut self, p: &mut Painter, x: f32, fw: f32) {
+        p.rect(Rect::new(0., 0., fw, SUB_H), BG, 0.);
+        let live = !matches!(self.page, Page::Setup(_) | Page::Launching | Page::Crash);
         // Sub tabs with a sliding underline.
         let tabs = self.sub_tabs();
         let sel = self.sub_selected();
         let mut at = x + 48.;
-        let y = TOP_H;
+        let y = 5.;
         let mut srects = Vec::with_capacity(tabs.len());
         for t in tabs {
             let w = p.measure(t, bold(15.5), false);
@@ -135,9 +128,9 @@ impl AppState {
             let uw = self.spring(0x4700_0004, r.w - 8., r.w - 8., SPRING_SNAP);
             p.rect(Rect::new(ux, y + 39., uw, 2.), TEXT, 1.);
         }
-        p.rect(Rect::new(0., TOP_H + SUB_H, fw, 1.), LINE, 0.);
+        p.rect(Rect::new(0., SUB_H, fw, 1.), LINE, 0.);
         let back = match self.page {
-            Page::Shader | Page::Saves | Page::Snapshots | Page::Performance => Some("‹ Back to Tools"),
+            Page::Shader | Page::Snapshots | Page::Performance => Some("‹ Back to Tools"),
             Page::Controls => Some("‹ Keyboard & mouse"),
             Page::Changelog => Some("‹ Back"),
             _ => None,
@@ -214,11 +207,11 @@ impl AppState {
         p.rect(Rect::new(0., top, fw, 1.), LINE, 0.);
         let live = !matches!(self.page, Page::Setup(_));
 
-        // Version, bottom left.
-        let vr = Rect::new(x + 48., top + 14., 176., 50.);
+        // Version, bottom left, under the sidebar.
+        let vr = Rect::new(14., top + 11., SIDEBAR_W - 28., 50.);
         let h = self.hover_t(VERSION_BTN);
         p.rect(vr, SURFACE, 8.);
-        p.rect(vr, TEXT.alpha(0.04 + 0.05 * h), 8.);
+        p.rect(vr, TEXT.alpha(0.015 + 0.03 * h), 8.);
         let version = format!("v{}", env!("CARGO_PKG_VERSION"));
         p.text(&version, vr.x + 14., vr.y + 22., bold(15.), TEXT, true);
         let (line, ink) = if self.update.is_some() {
@@ -226,7 +219,7 @@ impl AppState {
         } else if self.update_job.is_some() || self.releases_job.is_some() {
             ("Checking…", TEXT_MUTE)
         } else {
-            ("Updates · changelog", TEXT_MUTE)
+            ("Updates & news", TEXT_MUTE)
         };
         p.text(line, vr.x + 14., vr.y + 40., tok(Size::Small), ink, false);
         p.shape(Rect::new(vr.right() - 22., vr.y + 21., 9., 6.), Shape::TriangleUp, TEXT_DIM);
@@ -236,7 +229,7 @@ impl AppState {
         }
 
         // Status in the middle.
-        let sx = vr.right() + 24.;
+        let sx = x + 48.;
         let (title, detail, tone) = self.status_line();
         p.text(&title, sx, top + 35., bold(16.), tone, false);
         let d = clip_text(p, &detail, 640., tok(Size::Small));
@@ -248,29 +241,46 @@ impl AppState {
         }
 
         // PLAY and its caret, bottom right.
-        let play = Rect::new(x + 1232. - 272., top + 12., 210., 56.);
-        let caret = Rect::new(x + 1232. - 56., top + 12., 56., 56.);
+        // Two slanted buttons of one shape: their facing edges lean alike, with a slit between.
+        let k = lean(54.);
+        let slit = 4.;
+        let caret = Rect::new(fw - 24. - 66., top + 9., 66., 54.);
+        let play = Rect::new(caret.x + k - slit - 214., top + 9., 214., 54.);
         let running = self.launch.is_some();
         let label = if running { "RUNNING" } else { "PLAY" };
         if live {
-            self.btn(p, PLAY, play, "", Tone::Primary);
-            let tw = p.measure(label, bold(25.), false);
-            let cx = play.x + play.w * 0.5 + 12.;
-            p.text(label, cx - tw * 0.5, play.y + 37., bold(25.), ON_ACCENT, false);
+            for (id, r) in [(PLAY, play), (PLAY_CARET, caret)] {
+                let h = self.hover_t(id);
+                let h = if id == PLAY_CARET && self.menu == Some(PLAY_CARET) { 1. } else { h };
+                primary_fill(p, r, h);
+                if self.down.is_some_and(|(d, _)| d == id) {
+                    p.slant(r, k, ON_ACCENT.alpha(0.14));
+                }
+            }
+            hatch(p, play, ON_ACCENT, 0.62, 0.12);
+            let token = bold(24.);
+            let tw = p.measure(label, token, false);
+            let cx = play.x + play.w * 0.5 + if running { 0. } else { 13. };
+            p.text(label, cx - tw * 0.5, play.y + 36., token, ON_ACCENT, false);
             if !running {
                 p.shape(
-                    Rect::new(cx - tw * 0.5 - 26., play.y + 19., 15., 18.),
+                    Rect::new(cx - tw * 0.5 - 27., play.y + 18.5, 15., 17.),
                     Shape::TriangleRight,
                     ON_ACCENT,
                 );
             }
-            self.btn(p, PLAY_CARET, caret, "", Tone::Secondary);
             let up = self.menu != Some(PLAY_CARET);
             p.shape(
-                Rect::new(caret.x + 22., caret.y + 25., 12., 7.),
+                Rect::new(caret.x + caret.w * 0.5 - 7., caret.y + 23., 14., 8.),
                 if up { Shape::TriangleUp } else { Shape::TriangleDown },
-                TEXT,
+                ON_ACCENT,
             );
+            // The hit areas meet in the middle of the slit.
+            let mid = caret.x + (k - slit) * 0.5;
+            p.hit(PLAY, Part::Button, Rect::new(play.x, play.y, mid - play.x, play.h));
+            p.hit(PLAY_CARET, Part::Button, Rect::new(mid, caret.y, caret.right() - mid, caret.h));
+            self.slant_ring(p, PLAY, play);
+            self.slant_ring(p, PLAY_CARET, caret);
         }
 
         // Menus go last so they sit on top.
@@ -295,7 +305,7 @@ impl AppState {
             return;
         }
         let found = self.found();
-        let anchor = Rect::new(x + 1232. - 380., TOP_H + 4., 380., 34.);
+        let anchor = Rect::new(x + 1232. - 380., 9., 380., 34.);
         if found.is_empty() {
             self.menu(p, FOUND, anchor, &["No matching setting"]);
             return;
@@ -333,7 +343,7 @@ impl AppState {
         if !res.is_empty() && res != "match_monitor" {
             parts.push(res);
         }
-        ("Ready to play".into(), parts.join(", "), TEXT)
+        ("Ready to explore Leonida".into(), parts.join(", "), TEXT)
     }
 
     // ---- Downgrade ----

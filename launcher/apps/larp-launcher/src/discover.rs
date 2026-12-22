@@ -603,6 +603,12 @@ impl Hardware {
             .is_some_and(|m| m.hdr_capable)
     }
 
+    /// An NVIDIA RTX card. An unknown card counts as no.
+    pub fn is_rtx(&self) -> bool {
+        self.vendor_name() == "nvidia"
+            && self.gpu.as_deref().is_some_and(|g| g.to_ascii_uppercase().contains("RTX"))
+    }
+
     pub fn vendor_name(&self) -> &'static str {
         gpu_vendor_name(self.vendor, self.gpu.as_deref())
     }
@@ -1425,6 +1431,20 @@ fn open_read_guard(path: &Path) -> Result<(fs::File, String)> {
     let mut h = Sha256::new();
     std::io::copy(&mut f, &mut h)?;
     Ok((f, format!("{:x}", h.finalize())))
+}
+
+/// The separate engine for Beer RR. Optional: an installation without it is complete.
+pub const BEER_RR: &str = "bin/larp-beer-rr.exe";
+
+/// Make `r` start the Beer RR engine, verified and held open like the normal one.
+pub(crate) fn use_beer_rr(root: &Path, r: &mut Release) -> Result<()> {
+    let path = inside(root, Path::new(BEER_RR))?;
+    let (image, hash) = open_read_guard(&path)?;
+    r.image = Some(image);
+    r.exe = path;
+    r.hash = hash;
+    r.cpu_variant = "beer-rr".into();
+    Ok(())
 }
 
 pub fn verify(root: &Path) -> Result<Release> {

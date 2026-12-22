@@ -83,6 +83,8 @@ static PREWARM_OF: AtomicU64 = AtomicU64::new(0);
 static PREWARM_FLAGS: AtomicU8 = AtomicU8::new(0);
 static PREWARM_LIVE: AtomicBool = AtomicBool::new(false);
 static PREWARM_MISSES: AtomicU64 = AtomicU64::new(0);
+static COMPLETE_BATCH: AtomicU64 = AtomicU64::new(0);
+static BOOT_RELEASE_MS: AtomicU64 = AtomicU64::new(0);
 static PREWARM_PRESENTED: AtomicU64 = AtomicU64::new(0);
 static LOADING_SCREEN: AtomicBool = AtomicBool::new(true);
 
@@ -165,6 +167,13 @@ pub(crate) fn prewarm_from(made: u64, of: u64, flags: u8) -> PrewarmReport {
 
 pub(crate) fn report_prewarm(report: PrewarmReport) {
     let flags = prewarm_flags(report);
+    if report.look != Some(PrewarmLook::Boot) || report.of == 0 || report.made < report.of {
+        COMPLETE_BATCH.store(0, Release);
+    }
+    if boot_compile_active() && report.look != Some(PrewarmLook::Boot) {
+        // Same clock as GetMessageTime. Discard window events queued before release.
+        BOOT_RELEASE_MS.store(unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }, Release);
+    }
     PREWARM_MADE.store(report.made, Relaxed);
     PREWARM_OF.store(report.of, Relaxed);
     if PREWARM_FLAGS.swap(flags, Release) & PREWARM_ACTIVE == 0 && flags & PREWARM_ACTIVE != 0 {
@@ -184,6 +193,14 @@ fn reported_prewarm() -> PrewarmReport {
 pub fn boot_compile_active() -> bool {
     let flags = PREWARM_FLAGS.load(Acquire);
     flags & PREWARM_ACTIVE != 0 && flags & PREWARM_BANNER == 0
+}
+
+pub fn boot_release_ms() -> u64 {
+    BOOT_RELEASE_MS.load(Acquire)
+}
+
+pub(crate) fn completed_boot_frame(of: u64) -> bool {
+    of != 0 && COMPLETE_BATCH.load(Acquire) == of
 }
 
 fn prewarm_pending() -> bool {
@@ -497,11 +514,7 @@ pub(crate) fn plain_presented(streamline: bool, xefg: bool) {
         crate::xefg::after_present();
         crate::xefg::shown_each()
     } else {
-        crate::skodar::presented();
-        if crate::dlssfg::running() != Some(Generator::Skodar) {
-            return frame_presented();
-        }
-        crate::skodar::shown_each()
+        return frame_presented();
     };
     frame_presented_with(shown);
 }
@@ -540,6 +553,7 @@ pub(crate) struct Pending {
     stamp: Stamp,
     drawn_mask: u32,
     prewarm: bool,
+    complete_batch: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -689,6 +703,9 @@ pub(crate) fn finish(host: &Host, pending: Option<Pending>, sent: Sent) {
             if pending.prewarm {
                 PREWARM_MISSES.store(0, Relaxed);
                 PREWARM_PRESENTED.fetch_add(1, Relaxed);
+                if pending.complete_batch != 0 {
+                    COMPLETE_BATCH.store(pending.complete_batch, Release);
+                }
             }
         }
         Ok(false) => {}
@@ -807,8 +824,6 @@ fn generation_status(source: Generation) -> (FgHealth, u8, &'static str) {
         Streamline { asked, .. } if asked > 0 => paused(asked, "DLSS"),
         Xe { shown, .. } if shown > 1 => active(shown, "XeSS"),
         Xe { on: true, .. } => paused(1, "XeSS"),
-        Skodar { shown, .. } if shown > 1 => active(shown, Generator::Skodar.name()),
-        Skodar { asked, .. } if asked > 0 => paused(asked, Generator::Skodar.name()),
         Host(Generator::Dlss, each) if each > 0 => active(each.saturating_add(1), "NGX"),
         Host(g, each) if each > 0 => active(each.saturating_add(1), g.name()),
         _ => (FgHealth::Off, 1, ""),
@@ -889,8 +904,19 @@ impl Ingame {
             supports_srv: false,
         };
         let prewarm = self.shell.prewarm_visible();
+        let report = self.shell.prewarm_report();
+        let complete_batch = if prewarm && report.look == Some(PrewarmLook::Boot)
+            && report.of > 0 && report.made >= report.of
+            && self.shell.view().prewarm.is_some_and(|v| {
+                v.look == PrewarmLook::Boot && v.of == report.of && v.fill >= 1.0 && v.level >= 1.0
+            })
+        {
+            report.of
+        } else {
+            0
+        };
         let recorded = d.renderer.record_into_target(&d.gpu, list, packet, &external, completed)?;
-        Ok(recorded.stamp.map(|stamp| Pending { stamp, drawn_mask: recorded.drawn_mask, prewarm }))
+        Ok(recorded.stamp.map(|stamp| Pending { stamp, drawn_mask: recorded.drawn_mask, prewarm, complete_batch }))
     }
 
     fn ready(&mut self, host: &Host, target: Target, mode: OutputMode) -> Result<(), Fault> {
@@ -992,10 +1018,6 @@ impl Ingame {
             Generation::Xe { shown: crate::xefg::shown_each(), on: crate::xefg::on() }
         } else {
             match crate::dlssfg::running() {
-                Some(Generator::Skodar) => Generation::Skodar {
-                    shown: crate::skodar::shown_each(),
-                    asked: crate::dlssfg::asked_count(),
-                },
                 Some(g) => Generation::Host(g, crate::dlssfg::generated_each()),
                 None => Generation::Off,
             }
@@ -1199,3 +1221,9 @@ pub fn format_specs_strip(
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// Pipeline prewarm progress for the remote test harness: whether the screen
+/// still owes a look. Counts live with the in-game screen, not here.
+pub(crate) fn prewarm_counts() -> (bool, u32, u32) {
+    (prewarm_pending(), 0, 0)
+}

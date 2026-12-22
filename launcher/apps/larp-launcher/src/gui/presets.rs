@@ -193,7 +193,8 @@ impl AppState {
 
         // Built-in presets: a 2 x 2 grid.
         self.heading(p, a.x, a.y + 40., "Quality presets");
-        self.text(p, &format!("Applied: {applied}"), a.x + 240., a.y + 38., Size::Small, Ink::Dim);
+        let after = p.measure("Quality presets", super::kit::tok(Size::Title), false) + 20.;
+        self.text(p, &format!("Applied: {applied}"), a.x + after, a.y + 39., Size::Small, Ink::Dim);
         let cw = (left_w - 16.) / 2.;
         let ch = 100.;
         for (i, (_, name, desc)) in BUILTINS.iter().enumerate() {
@@ -281,8 +282,8 @@ impl AppState {
         let sv = Rect::new(rx, a.y + 268., rw, a.h - 268.);
         self.card(p, sv, false);
         self.heading(p, sv.x + 20., sv.y + 34., "Save your settings");
-        self.text(p, "Stores the current graphics, display and engine switches.", sv.x + 20., sv.y + 50., Size::Small, Ink::Dim);
-        let field = Rect::new(sv.x + 20., sv.y + 70., rw - 40., 44.);
+        self.text(p, "Stores the current graphics, display and engine switches.", sv.x + 20., sv.y + 56., Size::Small, Ink::Dim);
+        let field = Rect::new(sv.x + 20., sv.y + 84., rw - 40., 42.);
         let lit = if self.presets.naming { Ink::Main } else { Ink::Mute };
         self.text(p, "Name", field.x, field.y - 2., Size::Small, Ink::Dim);
         let field = Rect::new(field.x, field.y + 6., field.w, field.h);
@@ -301,7 +302,7 @@ impl AppState {
         self.text(p, &shown_name, field.x + 14., field.y + 29., Size::Body, lit);
         p.hit(NAME, Part::Button, field);
         self.ring(p, NAME, field);
-        self.btn_on(p, SAVE, Rect::new(sv.x + 24., sv.y + 138., rw - 48., 44.), "Save as preset", if locked { Tone::Ghost } else { Tone::Primary }, SURFACE);
+        self.btn_on(p, SAVE, Rect::new(sv.x + 20., sv.y + 148., rw - 40., 44.), "Save as preset", if locked { Tone::Ghost } else { Tone::Primary }, SURFACE);
         self.text(p, "Share presets", sv.x + 20., sv.y + 220., Size::H, Ink::Main);
         self.text(p, "Export writes a .toml file. To import, drop .toml files", sv.x + 20., sv.y + 246., Size::Small, Ink::Dim);
         self.text(p, "into the import folder, then press Import.", sv.x + 20., sv.y + 264., Size::Small, Ink::Dim);

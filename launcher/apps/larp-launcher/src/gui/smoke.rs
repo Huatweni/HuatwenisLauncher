@@ -1,5 +1,5 @@
 use super::*;
-pub(super) const SPEC: OutputSpec = OutputSpec::new(1280, 880, 1);
+pub(super) const SPEC: OutputSpec = OutputSpec::new(1408, 814, 1);
 pub(super) fn fixture(root: &Path, source: Option<&Path>, art: PathBuf) -> Result<AppState> {
     fs::create_dir_all(root.join("fake-steam/userdata/42/config"))?;
     fs::create_dir_all(root.join("bin"))?;
@@ -16,23 +16,26 @@ pub(super) fn fixture(root: &Path, source: Option<&Path>, art: PathBuf) -> Resul
     let l = legacy::load_for(legacy::V06)?;
     if let Some(source) = source {
         let rel = discover::verify(source)?;
-        ensure!(legacy::canonical(&rel.version) == legacy::V06);
-        for name in l
-            .index
-            .files
-            .keys()
-            .chain(std::iter::once(&"bin/version.json".into()))
-        {
-            if name.starts_with("bin/streamline/") {
-                continue;
+        let mut files = vec!["bin/version.json"];
+        if rel.is_v07 {
+            files.push("bin/larp.exe");
+            for variant in ["bin/larp-alderlake.exe", "bin/larp-znver5.exe", discover::BEER_RR] {
+                if source.join(variant).is_file() {
+                    files.push(variant);
+                }
             }
+        } else {
+            ensure!(legacy::canonical(&rel.version) == legacy::V06);
+            files.extend(l.index.files.keys().map(String::as_str).filter(|n| !n.starts_with("bin/streamline/")));
+        }
+        for name in files {
             let src = core::inside(source, Path::new(name))?;
             let dst = core::inside(root, Path::new(name))?;
             fs::create_dir_all(dst.parent().unwrap())?;
             fs::copy(src, dst)?;
         }
         fs::copy(
-            source.join("larp-launcher.exe"),
+            std::env::current_exe()?,
             root.join("larp-launcher.exe"),
         )?;
     } else {
@@ -61,7 +64,8 @@ pub(super) fn fixture(root: &Path, source: Option<&Path>, art: PathBuf) -> Resul
         app.load_config();
     }
     ensure!(
-        legacy::canonical(&app.version) == legacy::V06 && app.writable() && app.game.is_some(),
+        (legacy::canonical(&app.version) == legacy::V06 || app.release.as_ref().is_some_and(|r| r.is_v07))
+            && app.writable() && app.game.is_some(),
         "Fixture verification failed"
     );
     Ok(app)
@@ -133,11 +137,18 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
         }
         Ok(())
     };
-    for (name, ms) in [("00a_splash_typing", 520), ("00b_splash_start", 6000)] {
+    for (name, ms) in [
+        ("00a_splash_typing", 520),
+        ("00b_splash_glare", 2100),
+        ("00c_splash_start", 4000),
+        ("00d_splash_hover", 4000),
+    ] {
         a.splash = Some(super::splash::Splash::started_ago(ms));
+        a.hover = name.ends_with("hover").then_some(super::splash::START);
         draw(&mut a, name)?;
     }
     a.splash = None;
+    a.hover = None;
     a.goto(Page::Setup(1));
     draw(&mut a, "01_firerun")?;
     ensure!(
@@ -224,6 +235,9 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     click(&mut a, NAV + 2)?;
     draw(&mut a, "11_mods")?;
     click(&mut a, NAV + 3)?;
+    ensure!(a.page == Page::Saves);
+    draw(&mut a, "11b_saves")?;
+    click(&mut a, NAV + 4)?;
     draw(&mut a, "12_system")?;
     for (i, name) in ["13_runtimes", "14_benchmark", "15_logs"].iter().enumerate() {
         click(&mut a, SUB_NAV + 1 + i as u32)?;
@@ -406,7 +420,7 @@ fn smoke_exercises_all_destinations() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let out = dir.path().join("frames");
     run(dir.path(), &out)?;
-    ensure!(fs::read_dir(&out)?.count() == 26);
+    ensure!(fs::read_dir(&out)?.count() == 29);
     Ok(())
 }
 #[test]

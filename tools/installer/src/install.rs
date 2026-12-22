@@ -17,7 +17,9 @@ pub const RECORD: &str = "setup-installed.json";
 pub const APP_NAME: &str = "Huatweni's Launcher";
 
 /// Files the game or the launcher may have open; checked before writing.
-const BUSY_CHECK: &[&str] = &[LAUNCHER_EXE, "bin/larp.exe", "bin/larp-alderlake.exe"];
+const BUSY_CHECK: &[&str] = &[
+    LAUNCHER_EXE, "bin/larp.exe", "bin/larp-alderlake.exe", "bin/larp-beer-rr.exe",
+];
 
 /// Top-level folders/files that belong to the user and are never replaced or removed.
 fn is_user_path(rel: &str) -> bool {
@@ -247,7 +249,7 @@ pub fn install(payload: &Payload, opts: &Options, mut step: impl FnMut(Step)) ->
 
     let backup_dir = dir.join("settings-backup").join(format!("pre-{}-setup-{}", meta.version, stamp()));
     if sum.upgraded_from.is_some() {
-        for rel in [LAUNCHER_EXE, "bin/larp.exe", "bin/larp-alderlake.exe", "bin/version.json", "lmb.toml"] {
+        for rel in BUSY_CHECK.iter().copied().chain(["bin/version.json", "lmb.toml"]) {
             let src = dir.join(rel);
             if src.is_file() {
                 copy_into(&src, &backup_dir.join(rel)).map_err(|e| format!("Backup of {rel} failed: {e}"))?;
@@ -515,6 +517,23 @@ pub fn uninstall(dir: &Path) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beer_engine_is_checked_when_present_and_can_be_replaced() {
+        let dir = std::env::temp_dir().join(format!("huatweni-busy-{}", std::process::id()));
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        let name = "bin/larp-beer-rr.exe";
+        let path = dir.join(name);
+        assert!(busy_files(&dir).is_empty());
+        let file = OpenOptions::new().create_new(true).write(true).share_mode(0).open(&path).unwrap();
+        let busy = busy_files(&dir);
+        drop(file);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir.join("bin")).unwrap();
+        fs::remove_dir(dir).unwrap();
+        assert_eq!(busy, [name]);
+        assert!(!is_user_path(name) && !keep_if_present(name));
+    }
 
     #[test]
     fn user_paths() {

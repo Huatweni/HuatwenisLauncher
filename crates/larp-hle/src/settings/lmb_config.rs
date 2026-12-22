@@ -2327,6 +2327,15 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
             push("LARP_RR_RT_BLEND", t);
         }
     }
+    // Beer RR (raw reflections) runs on DLSS Ray Reconstruction only; anything else
+    // leaves it off and the stock path in place.
+    if doc.get_bool("graphics", "rr_raw") == Some(true)
+        && doc.get_str("graphics", "upscaler").is_some_and(|u| matches!(u.trim().to_ascii_lowercase().as_str(), "dlss" | "dlss-rr"))
+        && doc.get_bool("graphics", "ray_reconstruction") == Some(true)
+    {
+        push("LARP_RR_RAW", "1".to_owned());
+        push("LARP_RR_RAW_TITLE", "beer".to_owned());
+    }
     if let Some(aniso) = doc.get_bool("graphics", "aniso_16") {
         push("LARP_ANISO_16", if aniso { "1" } else { "0" }.to_owned());
     }

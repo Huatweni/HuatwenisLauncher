@@ -207,10 +207,6 @@ pub(super) fn generation() -> (u32, &'static str, bool, bool) {
         let shown = crate::xefg::shown_each();
         return if shown > 1 { (shown, "XeSS", false, true) } else { (0, "", false, true) };
     }
-    if crate::dlssfg::running() == Some(crate::dlssfg::Generator::Skodar) {
-        let shown = crate::skodar::shown_each();
-        return if shown > 1 { (shown, "Skodar", false, true) } else { (0, "", false, true) };
-    }
     if crate::slfg::live() {
         let n = crate::slfg::shown_per_frame();
         return if n > 1 { (n, "DLSS", false, true) } else { (0, "", false, true) };

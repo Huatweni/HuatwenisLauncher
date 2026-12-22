@@ -87,6 +87,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_TILED_RESOURCE_COORDINATE, D3D12_TILED_RESOURCES_TIER_2, D3D12_TILED_RESOURCES_TIER_3, ID3D12Heap, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
     DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
 };
 
@@ -173,7 +174,7 @@ struct Ended {
 /// alias pool layout. Starts aggressively (100 ms -> 2 s across the first five
 /// retries) so resolution/upscaler mode switches reclaim old 600+ MB pools
 /// quickly instead of overlapping in VRAM for 15+ s, while preserving the same
-/// 45 s total span before giving up (upstream 0.8.0, #305).
+/// 45 s total span before giving up.
 const LOOK_DELAYS_MS: &[u64] = &[100, 150, 250, 500, 1_000, 2_000, 3_000, 5_000, 8_000, 10_000, 15_000];
 const LOOKS: u64 = LOOK_DELAYS_MS.len() as u64 + 1;
 
@@ -322,7 +323,9 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 /// The earliest placement a layout stands for, and when the next look for
 /// the slots of a replaced one is due (`u64::MAX`: none): what
-/// [`replaced_due`] goes by without the lock.
+/// [`replaced_due`] goes by without the lock. `SCAN_DUE` excludes lingering
+/// generations so long-lived lingering heaps do not suppress VRAM pressure
+/// handling after active slot rescans finish.
 static OLDEST: AtomicU64 = AtomicU64::new(u64::MAX);
 static DUE: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Like `DUE` but without lingering generations, so long-lived lingering heaps
@@ -634,6 +637,7 @@ mod replaced_tests {
         s.check_lingering(due + CHECK_LINGERING_MS);
         assert!(s.lingering.is_empty());
         assert_eq!(s.lingering_due, 0);
+        assert_eq!(s.due_times(), (u64::MAX, u64::MAX));
     }
 
     /// A replaced layout stays until nothing is placed in its heaps,
@@ -812,9 +816,41 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
+/// Whether `desc` matches one of the title's opaque deferred G-buffer guide targets
+/// (slots 0..=2: diffuse albedo, normals+smoothness, specular albedo — single-mip,
+/// single-slice, non-MSAA full-render-size RGBA8 render targets).
+fn is_rr_guide_target(desc: &D3D12_RESOURCE_DESC) -> bool {
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        && !desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+        && desc.MipLevels <= 1
+        && desc.DepthOrArraySize == 1
+        && desc.SampleDesc.Count <= 1
+        && desc.Width >= 512
+        && desc.Height >= 288
+        && matches!(
+            desc.Format,
+            DXGI_FORMAT_R8G8B8A8_TYPELESS
+                | DXGI_FORMAT_R8G8B8A8_UNORM
+                | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        )
+}
+
+/// Exempts G-buffer guide targets from shared alias-pool heaps whenever the host is DLSS-RR
+/// capable (`dlss::rr_capable()`) so their host backing remains unpooled (`HostTexture::pooled() == false`)
+/// even across live SR->RR runtime toggles without restart.
+fn exempt_from_pool(object: usize, desc: &D3D12_RESOURCE_DESC, rr_enabled: bool) -> bool {
+    rr_enabled && (crate::gbuffer::guide_slot(object).is_some() || is_rr_guide_target(desc))
+}
+
 fn place(
     address: usize, object: Option<usize>, desc: &D3D12_RESOURCE_DESC,
 ) -> Option<(Where, D3D12_RESOURCE_FLAGS)> {
+    if let Some(obj) = object
+        && exempt_from_pool(obj, desc, crate::dlss::rr_capable())
+    {
+        return None;
+    }
     let placement = crate::regions::pool_placements();
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() && !crate::cardmem::may_share_by_need() {
@@ -1270,6 +1306,7 @@ fn lay_out(
     .is_ok()
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
     let tier = options.TiledResourcesTier.0;
+    let rr_enabled = crate::dlss::rr_capable();
     let mut ones = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     let mut pages_of: Vec<Vec<[usize; 2]>> = Vec::new();
@@ -1277,6 +1314,9 @@ fn lay_out(
         // Use the newest registration. Earlier layouts are still tied to
         // their original objects by Place::object.
         let Some(m) = at.last() else { continue };
+        if exempt_from_pool(m.object, &m.desc, rr_enabled) {
+            continue;
+        }
         // One the title gave no pages has no memory of the pool's.
         let mut its: Vec<[usize; 2]> = Vec::new();
         for page in under(address, m.end) {
@@ -1492,7 +1532,8 @@ fn lay_out(
         .zip(tile_maps)
         .enumerate()
         .map(|(i, (o, tiles))| (o.address, Place {
-            object: o.member.object, heap: o.heap, offset: offsets[i], desc: o.member.desc, flags: o.desc.Flags, tiles,
+            object: o.member.object, heap: o.heap, offset: offsets[i],
+            desc: o.member.desc, flags: o.desc.Flags, tiles,
         }))
         .collect();
     Ok(Layout { range, placement, heaps, places, heap_bytes: held, own_bytes: own, lifetimes })
@@ -1976,7 +2017,7 @@ mod tiled_tests {
         let tier3 = D3D12_TILED_RESOURCES_TIER_3.0;
         let tier1 = D3D12_TILED_RESOURCES_TIER_1.0;
         for (budget, own) in [(14500, 4277), (11229, 2774)] {
-            let why = crate::cardmem::shares_by_need(true, budget << 20, own << 20, 0)
+            let why = crate::cardmem::shares_by_need(true, budget << 20, own << 20, 0, false)
                 .map(crate::cardmem::ShareNeed::why);
             let first = |vendor, tier| shared_backing(why, || tiled_gate(true, tier, vendor == 0x10de, false));
             assert_eq!(first(0x10de, tier2).map(|(_, tiled)| tiled), Some(true));
@@ -1984,7 +2025,7 @@ mod tiled_tests {
             assert_eq!(first(0x1002, tier2).map(|(_, tiled)| tiled), Some(false));
             assert_eq!(first(0x8086, tier2).map(|(_, tiled)| tiled), Some(false));
         }
-        let flagship = crate::cardmem::shares_by_need(true, 31419 << 20, 8000 << 20, 0)
+        let flagship = crate::cardmem::shares_by_need(true, 31419 << 20, 8000 << 20, 0, false)
             .map(crate::cardmem::ShareNeed::why);
         assert_eq!(shared_backing(flagship, || panic!("an unshared layout cannot tile")), None);
         assert!(!tiled_gate(false, tier2, true, false));
@@ -2689,5 +2730,51 @@ mod tiled_hardware_tests {
         assert!(first_bytes.chunks_exact(4).all(|t| t == texel), "every texel of the mapped alias holds the clear");
         assert!(read(&zeroed).iter().all(|&b| b == 0), "the discarded and zero-filled alias read back non-zero");
         assert_eq!(host.log_messages(), None, "the D3D12 debug layer reported an error");
+    }
+
+    #[test]
+    fn rr_guide_targets_are_exempt_from_shared_pool_only_when_rr_enabled() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_SAMPLE_DESC,
+        };
+        let rt_desc = |format, width, height, flags| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: flags,
+            ..Default::default()
+        };
+        let guide_unorm = rt_desc(DXGI_FORMAT_R8G8B8A8_UNORM, 2224, 1248, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let guide_srgb = rt_desc(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 1712, 960, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let guide_typeless = rt_desc(DXGI_FORMAT_R8G8B8A8_TYPELESS, 1712, 960, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let motion_rg16f = rt_desc(DXGI_FORMAT_R16G16_FLOAT, 2224, 1248, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let depth = rt_desc(DXGI_FORMAT_D32_FLOAT, 2224, 1248, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+        let tiny_rt = rt_desc(DXGI_FORMAT_R8G8B8A8_UNORM, 256, 256, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let uav_only = rt_desc(DXGI_FORMAT_R8G8B8A8_UNORM, 2224, 1248, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+
+        // When RR is enabled: full-res RGBA8 RT guide targets are exempted so pooled == false.
+        assert!(exempt_from_pool(0x1000, &guide_unorm, true));
+        assert!(exempt_from_pool(0x1000, &guide_srgb, true));
+        assert!(exempt_from_pool(0x1000, &guide_typeless, true));
+        // Non-guide members stay eligible for shared alias-pool packing.
+        assert!(!exempt_from_pool(0x1000, &motion_rg16f, true));
+        assert!(!exempt_from_pool(0x1000, &depth, true));
+        assert!(!exempt_from_pool(0x1000, &tiny_rt, true));
+        assert!(!exempt_from_pool(0x1000, &uav_only, true));
+        // When RR is disabled (DLSS-SR / FSR / XeSS / Own): zero exemptions.
+        assert!(!exempt_from_pool(0x1000, &guide_unorm, false));
+        assert!(!exempt_from_pool(0x1000, &guide_srgb, false));
+        assert!(!exempt_from_pool(0x1000, &guide_typeless, false));
+
+        // Live SR->RR toggle safety: when rr_capable() is true (even if booted in SR), full-res RGBA8 RT targets
+        // remain unpooled before gbuffer::guide_slot has even registered them.
+        crate::dlss::ask_upscaler(Some(crate::dlss::DLSS_RR));
+        assert!(crate::dlss::rr_capable());
+        assert!(exempt_from_pool(0x9999, &guide_unorm, crate::dlss::rr_capable()));
+        crate::dlss::ask_upscaler(None);
     }
 }

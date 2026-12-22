@@ -458,6 +458,7 @@ dependencies = [
  "larp-ingame-ui",
  "larp-loader",
  "larp-pe",
+ "larp-settings-core",
  "larp-tracy",
  "loom",
  "opus-pure",
@@ -520,6 +521,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-settings-core"
+version = "0.1.0"
+
+[[package]]
 name = "larp-shader"
 version = "0.1.0"
 dependencies = [
@@ -559,6 +564,16 @@ dependencies = [
  "larp-ui",
  "sha2",
  "windows",
+]
+
+[[package]]
+name = "larp-weather"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "larp-loader",
+ "tracing",
+ "windows-sys",
 ]
 
 [[package]]

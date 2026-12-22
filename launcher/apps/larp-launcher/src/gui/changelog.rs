@@ -7,6 +7,22 @@ pub(crate) const CHANGELOG: u32 = 1070;
 /// (version, date, changes), newest first. The first entry is this build's version.
 pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
     (
+        "2.1.0",
+        "22 Dec 2026",
+        &[
+            "The main tabs moved to the left side, with the sub tabs along the top.",
+            "The save manager has its own main tab: SAVES.",
+            "Everything is set in Montserrat, and the new logo replaces the old mark and icon.",
+            "PLAY and its menu button are one matching pair with a clear split.",
+            "Buttons are drawn as one clean shape, without the stray line at a corner.",
+            "Opening titles: no glowing line behind the name, a glare that runs over the letters only, and START glows when you point at it.",
+            "The F10 menu and the fps HUD use the launcher's font, logo and your chosen theme.",
+            "The mod menu loads again next to VISE and follows your theme.",
+            "SETTINGS: Beer RR (crisp reflections), an experimental switch for NVIDIA RTX cards. It shows up when its engine is installed.",
+            "Shader compiling screen: two cats walk to 100% and touch noses. The full bar stays for 2 seconds, and a click no longer skips it.",
+        ],
+    ),
+    (
         "2.0.0",
         "22 Dec 2026",
         &[

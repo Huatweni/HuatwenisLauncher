@@ -26,7 +26,7 @@ pub const BAR_W: f32 = 540.0;
 pub const BAR_H: f32 = 6.0;
 pub const BAR_RADIUS: f32 = 3.0;
 pub const SIDE_MARGIN: f32 = 48.0;
-pub const HEADING_GAP: f32 = 46.0;
+pub const HEADING_GAP: f32 = 62.0;
 pub const READOUT_GAP: f32 = 14.0;
 pub const BAR_CENTER_Y: f32 = 0.5;
 
@@ -161,6 +161,7 @@ pub struct PrewarmView {
     pub made: u64,
     pub of: u64,
     pub fill: f32,
+    pub finished_for: f64,
     pub title: Line<96>,
     pub reduce_motion: bool,
 }
@@ -228,6 +229,7 @@ impl Prewarm {
     }
 
     fn snap_fill(&mut self, value: f32, t: f64) {
+        self.fill_dur = 0.0;
         self.fill_from = value;
         self.fill_to = value;
         self.fill_at = t;
@@ -282,6 +284,7 @@ impl Prewarm {
             made: self.latched.made,
             of: self.latched.of,
             fill: self.fill(t),
+            finished_for: (t - self.fill_at - self.fill_dur).max(0.0),
             title: self.titles[usize::from(self.latched.loading_cache)],
             reduce_motion,
         })
@@ -318,36 +321,71 @@ fn track_and_fill(p: &mut Painter, v: &PrewarmView, bar: Rect, radius: f32) {
     }
 }
 
-fn cat(p: &mut Painter, v: &PrewarmView, bar: Rect) {
-    let x = bar.x + bar.w * v.fill;
-    let phase = if v.reduce_motion || v.fill >= 1.0 {0.0} else {(v.t * 17.0) as f32};
-    let y = bar.y - 11.0 - 3.0*phase.sin().abs();
-    let mut draw = |dx,dy,w,h,c| p.rect(Rect::new(x+dx,y+dy,w,h),c,2.0);
-    let coat = HEADING_INK;
+fn complete(v: &PrewarmView) -> bool {
+    v.of > 0 && v.made >= v.of && v.fill >= 1.0
+}
+
+// Coordinates relative to the paws. Mirror the leading cat as it turns.
+fn cat(p: &mut Painter, x: f32, floor: f32, facing: f32, phase: f32, sit: f32, black: bool) {
+    let coat = Rgba::hex(if black { 0x141421 } else { 0xfffcf8 });
+    let far = Rgba::hex(if black { 0x474658 } else { 0xb9c2d6 });
+    let eye = Rgba::hex(if black { 0xffdb79 } else { 0x202136 });
+    let mut draw = |dx: f32, dy: f32, w: f32, h: f32, color| {
+        let w = w * facing.abs();
+        p.rect(Rect::new(x + dx * facing - w * 0.5, floor + dy, w, h), color, 0.5 * w.min(h));
+    };
+    let walk = 1.0 - sit;
+    let back = -14.0 - 1.7 * phase.sin().abs() * walk;
     for i in 0..15 {
-        let t = i as f32;
-        draw(-10.0-t, -3.0-t*0.52+(phase-t*0.3).sin()*t*0.24,4.0,4.0,coat);
+        let k = i as f32 / 14.0;
+        let y = back + 2.0 - 13.0 * k * walk + 9.0 * k * sit;
+        draw(-9.0 - 13.0 * k + (phase * 0.5 - k * 3.0).sin() * k * 3.0, y, 4.0, 4.0, coat);
     }
-    for side in [-1.0,1.0] {
-        let color = if side < 0.0 {FILL_MID} else {coat};
-        for leg in [-1.0,1.0] {
-            let stride = side * leg * phase.sin();
-            let lift = (side * leg * phase.cos()).max(0.0);
-            for i in 0..7 {
-                let t = i as f32 / 6.0;
-                draw(leg*7.0-2.0+stride*t*8.0, t*(bar.y-y-4.0-lift*4.0),4.0,4.0,color);
+    for (side, color) in [(-1.0, far), (1.0, coat)] {
+        for leg in [-1.0, 1.0] {
+            let stride = side * leg * walk;
+            let lift = (stride * phase.cos()).max(0.0) * 4.0;
+            for i in 0..6 {
+                let t = i as f32 / 5.0;
+                let dx = leg * 7.0 + side + stride * t * phase.sin() * 6.0;
+                draw(dx, (back + 4.0) * (1.0 - t) - (4.0 + lift) * t, 4.5, 4.0, color);
             }
         }
     }
-    draw(-11.0,-7.0,22.0,11.0,coat);
-    draw(6.0,-13.0,13.0,12.0,coat);
-    for ear in [6.0,15.0] {
-        draw(ear,-17.0,3.0,6.0,coat);
-        draw(ear,-15.0,4.0,4.0,coat);
+    draw(-1.0 - 3.0 * sit, back, 23.0 - sit * 7.0, 12.0 + sit * 6.0, coat);
+    draw(5.0, back - sit * 4.0, 12.0, 12.0 + sit * 4.0, coat);
+    let head = back - 6.0 - sit * 4.0;
+    draw(11.0, head, 17.0, 14.0, coat);
+    for ear in [5.0, 16.0] {
+        for i in 0..4 {
+            draw(ear, head - 4.0 + i as f32, 2.0 + 1.4 * i as f32, 4.0, coat);
+        }
+        draw(ear, head - 2.0, 2.2, 3.0, Rgba::hex(0xf19aa7));
     }
-    draw(15.0,-10.0,2.5,3.0,PILL_PLATE);
-    draw(18.0,-7.0,3.0,2.5,FILL_END);
-    draw(6.0,-3.0,9.0,2.0,FILL);
+    draw(14.5, head + 4.0, 2.6 + sit * 1.6, 3.6 - sit * 2.0, eye);
+    draw(19.0, head + 7.0, 3.0, 2.6, Rgba::hex(0xff889a));
+    draw(8.0, head + 12.0, 10.0, 2.0, if black { FILL } else { FILL_END });
+}
+
+fn cats(p: &mut Painter, v: &PrewarmView, bar: Rect) {
+    let progress = if !complete(v) { 0.0 } else if v.reduce_motion { 1.0 } else { v.finished_for as f32 };
+    let sit = (progress / 0.45).min(1.0);
+    let phase = if v.reduce_motion { 0.0 } else { (v.t * 12.0) as f32 };
+    let center = bar.x + 48.0 + (bar.w - 96.0) * v.fill;
+    let gap = 24.0 - 3.5 * sit;
+    cat(p, center - gap, bar.y, 1.0, phase, sit, true);
+    cat(p, center + gap, bar.y, (sit * std::f32::consts::PI).cos(), phase + 1.6, sit, false);
+    if sit == 1.0 {
+        let red = Rgba::hex(0xff334f);
+        let y = bar.y - 46.0 + 4.0 * (1.0 - (progress - 0.45) / 0.25).max(0.0);
+        for side in [-1.0, 1.0] {
+            p.rect(Rect::new(center + 3.0 * side - 4.0, y, 8.0, 8.0), red, 4.0);
+        }
+        for i in 0..7 {
+            let half = 7.0 - i as f32;
+            p.rect(Rect::new(center - half, y + 4.0 + i as f32, half * 2.0, 2.0), red, 1.0);
+        }
+    }
 }
 
 pub fn paint_boot(p: &mut Painter, v: &PrewarmView) {
@@ -365,10 +403,10 @@ pub fn paint_boot(p: &mut Painter, v: &PrewarmView) {
     p.text_center(heading, cx + 1.0, baseline + 1.0, HEADING, SHADOW);
     p.text_center(heading, cx, baseline, HEADING, HEADING_INK.with_alpha(ink));
     track_and_fill(p, v, bar, BAR_RADIUS);
-    cat(p, v, bar);
+    cats(p, v, bar);
     if v.of > 0 {
         let readout = bar.bottom() + READOUT_GAP + PERCENT.size * 0.72;
-        let n = if v.fill >= 1.0 {100} else {(v.fill*100.0).floor() as u64};
+        let n = if complete(v) { 100 } else { ((v.fill * 100.0).floor() as u64).min(99) };
         let pct = percent_line(n,100);
         p.text_center(pct.as_str(), cx, readout, PERCENT, PERCENT_INK);
     }
@@ -448,6 +486,18 @@ mod tests {
 
     fn boot(made: u64, of: u64) -> PrewarmReport {
         PrewarmReport::active(made, of, false, PrewarmLook::Boot)
+    }
+
+    #[test]
+    fn only_a_finished_batch_can_sit_and_restart_resets_the_pose() {
+        let mut p = Prewarm::new(0.0);
+        for n in [0, 48, 99, 100, 0] {
+            p.set(boot(n, 100), 0.0, true);
+            let v = p.view(1.0, true).unwrap();
+            assert_eq!(complete(&v), n == 100);
+        }
+        p.set(boot(u64::MAX - 1, u64::MAX), 2.0, true);
+        assert!(!complete(&p.view(3.0, true).unwrap()));
     }
 
     #[test]

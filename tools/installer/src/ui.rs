@@ -349,7 +349,7 @@ impl App {
         self.button(p, p.r(608, 170, 112, 36), "Browse…", Act::BrowseDir, false);
         let note = match &self.existing {
             Some(v) => format!("Found {APP_NAME} {v} here. It will be updated; your settings, saves and mod settings are kept."),
-            None => "About 300 MB. Installs for your Windows account only, no admin rights needed.".into(),
+            None => "Installs for your Windows account only. No admin rights needed.".into(),
         };
         p.text(&note, p.r(40, 210, 680, 20), small, if self.existing.is_some() { CYAN } else { TEXT3 }, DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS);
 
@@ -425,7 +425,7 @@ impl App {
         let dot = p.r(40, 150, 28, 28);
         p.round(dot, 28, SUCCESS, None);
         p.check_mark(dot, ON_ACCENT);
-        let head = if sum.upgraded_from.is_some() { "Update finished" } else { "Ready to play" };
+        let head = if sum.upgraded_from.is_some() { "Update finished" } else { "Ready to explore Leonida" };
         p.text(head, p.r(80, 148, 600, 32), self.fonts.h2, TEXT, DT_SINGLELINE | DT_LEFT | DT_VCENTER);
         let mut y = 196;
         let what = match &sum.upgraded_from {

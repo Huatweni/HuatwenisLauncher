@@ -11,45 +11,19 @@ pub const SLOTS: [(&str, &str, u32, u32); 5] = [
 fn mix(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t.clamp(0., 1.)) as u8)
 }
-// Geometric italic lettering in a 4.55 by 1 em box.
-fn mark(mut x: f32, y: f32) -> bool {
-    x -= 0.2 * (1. - y);
-    if !(0.0..1.).contains(&y) || !(0.0..4.35).contains(&x) {
-        return false;
-    }
-    let col = (x / 1.12) as u32;
-    let u = x - 1.12 * col as f32;
-    if u > 1. {
-        return false;
-    }
-    match col {
-        0 => u < 0.24 || y > 0.79,
-        1 => {
-            let d = (u - 0.5).abs();
-            let edge = 0.14 + 0.36 * y;
-            d < edge && (d > edge - 0.24 || (0.58..0.77).contains(&y))
-        }
-        2 | 3 => {
-            let curve = (((u - 0.64).max(0.) / 0.34).powi(2) + ((y - 0.33) / 0.33).powi(2)).sqrt();
-            u < 0.24
-                || (curve < 1. && curve > 0.4)
-                || (col == 2 && y > 0.48 && (u - 0.52 - 0.67 * (y - 0.48)).abs() < 0.14)
-        }
-        _ => false,
-    }
-}
 fn dusk(name: &str, w: u32, h: u32) -> RgbaImage {
+    if name == "icon" && (w, h) == (256, 256) {
+        return image::load_from_memory(include_bytes!("../assets/huatweni.png"))
+            .expect("bundled launcher artwork")
+            .into_rgba8();
+    }
     let aspect = w as f32 / h as f32;
-    let logo = name == "logo";
-    let icon = name == "icon";
     let hero = name == "hero";
-    let size = if logo {
-        0.335
-    } else {
-        (aspect * 0.17).min(0.22)
-    };
-    let mark_y = if logo { 0.5 } else { 0.78 };
-    RgbaImage::from_fn(w, h, |i, j| {
+    let transparent = matches!(name, "icon" | "logo");
+    let mut canvas = RgbaImage::from_fn(w, h, |i, j| {
+        if transparent {
+            return Rgba([0; 4]);
+        }
         let x = (i as f32 + 0.5) / w as f32;
         let y = (j as f32 + 0.5) / h as f32;
         let dx = (x - if hero { 0.68 } else { 0.5 }) * aspect;
@@ -97,33 +71,23 @@ fn dusk(name: &str, w: u32, h: u32) -> RgbaImage {
         if (y - 0.57).abs() < 0.002 {
             rgb = [92, 243, 252]
         }
-        if !hero && !icon && (y - mark_y).abs() < size * 0.58 {
-            let mut count = 0;
-            for a in [-0.25, 0.25] {
-                for b in [-0.25, 0.25] {
-                    if mark(
-                        ((x - 0.5) * aspect + a / h as f32) / size + 2.27,
-                        (y - mark_y + b / h as f32) / size + 0.5,
-                    ) {
-                        count += 1
-                    }
-                }
-            }
-            if count > 0 {
-                let t = (y - mark_y) / size + 0.5;
-                let ink = mix([255, 252, 246], [71, 247, 248], t * t);
-                if logo {
-                    return Rgba([ink[0], ink[1], ink[2], (count * 255 / 4) as u8]);
-                }
-                rgb = mix(rgb, ink, count as f32 / 4.)
-            }
-        }
-        if logo {
-            Rgba([0, 0, 0, 0])
-        } else {
-            Rgba([rgb[0], rgb[1], rgb[2], 255])
-        }
-    })
+        Rgba([rgb[0], rgb[1], rgb[2], 255])
+    });
+    if !hero {
+        let logo = image::load_from_memory(include_bytes!("../assets/huatweni.png"))
+            .expect("bundled launcher artwork");
+        let side = if transparent { w.min(h) } else { w.min(h) * 2 / 3 };
+        let mark = logo.resize(side, side, FilterType::Lanczos3).to_rgba8();
+        let top = if transparent { (h - side) / 2 } else { h - side };
+        image::imageops::overlay(&mut canvas, &mark, ((w - side) / 2).into(), top.into());
+    }
+    canvas
+}
+#[test]
+fn steam_icon_matches_launcher() {
+    let source = image::load_from_memory(include_bytes!("../assets/huatweni.png")).unwrap();
+    let png = render(&[], "icon", 256, 256).unwrap();
+    assert!(image::load_from_memory(&png).unwrap().into_rgba8() == source.into_rgba8());
 }
 /// User-provided loose images only. No title archive parsing or downloads.
 pub fn render(roots: &[PathBuf], name: &str, w: u32, h: u32) -> Result<Vec<u8>> {

@@ -2419,7 +2419,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     larp_hle::reflex::frame_posted(token);
-    larp_hle::dlss::render_frame_begins();
+    larp_hle::dlss::render_frame_begins(token);
     crate::hud_virtual::frame_begins();
     original(token)
 }
@@ -3100,6 +3100,10 @@ extern "system" fn upscaler_mode_picked() -> u32 {
     let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
     let answered = map_upscaler_mode(picked, caps, larp_hle::dlss::answers());
     larp_hle::dlss::mode_picked(picked, answered);
+    if !larp_hle::rrtitle::route_picked(answered) {
+        tracing::error!(answered, "Beer RR raw lost the FidelityFX route and requires a restart");
+        std::process::exit(1);
+    }
     answered
 }
 
@@ -3695,12 +3699,18 @@ pub fn rt_ultra(blake3_hex: &str, base: usize) {
         .is_none()
     {
         tracing::warn!("RT Ultra: skipped (not the retail build)");
+        larp_hle::rrtitle::refuse_at_boot("not_retail_build");
         return;
     }
-    larp_hle::rtultra::install(base);
+    let reset_hooked = larp_hle::rtultra::install(base);
+    // Beer RR (raw reflections, LARP_RR_RAW): a failed arm leaves stock Ray Reconstruction.
+    if let Err(error) = larp_hle::rrtitle::arm_at_boot(base, reset_hooked) {
+        tracing::error!("Beer RR: not armed, stock ray reconstruction stays: {error}");
+    }
     if larp_hle::settings::live() {
         return;
     }
+    larp_hle::rrtitle::probe_unavailable("no_frame_hook");
     let started = std::thread::Builder::new()
         .name("larp-rt-ultra".to_owned())
         .spawn(|| loop {

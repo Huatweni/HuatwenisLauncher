@@ -330,7 +330,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["Off", "2×", "3×", "4×", "5×", "6×"],
         default: 0,
         blurb: [
-            "Adds extra frames between real ones so motion looks smoother.",
+            "Adds frames between real ones for smoother motion.",
             "Adds a little input delay, so it works best above 60 FPS.",
         ],
     },
@@ -360,7 +360,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["Off", "On", "On + Boost"],
         default: 1,
         blurb: [
-            "Cuts the delay between pressing a button and seeing it happen.",
+            "Reduces the delay between input and action.",
             "Boost goes a bit further at the cost of a little more power.",
         ],
     },
@@ -539,7 +539,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: OFF_ON,
         default: 1,
         blurb: [
-            "Shows a short reminder of the menu keys when the game starts.",
+            "Shows the menu keys when the game starts.",
             "It hides itself after a few seconds.",
         ],
     },
@@ -585,7 +585,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         default: 0,
         blurb: [
             "Experimental: warps the view with late input before display.",
-            "Uses native presenter (no Streamline/XeSS FG). Restart needed.",
+            "Native presenter. No Streamline/XeSS FG. Restart required.",
         ],
     },
     SettingSpec {
@@ -647,7 +647,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: OFF_ON,
         default: 0,
         blurb: [
-            "Uses W/S for gas/brake and Space for handbrake while driving.",
+            "Use W/S for gas and brake, Space for the handbrake.",
             "Changes apply live without restarting the game.",
         ],
     },

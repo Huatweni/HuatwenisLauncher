@@ -1,10 +1,10 @@
-use super::kit::{bold, cut, hatch};
+use super::kit::{bold, hatch, primary_fill};
 use super::paint::{BASE, CYAN, DARK, SUB, WHITE};
 use super::*;
 
 const TITLE: &str = "Huatweni's Launcher";
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
-const START: u32 = 0x53544152;
+pub(super) const START: u32 = 0x53544152;
 // Milliseconds per typed character (title, then version).
 const STEP_MS: u128 = 45;
 // Short pause after typing, then the Start button fades in over FADE_MS.
@@ -12,6 +12,9 @@ const HOLD_MS: u128 = 150;
 const FADE_MS: u128 = 750;
 // Length of the fade/slide out after Start is pressed.
 const OUT_MS: u128 = 450;
+// The glare over the title: how long one pass takes and how often it comes.
+const GLARE_SECS: f32 = 1.5;
+const GLARE_EVERY: f32 = 5.;
 
 #[derive(Default)]
 pub(super) struct Splash {
@@ -98,9 +101,6 @@ impl AppState {
         let lift = -10. * out;
         let (cx, cy) = (width / 2., height / 2.);
         p.rect(Rect::new(0., 0., width, height), BASE.with_alpha((keep * 255.) as u8), 0.);
-        // A faint wide glow behind the title.
-        let glow = Rect::new(0., cy - 150., width, 196.);
-        p.gradient(glow, [CYAN.alpha(0.), CYAN.alpha(0.04 * keep), CYAN.alpha(0.)], 0., 0.);
         // Letterbox bars.
         let bars = if reduced { 1.0 } else { ease(t / 0.6) } * (1.0 - out);
         let bh = height * 0.11 * bars;
@@ -116,11 +116,13 @@ impl AppState {
         let left = cx - full / 2.;
         let base_y = cy - 18. + lift;
         let mut x = left;
+        let mut glyphs = Vec::with_capacity(upper.len());
         for (i, c) in upper.iter().enumerate().take(title.len()) {
             // Each letter settles from slightly below as it is typed.
             let age = if reduced { 1.0 } else { ((t * 1000. - (i as f32 * STEP_MS as f32)) / 160.).clamp(0., 1.) };
             let dy = (1. - ease(age)) * 6.;
-            p.text(c, x, base_y + dy, font, WHITE.alpha(keep * (0.35 + 0.65 * ease(age))), false);
+            p.text(c, x, base_y + dy, font, WHITE.alpha(keep * (0.35 + 0.33 * ease(age))), false);
+            glyphs.push((c.as_str(), x));
             x += widths[i];
         }
         // The rule under the title grows with the typing.
@@ -147,34 +149,35 @@ impl AppState {
                 (vx + 1., base_y + 37., 16.)
             };
             if on {
-                p.rect(Rect::new(x, y, 3., h), CYAN, 1.);
+                p.rect(Rect::new(x, y, 3., h), WHITE, 1.);
             }
-        } else {
-            // One light sweep across the title once it is complete.
-            let done = total_chars() as f32 * STEP_MS as f32 / 1000.;
-            let sweep = ((t - done) / 1.1).clamp(0., 1.);
-            if sweep > 0. && sweep < 1. && !reduced {
-                self.animate = true;
-                let sx = left - 120. + (full + 240.) * ease(sweep);
-                p.gradient(
-                    Rect::new(sx - 60., base_y - 48., 120., 64.),
-                    [WHITE.alpha(0.), WHITE.alpha(0.16 * keep), WHITE.alpha(0.)],
-                    0.,
-                    0.,
-                );
+        } else if !reduced && !leaving {
+            // A glare runs over the letters (and only them), then again every few seconds.
+            self.animate = true;
+            let done = total_chars() as f32 * STEP_MS as f32 / 1000. + 0.25;
+            let sweep = ((t - done).max(0.) % GLARE_EVERY / GLARE_SECS).min(1.);
+            if t > done && sweep < 1. {
+                let at = left - 140. + (full + 280.) * ease(sweep);
+                for (c, x) in &glyphs {
+                    p.text_glare(c, *x, base_y, font, at, 130., CYAN.alpha(0.22));
+                    p.text_glare(c, *x, base_y, font, at, 64., Rgba::hex(0xffffff));
+                }
             }
         }
         if typing_done && alpha * 255. >= 1.0 {
             // START rises a few pixels into place while it fades in, and fades out with the rest.
             let a = alpha * keep;
             let r = Rect::new(cx - 100., cy + 74. + (1.0 - alpha) * 12. + lift, 200., 50.);
-            let hot = self.hover == Some(START);
-            p.rect(r, WHITE.alpha(a), 0.);
-            if hot {
-                p.rect(r, CYAN.alpha(0.16 * a), 0.);
+            // Pointing at START (or having it focused without a mouse) makes it glow.
+            let glow = self.hover_t(START);
+            let breath = if glow > 0.01 && !reduced { 0.85 + 0.15 * (t * 3.2).sin() } else { 1. };
+            if a >= 0.999 {
+                primary_fill(p, r, glow * breath);
+            } else {
+                p.slant(r, super::kit::lean(r.h), WHITE.alpha(a));
             }
             hatch(p, r, DARK, 0.6, 0.14 * a);
-            cut(p, r, BASE.with_alpha((keep * 255.) as u8));
+            p.heavy = true;
             let label = "START";
             let w = p.measure(label, bold(17.), false) + 3. * 4.;
             let mut lx = r.x + (r.w - w) / 2.;
@@ -183,10 +186,10 @@ impl AppState {
                 p.text(&s, lx, r.y + 32., bold(17.), DARK.alpha(a), false);
                 lx += p.measure(&s, bold(17.), false) + 3.;
             }
-            p.text_center("Enter", cx, r.bottom() + 28., bold(11.5), SUB.alpha(0.6 * a));
+            p.heavy = false;
+            p.text_center("Press Enter", cx, r.bottom() + 28., bold(11.5), SUB.alpha(0.6 * a));
             if ready {
                 p.hit(START, Part::Button, r);
-                self.mark(p, START, r);
             }
         }
         if !typing_done {

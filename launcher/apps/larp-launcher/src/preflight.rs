@@ -190,7 +190,7 @@ pub fn ensure_game_bar_registration(exe_paths: &[PathBuf]) -> Result<usize> {
 
 /// Collect all runtime executable paths present under `<root>/bin/` for registry registration.
 pub fn runtime_exe_paths(root: &Path) -> Vec<PathBuf> {
-    ["larp.exe", "larp-znver5.exe", "larp-alderlake.exe"]
+    ["larp.exe", "larp-znver5.exe", "larp-alderlake.exe", "larp-beer-rr.exe"]
         .into_iter()
         .map(|leaf| root.join("bin").join(leaf))
         .filter(|p| p.is_file())

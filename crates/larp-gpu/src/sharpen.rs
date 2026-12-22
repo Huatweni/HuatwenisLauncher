@@ -691,7 +691,29 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
 /// (`hdr`, the context's FFX_HDR) or not: where a strength is asked, the
 /// pass is recorded behind it (module comment), and the title's state is
 /// set again by its next draw or dispatch.
-pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) {
+/// Our sharpener always copies the upscaler's output, so there is nothing to
+/// allocate ahead of the evaluation (upstream v0.8.x renders straight into a
+/// scratch texture here; our RCAS path does not).
+pub(crate) struct Prepared {
+    output: *mut c_void,
+    hdr: bool,
+}
+
+impl Prepared {
+    pub(crate) fn evaluate<T>(&self, _list: &HostList, run: impl FnOnce(*mut c_void) -> T) -> T {
+        run(self.output)
+    }
+}
+
+pub(crate) fn prepare(_list: &HostList, output: *mut c_void, _upscale: [u32; 2], hdr: bool, _allow_direct: bool) -> Prepared {
+    Prepared { output, hdr }
+}
+
+pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, target: Prepared) {
+    record_output(list, state, target.output, target.hdr);
+}
+
+fn record_output(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) {
     LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
     HDR.store(hdr, Relaxed);
     let strength = strength();

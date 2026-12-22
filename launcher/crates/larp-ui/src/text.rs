@@ -2,16 +2,24 @@ use std::collections::HashMap;
 
 use fontdue::{Font, FontSettings};
 
+use crate::logo::Mask;
+
 pub const ATLAS_SIZE: u32 = 2048;
 const PAD: u32 = 1;
 
 pub static INTER_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
 pub static INTER_SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf");
+/// Montserrat (SIL OFL 1.1), the UI face. Inter only fills in glyphs Montserrat lacks.
+pub static MONTSERRAT_MEDIUM: &[u8] = include_bytes!("../../../assets/fonts/Montserrat-Medium.ttf");
+pub static MONTSERRAT_SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/Montserrat-SemiBold.ttf");
+pub static MONTSERRAT_BOLD: &[u8] = include_bytes!("../../../assets/fonts/Montserrat-Bold.ttf");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Weight {
     Regular,
     Semibold,
+    /// Large titles and the PLAY button.
+    Bold,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -133,8 +141,9 @@ impl GlyphAtlas {
 }
 
 pub struct TextSystem {
-    fonts: [Font; 2],
+    fonts: [Font; 5],
     cache: HashMap<(Weight, u32, char), AtlasGlyph>,
+    masks: HashMap<Mask, [u16; 4]>,
     atlas: GlyphAtlas,
     overflowed: bool,
     scale_key: u32,
@@ -160,11 +169,18 @@ impl TextSystem {
                     ..FontSettings::default()
                 },
             )
-            .expect("embedded Inter parses")
+            .expect("embedded font parses")
         };
         Self {
-            fonts: [load(INTER_REGULAR), load(INTER_SEMIBOLD)],
+            fonts: [
+                load(MONTSERRAT_MEDIUM),
+                load(MONTSERRAT_SEMIBOLD),
+                load(MONTSERRAT_BOLD),
+                load(INTER_REGULAR),
+                load(INTER_SEMIBOLD),
+            ],
             cache: HashMap::with_capacity(1024),
+            masks: HashMap::new(),
             atlas: GlyphAtlas::new(),
             overflowed: false,
             scale_key: 0,
@@ -181,6 +197,7 @@ impl TextSystem {
 
     pub fn start_generation(&mut self) {
         self.cache.clear();
+        self.masks.clear();
         self.atlas.clear();
         self.overflowed = false;
     }
@@ -199,11 +216,47 @@ impl TextSystem {
         match weight {
             Weight::Regular => &self.fonts[0],
             Weight::Semibold => &self.fonts[1],
+            Weight::Bold => &self.fonts[2],
         }
     }
 
+    /// The face that draws `c`: Montserrat, or Inter for the few signs Montserrat lacks.
+    fn font_for(&self, weight: Weight, c: char) -> &Font {
+        let font = self.font(weight);
+        if c == ' ' || font.lookup_glyph_index(c) != 0 {
+            return font;
+        }
+        let spare = match weight {
+            Weight::Regular => &self.fonts[3],
+            _ => &self.fonts[4],
+        };
+        if spare.lookup_glyph_index(c) != 0 { spare } else { font }
+    }
+
     pub fn has_glyph(&self, weight: Weight, c: char) -> bool {
-        c == ' ' || self.font(weight).lookup_glyph_index(c) != 0
+        c == ' ' || self.font_for(weight, c).lookup_glyph_index(c) != 0
+    }
+
+    /// The atlas place of a mask, baked on first use. `None` when the atlas is full (the next
+    /// generation has room again).
+    pub fn mask(&mut self, mask: Mask) -> Option<[u16; 4]> {
+        if let Some(uv) = self.masks.get(&mask) {
+            return Some(*uv);
+        }
+        let (w, h) = mask.size();
+        if w == 0 || h == 0 || w + 2 * PAD > ATLAS_SIZE || h + 2 * PAD > ATLAS_SIZE {
+            return None;
+        }
+        match self.atlas.insert(w, h, &mask.bake()) {
+            Ok(uv) => {
+                self.masks.insert(mask, uv);
+                Some(uv)
+            }
+            Err(AtlasFull) => {
+                self.overflowed = true;
+                None
+            }
+        }
     }
 
     pub fn missing_glyphs(&self, text: &str) -> Vec<char> {
@@ -222,7 +275,7 @@ impl TextSystem {
         let m = self
             .font(weight)
             .horizontal_line_metrics(px)
-            .expect("Inter has horizontal metrics");
+            .expect("the UI face has horizontal metrics");
         (m.ascent, m.descent)
     }
 
@@ -231,7 +284,7 @@ impl TextSystem {
         if let Some(g) = self.cache.get(&key) {
             return *g;
         }
-        let (metrics, coverage) = self.font(weight).rasterize(c, key.1 as f32 / 4.0);
+        let (metrics, coverage) = self.font_for(weight, c).rasterize(c, key.1 as f32 / 4.0);
         if metrics.width == 0 || metrics.height == 0 {
             let g = AtlasGlyph {
                 uv: [0; 4],

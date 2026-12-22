@@ -472,8 +472,8 @@ impl Surface {
             let _ = RegisterClassW(&wc);
             let dpi = GetDpiForSystem() as i32;
             let mut r = RECT {
-                right: 1408 * dpi / 96, // the 1280 x 880 canvas at 1.1x
-                bottom: 968 * dpi / 96,
+                right: 1549 * dpi / 96, // the 1408 x 814 canvas at 1.1x
+                bottom: 895 * dpi / 96,
                 ..Default::default()
             };
             AdjustWindowRectExForDpi(

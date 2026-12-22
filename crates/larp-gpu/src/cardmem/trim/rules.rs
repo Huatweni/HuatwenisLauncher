@@ -260,8 +260,7 @@ pub(crate) struct Candidate {
 pub(crate) const PROTECT_MS: u64 = 60_000;
 pub(crate) const PROTECT_FRAMES: u64 = 1_800;
 /// Reduced (non-zero) protection floor at `Tier::Over` so emergency reclaim can
-/// still drop stale objects without thrashing active road textures every 2 s
-/// (upstream larp-more-better v0.8.0).
+/// still drop genuinely stale objects without thrashing active road textures every 2 s.
 pub(crate) const OVER_PROTECT_MS: u64 = 15_000;
 pub(crate) const OVER_PROTECT_FRAMES: u64 = 450;
 
@@ -270,8 +269,9 @@ pub(crate) const KEPT_FLOOR_MS: u64 = 10_000;
 /// Reduced (non-zero) kept-mip age floor at `Tier::Over`.
 pub(crate) const OVER_KEPT_FLOOR_MS: u64 = 5_000;
 
-/// Thrash-backoff stretch (`1x..=STRETCH_MOST`), kept at `Tier::Over` too so
-/// active thrashing backs off (2 s -> 4 s -> 8 s) while fresh passes start at 1x.
+/// Effective thrash-backoff stretch multiplier (`1x..=STRETCH_MOST`).
+/// Preserved at `Tier::Over` too so active thrashing backs off (`2 s -> 4 s -> 8 s`)
+/// while un-thrashed emergency passes still start at `1x` (`2 s`).
 pub(crate) fn effective_stretch(_tier: Tier, stretch: u64) -> u64 {
     stretch.clamp(1, STRETCH_MOST)
 }
@@ -389,6 +389,12 @@ pub(crate) fn choose_pass(
         pass.idle_ms.saturating_mul(stretch),
         pass.idle_frames.saturating_mul(stretch),
     );
+    let (protect_ms, protect_frames) = if over {
+        (OVER_PROTECT_MS, OVER_PROTECT_FRAMES)
+    } else {
+        (PROTECT_MS, PROTECT_FRAMES)
+    };
+    let kept_floor_ms = if over { OVER_KEPT_FLOOR_MS } else { KEPT_FLOOR_MS };
     let mut eligible: Vec<Candidate> = offered
         .iter()
         .copied()
