@@ -97,6 +97,7 @@ struct Constants {
     rsz_a: [u32; 2],
     osz: [u32; 2],
     vscale: [f32; 2],
+    /// A's motion vectors to B's render pixels ([`motion_scale_to_render_grid`]).
     vscale_a: [f32; 2],
     t: f32,
     level: u32,
@@ -500,6 +501,8 @@ impl Context {
         }
         let a_render = if history.valid { history.render } else { f.render };
         let a_scale = if history.valid { history.vectors_scale } else { f.vectors_scale };
+        // The shader compares A's and B's motion in B's render pixels.
+        let a_scale = motion_scale_to_render_grid(a_scale, a_render, f.render);
         let base = Constants {
             rsz: [f.render[0].max(1), f.render[1].max(1)],
             rsz_a: [a_render[0].max(1), a_render[1].max(1)],
@@ -822,4 +825,24 @@ mod tests {
         c.Format = DXGI_FORMAT_R16_UNORM;
         assert!(!same_extent(&a, &c));
     }
+}
+
+// Ported from LarpCity v1.4-rc.3, PR #537 (GPL-3.0-or-later), 2026-12-22.
+/// A motion vector multiplier of the source frame's render grid as one of the target frame's: where the render
+/// size changed between the two (dynamic resolution, another upscaler mode), the older frame's vectors would
+/// otherwise count too short or too long against the newer one's.
+fn motion_scale_to_render_grid(scale: [f32; 2], source: [u32; 2], target: [u32; 2]) -> [f32; 2] {
+    if source == target {
+        return scale;
+    }
+    std::array::from_fn(|i| scale[i] * target[i] as f32 / source[i].max(1) as f32)
+}
+
+#[cfg(test)]
+#[test]
+fn the_older_frames_motion_scale_follows_the_render_size() {
+    assert_eq!(motion_scale_to_render_grid([1.0, 1.0], [1280, 720], [1920, 1080]), [1.5, 1.5]);
+    assert_eq!(motion_scale_to_render_grid([0.5, 2.0], [1280, 720], [2560, 720]), [1.0, 2.0]);
+    assert_eq!(motion_scale_to_render_grid([1.5, 1.5], [1920, 1080], [1280, 720]), [1.0, 1.0]);
+    assert_eq!(motion_scale_to_render_grid([1.25, 0.5], [1920, 1080], [1920, 1080]), [1.25, 0.5]);
 }

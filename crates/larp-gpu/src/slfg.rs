@@ -1175,11 +1175,103 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
     crate::hudless::update_wanted();
 }
 
+// Ported from LarpCity v1.4-rc.3, PR #374 (GPL-3.0-or-later), 2026-12-22: the token cache.
+/// The frame tokens last given out. Streamline hands them from a small ring and only answers a
+/// repeated index with the same token while it is the newest one: the markers of two frames in
+/// turn (the next frame's tick between this one's submission and present) would else take a new
+/// slot at every call, until one is overwritten that a call still names.
+const TOKEN_SLOTS: usize = 8;
+
+struct TokenCache {
+    slots: [(u32, usize); TOKEN_SLOTS],
+    next: usize,
+}
+
+impl TokenCache {
+    const fn new() -> Self {
+        Self { slots: [(0, 0); TOKEN_SLOTS], next: 0 }
+    }
+
+    fn get_or_fetch(
+        &mut self,
+        index: u32,
+        fetch: impl FnOnce() -> Option<*mut abi::FrameToken>,
+    ) -> Option<*mut abi::FrameToken> {
+        if let Some(&(_, token)) = self.slots.iter().find(|&&(id, token)| id == index && token != 0) {
+            return Some(token as *mut abi::FrameToken);
+        }
+        let token = fetch()?;
+        // A slot of the ring given out again names this frame alone from now on.
+        if let Some(slot) = self.slots.iter_mut().find(|(_, held)| *held == token as usize) {
+            *slot = (index, token as usize);
+        } else {
+            self.slots[self.next] = (index, token as usize);
+            self.next = (self.next + 1) % TOKEN_SLOTS;
+        }
+        Some(token)
+    }
+}
+
+/// Held over the lookup and Streamline's own only, never over a sleep, a marker or work of the card's.
+static TOKENS: Mutex<TokenCache> = Mutex::new(TokenCache::new());
+
+fn clear_tokens() {
+    *TOKENS.lock().unwrap_or_else(|e| e.into_inner()) = TokenCache::new();
+}
+
 fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
-    let mut token = std::ptr::null_mut();
-    // SAFETY: an out pointer and an index.
-    let code = unsafe { (sl.get_new_frame_token)(&mut token, &index) };
-    (code == 0 && !token.is_null()).then_some(token)
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    let fetch = || {
+        let mut token = std::ptr::null_mut();
+        // SAFETY: an out pointer and an index.
+        let code = unsafe { (sl.get_new_frame_token)(&mut token, &index) };
+        (code == 0 && !token.is_null()).then_some(token)
+    };
+    if !crate::perf_flags::env_bool_default_on(&KEEP, "LARP_SL_TOKEN_CACHE", "Streamline frame tokens kept per frame") {
+        return fetch();
+    }
+    TOKENS.lock().unwrap_or_else(|e| e.into_inner()).get_or_fetch(index, fetch)
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::{TOKEN_SLOTS, TokenCache};
+
+    #[test]
+    fn frames_in_turn_take_one_token_each_and_a_reused_slot_forgets_its_frame() {
+        let mut cache = TokenCache::new();
+        let mut ring = [0u32; 6];
+        let mut calls = 0;
+        for id in [1, 2, 1, 2, 1, 3, 4, 5, 6, 1, 7, 7, 1] {
+            let token = cache.get_or_fetch(id, || {
+                let slot = calls % ring.len();
+                calls += 1;
+                ring[slot] = id;
+                Some(std::ptr::addr_of_mut!(ring[slot]).cast())
+            });
+            let slot = ring.iter().position(|&frame| frame == id).expect("the frame is in the ring");
+            assert_eq!(token, Some(std::ptr::addr_of_mut!(ring[slot]).cast()));
+        }
+        // Frame 7 took frame 1's slot: only frame 1 is asked for a second time.
+        assert_eq!(calls, 8);
+    }
+
+    #[test]
+    fn a_refused_token_is_not_kept_and_the_oldest_makes_room() {
+        let mut cache = TokenCache::new();
+        let mut tokens = [0u8; TOKEN_SLOTS + 1];
+        let mut token = |id: u32| Some(std::ptr::addr_of_mut!(tokens[id as usize - 1]).cast());
+        assert_eq!(cache.get_or_fetch(1, || None), None);
+        for id in 1..=TOKEN_SLOTS as u32 {
+            assert_eq!(cache.get_or_fetch(id, || token(id)), token(id));
+        }
+        for id in 1..=TOKEN_SLOTS as u32 {
+            assert_eq!(cache.get_or_fetch(id, || panic!("asked again for frame {id}")), token(id));
+        }
+        assert_eq!(cache.get_or_fetch(9, || token(9)), token(9));
+        assert_eq!(cache.get_or_fetch(1, || None), None);
+        assert_eq!(cache.get_or_fetch(2, || None), token(2));
+    }
 }
 
 /// Frame numbers given to Streamline are 32-bit and never 0.
@@ -2553,6 +2645,7 @@ pub(crate) fn resizing() {
     if !live() {
         return;
     }
+    clear_tokens();
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = state.as_mut().filter(|s| s.on) {

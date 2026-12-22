@@ -1785,12 +1785,25 @@ struct Feature {
 struct History {
     /// Context dispatches start at one. Zero means the feature has no history.
     next_dispatch: AtomicU64,
+    /// [`crate::host::now_us`] at the last evaluation.
+    evaluated_us: AtomicU64,
 }
+
+// Ported from LarpCity v1.4-rc.3, PR #239 (GPL-3.0-or-later), 2026-12-22.
+/// Dispatches in a row can lie on either side of a pause (alt-tab, a load) although the title
+/// reports a normal frame time: past this long between two evaluations the history is not reused.
+const MAX_HISTORY_GAP_US: u64 = 1_000_000;
 
 impl History {
     /// Called under the NGX lock, together with the evaluation.
     fn needs_reset(&self, dispatch: u64, title_reset: bool) -> bool {
-        title_reset || self.next_dispatch.load(Relaxed) != dispatch
+        self.needs_reset_at(dispatch, title_reset, crate::host::now_us())
+    }
+
+    fn needs_reset_at(&self, dispatch: u64, title_reset: bool, now_us: u64) -> bool {
+        title_reset
+            || self.next_dispatch.load(Relaxed) != dispatch
+            || now_us.saturating_sub(self.evaluated_us.load(Relaxed)) > MAX_HISTORY_GAP_US
     }
 
     /// Whether the feature has a history that `dispatch` does not follow:
@@ -1801,6 +1814,11 @@ impl History {
     }
 
     fn evaluated(&self, dispatch: u64, result: u32) {
+        self.evaluated_at(dispatch, result, crate::host::now_us());
+    }
+
+    fn evaluated_at(&self, dispatch: u64, result: u32, now_us: u64) {
+        self.evaluated_us.store(now_us, Relaxed);
         self.next_dispatch.store(if succeeded(result) { dispatch.wrapping_add(1) } else { 0 }, Relaxed);
     }
 }
@@ -4842,6 +4860,25 @@ mod tests {
         assert!(history.needs_reset(3, false));
         history.evaluated(3, NGX_SUCCESS);
         assert!(!history.needs_reset(4, false));
+    }
+
+    #[test]
+    fn a_pause_of_over_a_second_resets_history_once() {
+        let (history, other) = (History::default(), History::default());
+        for h in [&history, &other] {
+            assert!(h.needs_reset_at(1, false, 0));
+            h.evaluated_at(1, NGX_SUCCESS, 0);
+        }
+        assert!(!history.needs_reset_at(2, false, 16_000));
+        history.evaluated_at(2, NGX_SUCCESS, 16_000);
+        // Exactly one second is still followed.
+        assert!(!history.needs_reset_at(3, false, 1_016_000));
+        history.evaluated_at(3, NGX_SUCCESS, 1_016_000);
+        assert!(history.needs_reset_at(4, false, 2_016_001));
+        history.evaluated_at(4, NGX_SUCCESS, 2_016_001);
+        assert!(!history.needs_reset_at(5, false, 2_032_001));
+        // One feature's evaluations do not keep another's history alive.
+        assert!(other.needs_reset_at(2, false, 2_032_001));
     }
 
     #[test]
