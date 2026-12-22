@@ -411,6 +411,8 @@
         "setting.upscaler_mode.label": "Upscaler mode",
         "setting.upscaler_sharpening.about": "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. DittoSR sharpens by its own dittosr.ini (sharpness). The title's own sharpening never runs with an upscaler.",
         "setting.upscaler_sharpening.label": "Upscaler sharpening",
+        "setting.upscaler_stabilise.about": "Calms the fine shimmer that the game's half-size ray-traced reflections and shadows leave in DLSS's picture (hair, chrome, glossy surfaces). Temporal blends the last frames in where still pixels flicker, notch removes one-pixel patterns at native render size, on does both, strong also acts on moving pixels and may look softer. Not used with Ray Reconstruction, FSR or the game's own upscaler.",
+        "setting.upscaler_stabilise.label": "DLSS stabiliser (test)",
         "setting.vehicle_hd_count.about": "Vehicles in high detail at once.",
         "setting.vehicle_hd_count.label": "High-detail vehicles",
         "setting.vehicle_lod_bias.about": "Detail bias of vehicles.",

@@ -24,7 +24,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 
-if (-not $Channel) { $Channel = if ($Version -match 'TEST') { 'test' } else { 'stable' } }
+if (-not $Channel) { $Channel = if ($Version -match '-(TEST|rc\.)') { 'test' } else { 'stable' } }
 
 if (-not $Stub) {
     $kits = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Directory -ErrorAction SilentlyContinue |

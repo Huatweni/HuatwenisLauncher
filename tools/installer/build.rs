@@ -5,7 +5,7 @@ use std::{env, fs, path::PathBuf, process::Command};
 
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <assemblyIdentity version="2.1.3.0" processorArchitecture="amd64" name="Huatweni.Launcher.Setup" type="win32"/>
+  <assemblyIdentity version="2.1.4.0" processorArchitecture="amd64" name="Huatweni.Launcher.Setup" type="win32"/>
   <description>Huatweni's Launcher Setup</description>
   <dependency><dependentAssembly>
     <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
@@ -40,7 +40,7 @@ fn main() {
         rc.push_str("1 ICON \"setup.ico\"\n");
     }
     let ver = env::var("CARGO_PKG_VERSION").unwrap();
-    let parts: Vec<&str> = ver.split('.').collect();
+    let parts: Vec<&str> = ver.split('-').next().unwrap().split('.').collect();
     let comma = format!("{},{},{},0", parts[0], parts[1], parts.get(2).unwrap_or(&"0"));
     rc.push_str(&format!(
         r#"1 VERSIONINFO

@@ -4,6 +4,8 @@ Huatweni's Launcher combines **LMB (larp-more-better)** and **VODKA** in one Win
 
 [Download the Windows installer](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v2.1.3) | [Release history](https://github.com/Huatweni/HuatwenisLauncher/releases) | [Credits](CREDITS.md)
 
+The experimental 2.1.4-rc.1 build uses the **Test builds** channel. The stable download above remains at 2.1.3.
+
 ## Updating from 2.1.x
 
 2.1.0 Hotfix 3 uses version **2.1.3** so launchers on 2.1.0, 2.1.1 and 2.1.2 can detect it. Close the game, open the version menu at the bottom left and choose **Check for updates**. If your update feed is disabled, run the installer over your existing folder. Back up your settings and mods first.

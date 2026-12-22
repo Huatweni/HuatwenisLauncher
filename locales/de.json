@@ -414,6 +414,8 @@
         "setting.upscaler_mode.label": "Upscaler-Modus",
         "setting.upscaler_sharpening.about": "Schärfung des hochskalierten Bildes: FSR-eigenes RCAS, NVIDIA Image Scaling bei DLSS, keine beim Titel-Upscaler.",
         "setting.upscaler_sharpening.label": "Upscaler-Schärfung",
+        "setting.upscaler_stabilise.about": "Beruhigt das feine Flimmern, das die in halber Größe berechneten Raytracing-Spiegelungen und -Schatten des Spiels im DLSS-Bild hinterlassen (Haare, Chrom, glänzende Flächen). Temporal mischt an flimmernden ruhigen Stellen die letzten Bilder ein, Notch entfernt Ein-Pixel-Muster bei nativer Renderauflösung, An macht beides, Stark wirkt auch auf bewegte Pixel und kann weicher aussehen. Nicht aktiv mit Ray Reconstruction, FSR oder dem Upscaler des Spiels.",
+        "setting.upscaler_stabilise.label": "DLSS-Stabilisierung (Test)",
         "setting.vehicle_hd_count.about": "Gleichzeitige Fahrzeuge in hoher Detailstufe.",
         "setting.vehicle_hd_count.label": "HD-Fahrzeuge",
         "setting.vehicle_lod_bias.about": "Detail-Bias für Fahrzeuge.",

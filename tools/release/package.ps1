@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$InstallDir,
-    [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+(-TEST\d+)?$')][string]$Version,
+    [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+(-(TEST|rc\.)\d+)?$')][string]$Version,
     [string]$OutputRoot = "$HOME\Huatweni-Releases",
     # Staged menu payload, with paths relative to this directory. Defaults to InstallDir.
     [string]$MenuRoot,
@@ -19,7 +19,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 if ($BuildSetup -and $SetupExe) { throw 'Use -BuildSetup or -SetupExe individually.' }
-$Version = $Version.ToUpperInvariant()
+$Version = $Version.ToUpperInvariant().Replace('-RC.', '-rc.')
 $root = (Get-Item -LiteralPath $InstallDir).FullName
 $entries = 'huatweni-launcher.exe','bin/larp.exe','bin/larp-alderlake.exe','bin/version.json'
 if ($BeerRRSha256) {
@@ -222,7 +222,7 @@ if ($SetupExe) {
 $sums = Join-Path $dir SHA256SUMS
 [IO.File]::WriteAllText($sums, $sumLines, [Text.Encoding]::ASCII)
 $notes = Join-Path $dir release-notes.md
-$channel = if ($Version.Contains('-TEST')) { 'Experimental prerelease' } else { 'Stable release' }
+$channel = if ($Version.Contains('-')) { 'Experimental prerelease' } else { 'Stable release' }
 if ($hasPlugin) {
     $dl = "Downloads: $fullBase is the complete install. It contains the launcher, engines, all required runtime support files, Huatweni's Menu, ViceHook and the Discord presence plugin. $base is a small update package (launcher, engines, Huatweni's Menu and ViceHook) for people who already have the complete install."
     $dp = "Discord presence: works out of the box. Open the Discord desktop app and allow activity sharing before starting the game. To switch it off, go to Settings > Tools > Discord status. To use your own Discord app instead, replace client_id in mods\HuatweniPresence.ini with its Application ID; updates keep your own ID."
@@ -242,6 +242,18 @@ if ($hasPlugin) {
     ""
     "$channel."
     ""
+    if ($Version -eq '2.1.4-rc.1') {
+        "## Changes since 2.1.3"
+        ""
+        "- All engines adjust motion vectors when render size changes, reset DLSS history after gaps over one second and reuse Streamline frame tokens."
+        "- The standard engines reset native DLSS frame generation after a hitch and clear texture recovery delays once VRAM pressure subsides."
+        "- The standard engines add DLSS Stabiliser in F10. It starts off and is unavailable with Ray Reconstruction."
+        ""
+        "This candidate has no gameplay or benchmark results yet. Back up your settings before testing. Enable Test builds in the launcher to receive experimental updates. Leave it off to stay on stable releases."
+        ""
+        "## Installation"
+        ""
+    }
     if ($Version -eq '2.1.3') {
         "## What's new"
         ""

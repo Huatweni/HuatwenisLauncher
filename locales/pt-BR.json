@@ -410,6 +410,8 @@
         "setting.upscaler_mode.label": "Modo do upscaler",
         "setting.upscaler_sharpening.about": "Nitidez após upscaling: RCAS no FSR, NVIDIA Image Scaling no DLSS e nenhuma no upscaler do jogo.",
         "setting.upscaler_sharpening.label": "Nitidez do upscaler",
+        "setting.upscaler_stabilise.about": "Acalma a cintilação fina que os reflexos e sombras com ray tracing, calculados em metade do tamanho, deixam na imagem do DLSS (cabelo, cromados, superfícies brilhantes). Temporal mistura os últimos quadros onde pixels parados cintilam, entalhe remove padrões de um pixel na resolução nativa, ligado faz os dois, forte também age em pixels em movimento e pode parecer mais suave. Não é usado com Ray Reconstruction, FSR ou o upscaler do jogo.",
+        "setting.upscaler_stabilise.label": "Estabilizador do DLSS (teste)",
         "setting.vehicle_hd_count.about": "Veículos em alta definição ao mesmo tempo.",
         "setting.vehicle_hd_count.label": "Veículos em alta definição",
         "setting.vehicle_lod_bias.about": "Viés de detalhe de veículos.",

@@ -412,6 +412,8 @@
         "setting.upscaler_mode.label": "Modo del escalador",
         "setting.upscaler_sharpening.about": "Nitidez de la imagen escalada: la propia de FSR con FSR, NVIDIA Image Scaling con DLSS, ninguna con el escalador del juego. La nitidez del juego nunca se usa con un escalador.",
         "setting.upscaler_sharpening.label": "Nitidez del escalador",
+        "setting.upscaler_stabilise.about": "Calma el parpadeo fino que los reflejos y sombras con trazado de rayos, calculados a mitad de tamaño, dejan en la imagen de DLSS (pelo, cromados, superficies brillantes). Temporal mezcla los últimos fotogramas donde parpadean píxeles quietos, muesca elimina patrones de un píxel a resolución nativa, activado hace ambas cosas y fuerte actúa también sobre píxeles en movimiento y puede verse más suave. No se usa con Ray Reconstruction, FSR ni el escalador del juego.",
+        "setting.upscaler_stabilise.label": "Estabilizador de DLSS (prueba)",
         "setting.vehicle_hd_count.about": "Vehículos en alto detalle a la vez.",
         "setting.vehicle_hd_count.label": "Vehículos en alto detalle",
         "setting.vehicle_lod_bias.about": "Sesgo de detalle de los vehículos.",

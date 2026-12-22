@@ -410,6 +410,8 @@
         "setting.upscaler_mode.label": "Tryb skalera",
         "setting.upscaler_sharpening.about": "Wyostrzanie przeskalowanego obrazu: własne wyostrzanie FSR przy FSR, NVIDIA Image Scaling przy DLSS, brak przy własnym skalerze gry. DittoSR wyostrza według własnego pliku dittosr.ini (sharpness). Własne wyostrzanie gry nigdy nie działa razem ze skalerem.",
         "setting.upscaler_sharpening.label": "Wyostrzanie skalera",
+        "setting.upscaler_stabilise.about": "Uspokaja drobne migotanie, które odbicia i cienie śledzenia promieni liczone w połowie rozmiaru zostawiają w obrazie DLSS (włosy, chrom, błyszczące powierzchnie). Czasowy domieszkuje ostatnie klatki tam, gdzie migoczą nieruchome piksele, wycięcie usuwa jednopikselowe wzory w natywnej rozdzielczości, włączony robi jedno i drugie, mocny działa też na ruchome piksele i może wyglądać miękcej. Nie działa z Ray Reconstruction, FSR ani własnym skalowaniem gry.",
+        "setting.upscaler_stabilise.label": "Stabilizator DLSS (test)",
         "setting.vehicle_hd_count.about": "Liczba pojazdów jednocześnie w wysokiej szczegółowości.",
         "setting.vehicle_hd_count.label": "Pojazdy HD",
         "setting.vehicle_lod_bias.about": "Przesunięcie poziomu szczegółów pojazdów.",

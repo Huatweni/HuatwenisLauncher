@@ -1178,6 +1178,7 @@ fn sweep() {
     }.enqueue();
     crate::rt::trim_spare_slabs();
     crate::rt::prune_obsolete_live();
+    crate::stabilise::reclaim_idle();
     crate::heaps::trim_idle();
     crate::card_pool::trim(2);
     crate::copyslab::warm();

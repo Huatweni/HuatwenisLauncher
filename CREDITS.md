@@ -1,5 +1,11 @@
 # Credits and Build Lineage
 
+## LarpCity
+
+Thanks to the [LarpCity larp contributors](https://git.larpcity.xyz/larpcity/larp/releases/tag/v1.4-rc.3) for v1.4-rc.3 (5b93652c714aeb6d8fda39e1b26be3501d85e054, GPL-3.0-or-later). See [LICENSE](LICENSE) for the license text.
+
+On 22 December 2026 we adapted #537, #239 and the Streamline token cache from #374 for both standard engines and Beer RR. The standard engines also include #375, #675, #690 and Logan's texture recovery change #708.
+
 ## Huatweni's Menu
 
 Huatweni's Menu ships with the launcher. It is a renamed and themed build of Kerosene 0.13.0 by ACDevkit and the Kerosene contributors (MIT). It is loaded with ViceHook by Ethan Aldrich. Its Body Shape feature builds on work by KLVS and Z-ROX. License and third-party notices are included with the download.

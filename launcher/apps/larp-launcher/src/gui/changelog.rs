@@ -7,6 +7,17 @@ pub(crate) const CHANGELOG: u32 = 1070;
 /// (version, date, changes), newest first. The first entry is this build's version.
 pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
     (
+        "2.1.4-rc.1",
+        "22 Dec 2026",
+        &[
+            "Experimental release candidate. Keep a backup of your settings before testing.",
+            "All engines adjust motion vectors when render size changes, reset DLSS history after gaps over one second and reuse Streamline frame tokens.",
+            "Standard engines reset native DLSS frame generation after a hitch and clear texture recovery delays after VRAM pressure subsides.",
+            "Standard engines add DLSS Stabiliser in F10. It starts off and is unavailable with Ray Reconstruction.",
+            "Turn on Test builds to receive release candidates. Stable updates remain available.",
+        ],
+    ),
+    (
         "2.1.3",
         "22 Dec 2026",
         &[
@@ -320,17 +331,19 @@ pub(crate) const VERSION: &str = CHANGES[0].0;
 fn listed(test_builds: bool) -> Vec<&'static (&'static str, &'static str, &'static [&'static str])> {
     CHANGES
         .iter()
-        .filter(|(version, ..)| test_builds || !version.contains("-TEST"))
+        .filter(|(version, ..)| test_builds || !version.contains('-'))
         .collect()
 }
 
 #[test]
 fn test_versions_need_test_builds() {
-    assert_eq!(listed(true).len(), CHANGES.len());
+    let all = listed(true);
+    assert_eq!(all.len(), CHANGES.len());
+    assert_eq!(all[0].0, VERSION);
     let stable = listed(false);
     assert!(stable.len() < CHANGES.len());
-    assert!(stable.iter().all(|c| !c.0.contains("TEST")));
-    assert_eq!(stable[0].0, VERSION);
+    assert!(stable.iter().all(|c| !c.0.contains('-')));
+    assert_eq!(stable[0].0, "2.1.3");
     assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
 }
 

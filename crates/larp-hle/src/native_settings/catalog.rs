@@ -135,6 +135,7 @@ rows! {
         UpscaleQuality => "Upscaling Quality",
         FrameGen => "Frame Generation",
         SharpenMode => "Sharpening Mode",
+        Stabilise => "DLSS Stabiliser",
         Sharpening => "Sharpening",
         Reflex => "NVIDIA Reflex",
         RayReconstruction => "DLSS Ray Reconstruction",
@@ -637,7 +638,7 @@ mod tests {
         assert_eq!(ids, native);
         for (tab, expected) in [
             (DISPLAY_TAB, 9),
-            (GRAPHICS_TAB, 20),
+            (GRAPHICS_TAB, 21),
             (CONTROLS_TAB, 10),
             (UI_TAB, 1),
         ] {
@@ -657,7 +658,7 @@ mod tests {
         let captions: usize = ROWS.iter().filter(|row| row.control() == Control::Choice)
             .map(|row| row.option_count() as usize).sum();
         // Includes the two new 16:10 labels. Combined row captions are counted above.
-        assert_eq!(seen.len(), 464 + captions);
+        assert_eq!(seen.len(), 472 + captions);
     }
 
     #[test]
@@ -745,6 +746,7 @@ mod tests {
                 "Upscaling Quality",
                 "Frame Generation",
                 "Sharpening Mode",
+                "DLSS Stabiliser",
                 "Sharpening",
                 "NVIDIA Reflex",
                 "DLSS Ray Reconstruction",

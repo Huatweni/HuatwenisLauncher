@@ -823,7 +823,7 @@ pub fn env_value(s: &Setting, text: &str) -> Option<f64> {
                 .filter(|v| (50.0..=90.0).contains(v)),
         },
         // One of the option's own values, by its text.
-        Target::HudPlacement | Target::HudScale | Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Stabilise => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three, 5 four, 6 five.
         Target::FrameGeneration => match text.trim() {
@@ -1019,6 +1019,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::RrScale => larp_gpu::dlss::ask_rr_scale(value),
         Target::RrPreset => larp_gpu::dlss::ask_rr_preset(value.map(|v| v.round() as u32)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::Stabilise => larp_gpu::stabilise::ask(larp_gpu::stabilise::Mode::of_value(value)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
@@ -1080,6 +1081,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
+        Target::Stabilise => larp_gpu::stabilise::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
@@ -1839,6 +1841,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Stabilise
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -1893,6 +1896,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Stabilise
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -2855,4 +2859,22 @@ mod tests {
         assert_eq!(opts[2].wanted, None, "off-grid peak nits passes exact startup float without snapping");
         assert_eq!(opts[3].wanted, parse(gamma, "2.2").unwrap(), "gamma 2.2 maps to choice 1.0, not 2.2");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn the_stabiliser_takes_its_modes_by_name_and_is_off_unset() {
+    use larp_gpu::stabilise::Mode;
+    let s = SETTINGS.iter().find(|s| s.key == "upscaler_stabilise").expect("the stabiliser's setting");
+    assert_eq!(s.env, Some("LARP_DLSS_STABILISE"));
+    assert_eq!(s.target.layer_default(), Some(Mode::DEFAULT.name()));
+    assert_eq!(Mode::of_value(None), Mode::Off);
+    let modes = [Mode::Off, Mode::Notch, Mode::Temporal, Mode::On, Mode::Strong];
+    assert_eq!(s.choices.len(), modes.len());
+    for (choice, mode) in s.choices.iter().zip(modes) {
+        assert_eq!(choice.text, mode.name());
+        assert_eq!(env_value(s, choice.text).map(|v| Mode::of_value(Some(v))), Some(mode));
+    }
+    assert_eq!(env_value(s, "STRONG"), Some(4.0));
+    assert!(env_value(s, "5").is_none() && env_value(s, "mirrors").is_none());
 }

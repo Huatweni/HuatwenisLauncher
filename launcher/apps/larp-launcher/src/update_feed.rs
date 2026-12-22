@@ -666,6 +666,29 @@ mod tests {
     }
 
     #[test]
+    fn github_rc_is_opt_in_until_final() {
+        let rc = "2.1.4-rc.1";
+        let releases = gh_json()
+            .replace("1.6.5-TEST6", rc)
+            .replace("1.6.3", "2.1.3")
+            .replace("2.1.4-rc.1.zip\"}", &format!(r#"2.1.4-rc.1.zip","digest":"sha256:{H}"}} "#));
+        let http = FakeHttp(releases.clone());
+        assert!(is_test_build(rc));
+        let check_rc = |enabled| {
+            check("github:o/r", Channel::from_test_builds(enabled), "2.1.3", &http).unwrap()
+        };
+        assert!(matches!(check_rc(false), UpdateStatus::UpToDate(_)));
+        assert!(matches!(check_rc(true), UpdateStatus::UpdateAvailable(i) if i.version == rc));
+        let final_http = FakeHttp(releases.replace("2.1.3", "2.1.4"));
+        for channel in [Channel::Stable, Channel::Test] {
+            assert!(matches!(
+                check("github:o/r", channel, rc, &final_http).unwrap(),
+                UpdateStatus::UpdateAvailable(i) if i.version == "2.1.4"
+            ));
+        }
+    }
+
+    #[test]
     fn github_check_channels() {
         let http = FakeHttp(gh_json());
         match check("github:o/r", Channel::Test, "1.6.3", &http).unwrap() {

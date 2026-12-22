@@ -1770,6 +1770,43 @@ struct WarpBatch {
     generated: u32,
 }
 
+// After LarpCity v1.4-rc.3, PR #375 (GPL-3.0-or-later), 2026-12-22, with the hitch test
+// Streamline's path already uses here.
+/// Whether the pictures generated to this frame are made without the one before it: where the
+/// caller says so (`anew`), or where `checked` and `step`, the time since the title's present
+/// before, is a hitch against the `usual` one. The feature would else stretch its motion over
+/// the gap, which shows as a smear behind the hitch.
+fn starts_anew(checked: bool, usual: &mut Option<Duration>, step: Duration, anew: bool) -> bool {
+    if anew || !checked {
+        *usual = None;
+        return anew;
+    }
+    crate::slfg::history_gap(usual, step)
+}
+
+#[cfg(test)]
+#[test]
+fn a_hitch_starts_dlss_frame_generation_anew_once() {
+    let ms = Duration::from_millis;
+    let mut usual = None;
+    assert!(starts_anew(true, &mut usual, ms(16), true));
+    for _ in 0..30 {
+        assert!(!starts_anew(true, &mut usual, ms(16), false));
+    }
+    assert!(starts_anew(true, &mut usual, ms(250), false));
+    // Back at the usual rate, and through a slower stretch that lasts: no further one.
+    assert!(!starts_anew(true, &mut usual, ms(16), false));
+    assert!(!starts_anew(true, &mut usual, ms(16), false));
+    assert!(starts_anew(true, &mut usual, ms(120), false));
+    for _ in 0..5 {
+        assert!(!starts_anew(true, &mut usual, ms(120), false));
+    }
+    // Another generator, or the check switched off: only what the caller says.
+    assert!(!starts_anew(false, &mut usual, ms(900), false));
+    assert!(starts_anew(false, &mut usual, ms(16), true));
+    assert_eq!(usual, None);
+}
+
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 /// Outcome of submitting one of [`Presenting`]'s command lists.
@@ -1852,6 +1889,8 @@ struct Presenting {
     anew: bool,
     /// The time between the title's last two presents.
     step: Duration,
+    /// The usual one, for telling a hitch from it ([`starts_anew`]).
+    usual: Option<Duration>,
     failures: u32,
     /// True after a single transient `0xBAD0_0002` (`PlatformError`) evaluation
     /// triggered a clean NGX feature recreate with `DLSSG.Reset = 1`.
@@ -2153,6 +2192,7 @@ impl Presenting {
             was_bare: false,
             anew: true,
             step: Duration::from_micros(33_333),
+            usual: None,
             failures: 0,
             platform_error_retried: false,
         })
@@ -4106,7 +4146,9 @@ fn present_frame(
             return out;
         }
     }
-    let base_reset = p.anew || inputs.reset || p.earlier.is_none();
+    let anew = p.anew || inputs.reset || p.earlier.is_none();
+    let checked = generator == Generator::Dlss && crate::slfg::hitch_reset();
+    let base_reset = starts_anew(checked, &mut p.usual, p.step, anew);
     let earlier = p.earlier.unwrap_or(view);
     let mut feature = p.feature.clone().filter(|f| each != 0 && f.made_for == wanted);
     // Drain and release any superseded `NgxFeature` BEFORE creating the replacement
