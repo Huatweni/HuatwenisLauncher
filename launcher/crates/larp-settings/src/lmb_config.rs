@@ -90,6 +90,7 @@ pub struct DisplayConfig {
     pub frame_pacing: String,
     pub vsync_before_auto: bool,
     pub frame_rate: u32,
+    pub adaptive_pacing: bool,
     pub vsync: bool,
     pub no_tearing: bool,
     pub hdr: bool,
@@ -115,6 +116,7 @@ impl Default for DisplayConfig {
             frame_pacing: "manual".into(),
             vsync_before_auto: false,
             frame_rate: 0,
+            adaptive_pacing: true,
             vsync: false,
             no_tearing: false,
             hdr: false,
@@ -541,6 +543,7 @@ impl LmbConfig {
             }
         }
         write_u32(&mut out, "frame_rate", copy.display.frame_rate);
+        write_bool(&mut out, "adaptive_pacing", copy.display.adaptive_pacing);
         write_bool(&mut out, "vsync", copy.display.vsync);
         write_bool(&mut out, "no_tearing", copy.display.no_tearing);
         write_bool(&mut out, "hdr", copy.display.hdr);
@@ -1301,6 +1304,11 @@ impl LmbConfig {
                         self.display.frame_rate = n;
                     }
                 }
+                "adaptive_pacing" => {
+                    if let Some(b) = as_bool(&val) {
+                        self.display.adaptive_pacing = b;
+                    }
+                }
                 "vsync" => {
                     if let Some(b) = as_bool(&val) {
                         self.display.vsync = b;
@@ -2059,6 +2067,18 @@ fn write_extras(out: &mut String, extras: Option<&Map<TomlValue>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_pacing_roundtrip_preserves_manual_choices() {
+        let mut cfg = LmbConfig::parse("[graphics]\ndlss_preset = \"m\"\n").unwrap();
+        assert!(cfg.display.adaptive_pacing);
+        for enabled in [false, true] {
+            cfg.display.adaptive_pacing = enabled;
+            let saved = LmbConfig::parse(&cfg.serialize()).unwrap();
+            assert_eq!(saved.display.adaptive_pacing, enabled);
+            assert_eq!(saved.graphics.dlss_preset, "m");
+        }
+    }
 
     #[test]
     fn roundtrip_and_windows_paths() {

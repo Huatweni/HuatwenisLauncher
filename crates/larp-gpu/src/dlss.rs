@@ -1241,6 +1241,32 @@ pub fn set_sr_preset(name: &str) {
     BOOT_RESET_PENDING.store(true, Relaxed);
 }
 
+fn sr_for_adapter(preset: u32, name: &str) -> u32 {
+    // Only GeForce 40/50 models use the quality-dependent K/M/L split.
+    let split = name.split_once("RTX ").is_some_and(|(_, tail)| {
+        let model = tail.split_whitespace().next().unwrap_or("");
+        (model.starts_with("40") || model.starts_with("50"))
+            && model.len() == 4
+            && model.bytes().all(|b| b.is_ascii_digit())
+            && !model.ends_with("00")
+    });
+    if preset == PRESET_DEFAULT && !split { PRESET_K } else { preset }
+}
+
+#[test]
+fn sr_auto_depends_on_gpu_and_preserves_manual_models() {
+    for name in ["", "RTX 2080", "NVIDIA GeForce RTX 3080 Ti", "Quadro RTX 5000"] {
+        assert_eq!(sr_for_adapter(PRESET_DEFAULT, name), PRESET_K);
+        assert_eq!(sr_for_adapter(PRESET_M, name), PRESET_M);
+    }
+    for name in ["NVIDIA GeForce RTX 4070 Laptop GPU", "RTX 5090"] {
+        let auto = sr_for_adapter(PRESET_DEFAULT, name);
+        assert_eq!(effective_sr_preset(auto, 0), PRESET_M);
+        assert_eq!(effective_sr_preset(auto, 3), PRESET_L);
+        assert_eq!(effective_sr_preset(auto, 1), PRESET_K);
+    }
+}
+
 fn current_preset(ngx: &Ngx, rr: bool) -> u32 {
     if rr {
         match ASKED_RR_PRESET.load(Relaxed) {
@@ -1248,10 +1274,17 @@ fn current_preset(ngx: &Ngx, rr: bool) -> u32 {
             asked => asked,
         }
     } else {
-        match ASKED_SR_PRESET.load(Relaxed) {
+        let requested = match ASKED_SR_PRESET.load(Relaxed) {
             u32::MAX => ngx.preset,
             preset => preset,
+        };
+        if requested != PRESET_DEFAULT {
+            return requested;
         }
+        static AUTO: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *AUTO.get_or_init(|| {
+            crate::host::host().map_or(PRESET_K, |host| sr_for_adapter(requested, &host.adapter_specs().0))
+        })
     }
 }
 

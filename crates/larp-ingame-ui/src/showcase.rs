@@ -414,6 +414,44 @@ mod tests {
     use crate::host::ToastKind;
     use crate::shell::{HudMode, SheetState, ToastState};
 
+    #[test]
+    fn adaptive_pacing_preview() {
+        use larp_ui::raster::{Image, render};
+        use larp_ui::shade::UiParams;
+        use larp_ui::text::ATLAS_SIZE;
+
+        let mut d = Driver::new(Settings::defaults());
+        d.feed_until(8.0);
+        d.chord();
+        d.wait(0.3);
+        d.pad(PadButton::Rb);
+        d.pad(PadButton::Rb);
+        let id = SettingId::AdaptivePacing;
+        for _ in 0..SettingId::ALL.len() {
+            if d.shell.focused() == Some(id) {
+                break;
+            }
+            d.pad(PadButton::DpadDown);
+        }
+        assert_eq!(d.shell.focused(), Some(id));
+        let spec = OutputSpec::new(1280, 720, 1);
+        let mut text = TextSystem::new();
+        for (stamp, enabled, file) in [(1, true, "pacing-on.png"), (2, false, "pacing-off.png")] {
+            if !enabled {
+                d.pad(PadButton::DpadLeft);
+            }
+            d.wait(0.5);
+            assert_eq!(d.shell.settings().is_on(id), enabled);
+            let mut packet = FramePacket::with_capacity();
+            d.shell.build(&mut packet, &mut text, spec, stamp).unwrap();
+            if let Some(dir) = std::env::var_os("LARP_UI_PREVIEW_DIR") {
+                let bg = Image { width: 1280, height: 720, rgba: [61, 85, 99, 255].repeat(1280 * 720) };
+                let image = render(&packet, &bg, text.atlas().pixels(), ATLAS_SIZE, UiParams::default());
+                larp_ui::soft::write_png(&image, &std::path::PathBuf::from(dir).join(file)).unwrap();
+            }
+        }
+    }
+
     const SPEC: OutputSpec = OutputSpec::new(3840, 2160, 1);
 
     #[test]

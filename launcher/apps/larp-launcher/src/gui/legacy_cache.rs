@@ -398,12 +398,28 @@ mod tests {
         assert!(root.join(OLD).is_dir());
         Ok(())
     }
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as link;
+
+    /// A directory symlink, or a junction where Windows withholds the symlink
+    /// privilege (error 1314). Both are reparse points the cleanup must refuse.
+    #[cfg(windows)]
+    fn link(target: &Path, at: &Path) -> std::io::Result<()> {
+        match std::os::windows::fs::symlink_dir(target, at) {
+            Err(e) if e.raw_os_error() == Some(1314) => {
+                let made = std::process::Command::new("cmd")
+                    .args(["/d", "/c", "mklink", "/J"])
+                    // mklink reads a forward slash as a switch.
+                    .args([at, target].map(|p| p.components().collect::<std::path::PathBuf>()))
+                    .stdout(std::process::Stdio::null())
+                    .status()?;
+                if made.success() { Ok(()) } else { Err(e) }
+            }
+            other => other,
+        }
+    }
     #[test]
     fn top_level_nested_and_active_links_are_refused() -> Result<()> {
-        #[cfg(unix)]
-        use std::os::unix::fs::symlink as link;
-        #[cfg(windows)]
-        use std::os::windows::fs::symlink_dir as link;
         for location in [OLD, "cache-w5-experimental/nested", CURRENT] {
             let d = tempfile::tempdir()?;
             let root = d.path();
@@ -424,10 +440,6 @@ mod tests {
     }
     #[test]
     fn root_link_and_non_directory_refused() -> Result<()> {
-        #[cfg(unix)]
-        use std::os::unix::fs::symlink as link;
-        #[cfg(windows)]
-        use std::os::windows::fs::symlink_dir as link;
         let d = tempfile::tempdir()?;
         let root = d.path().join("install");
         fs::create_dir(&root)?;

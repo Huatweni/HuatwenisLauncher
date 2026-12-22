@@ -1,23 +1,34 @@
-//! Keeps mouse buttons from the title while the shader screen is up.
+//! Keeps clicks and key presses from the title while the shader screen is up.
 //!
 //! The window-procedure gate in [`super::mouse`] is not enough: a mod in the
-//! game folder (TrueKeys) subclasses the window above ours and reads the mouse
-//! through `GetAsyncKeyState` and raw input, so a left click could still start
-//! loading. While input is held this blocks button presses with a low-level
-//! hook (no window message, no async key state) and takes the process's raw
-//! mouse registration away, which such a hook does not cover. Both are put
-//! back as they were once the screen is gone; nothing stays installed in play.
+//! game folder (TrueKeys) subclasses the window above ours and reads keys and
+//! the mouse itself, so a left click could still start loading. Three gates,
+//! all open again once the screen is gone:
+//!
+//! - a message filter on the window's thread, which runs before every window
+//!   procedure and turns presses into `WM_NULL`;
+//! - TrueKeys' saved `GetAsyncKeyState` pointer, swapped for one that reads
+//!   "up" meanwhile;
+//! - as an extra, a low-level mouse hook, put back every second since Windows
+//!   drops one that answers late, and the raw mouse registration taken away.
 
+use std::cell::Cell;
 use std::sync::Once;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_PROTECTION_FLAGS, PAGE_READWRITE, PAGE_WRITECOPY,
+    VirtualQuery,
+};
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcessId, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::Input::{
     GetRegisteredRawInputDevices, RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices,
 };
@@ -25,6 +36,199 @@ use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 /// Buttons whose press was swallowed and whose release is still to come.
 static HELD: AtomicU32 = AtomicU32::new(0);
+/// The same, for the window thread's messages.
+static QUEUED: AtomicU32 = AtomicU32::new(0);
+/// Keys, by scan code, pressed during the screen and not yet pressed afresh.
+static TYPED: Latch = Latch::new();
+/// Virtual keys TrueKeys saw down during the screen and not yet up.
+static POLLED: Latch = Latch::new();
+
+/// Clicks and keys kept by the low-level hook and by the message filter.
+static KEPT_HOOK: AtomicU64 = AtomicU64::new(0);
+static KEPT_MESSAGES: AtomicU64 = AtomicU64::new(0);
+/// TrueKeys' saved pointers to `GetAsyncKeyState` swapped for [`key_state`].
+static SWAPPED: AtomicUsize = AtomicUsize::new(0);
+
+/// 256 bits, one per key.
+struct Latch([AtomicU64; 4]);
+
+impl Latch {
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; 4])
+    }
+
+    fn set(&self, key: usize, on: bool) {
+        let (word, bit) = (&self.0[(key >> 6) & 3], 1u64 << (key & 63));
+        if on {
+            word.fetch_or(bit, Ordering::Relaxed);
+        } else {
+            word.fetch_and(!bit, Ordering::Relaxed);
+        }
+    }
+
+    fn get(&self, key: usize) -> bool {
+        self.0[(key >> 6) & 3].load(Ordering::Relaxed) & (1 << (key & 63)) != 0
+    }
+}
+
+/// Whether TrueKeys is to read `key` as up: all of the screen, and after it
+/// while a key that was down during it stays down.
+fn hide_poll(key: usize, down: bool, blocked: bool, latch: &Latch) -> bool {
+    if !down {
+        latch.set(key, false);
+        return blocked;
+    }
+    if blocked {
+        latch.set(key, true);
+    }
+    latch.get(key)
+}
+
+/// Whether a window message is kept from every window procedure. `WM_SYSKEYDOWN`
+/// passes so Alt+Tab and Alt+F4 keep working.
+fn keep_message(
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    blocked: bool,
+    buttons: &AtomicU32,
+    keys: &Latch,
+) -> bool {
+    let button = match message {
+        wm::WM_LBUTTONDBLCLK => wm::WM_LBUTTONDOWN,
+        wm::WM_RBUTTONDBLCLK => wm::WM_RBUTTONDOWN,
+        wm::WM_MBUTTONDBLCLK => wm::WM_MBUTTONDOWN,
+        wm::WM_XBUTTONDBLCLK => wm::WM_XBUTTONDOWN,
+        other => other,
+    };
+    let scan = (lparam as usize >> 16) & 0xff;
+    match message {
+        wm::WM_KEYDOWN => {
+            // Bit 30: an autorepeat of a key already down.
+            if blocked || lparam & (1 << 30) == 0 {
+                keys.set(scan, blocked);
+            }
+            blocked || keys.get(scan)
+        }
+        wm::WM_CHAR => blocked || keys.get(scan),
+        _ => swallow(button, wparam as u32, || blocked, buttons),
+    }
+}
+
+/// Runs on the window's thread as it takes each message, before the title or a
+/// mod can see it.
+unsafe extern "system" fn message_hook(code: i32, wparam: usize, lparam: isize) -> isize {
+    if code >= 0 {
+        // SAFETY: a `WH_GETMESSAGE` hook's `lparam` is the message being taken.
+        let msg = unsafe { &mut *(lparam as *mut wm::MSG) };
+        if matches!(msg.message, wm::WM_KEYFIRST..=wm::WM_KEYLAST | wm::WM_MOUSEFIRST..=wm::WM_MOUSELAST) {
+            // SAFETY: no arguments.
+            let now = unsafe { GetTickCount64() };
+            let blocked = blocked()
+                || super::mouse::queued_before_release(
+                    larp_gpu::overlay::ingame::boot_release_ms(),
+                    now,
+                    msg.time,
+                );
+            if keep_message(msg.message, msg.wParam, msg.lParam, blocked, &QUEUED, &TYPED) {
+                msg.message = wm::WM_NULL;
+                KEPT_MESSAGES.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    // SAFETY: the hook's own arguments, passed on.
+    unsafe { wm::CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_BLOCKED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn blocked() -> bool {
+    #[cfg(test)]
+    if TEST_BLOCKED.get() {
+        return true;
+    }
+    super::warmup_blocks_input()
+}
+
+/// Filters this thread's messages from now on. Once per thread.
+fn filter_this_thread() {
+    thread_local!(static FILTERED: Cell<bool> = const { Cell::new(false) });
+    if FILTERED.replace(true) {
+        return;
+    }
+    // SAFETY: a hook procedure in this module, on the calling thread only.
+    let hook = unsafe {
+        wm::SetWindowsHookExW(
+            wm::WH_GETMESSAGE,
+            Some(message_hook),
+            std::ptr::null_mut(),
+            windows_sys::Win32::System::Threading::GetCurrentThreadId(),
+        )
+    };
+    if hook.is_null() {
+        tracing::warn!("input: the window thread's messages could not be filtered");
+    }
+}
+
+/// What TrueKeys calls in place of `GetAsyncKeyState`.
+unsafe extern "system" fn key_state(key: i32) -> i16 {
+    // SAFETY: forwards the caller's argument.
+    let state = unsafe { GetAsyncKeyState(key) };
+    if hide_poll(key as usize & 0xff, state < 0, blocked(), &POLLED) { 0 } else { state }
+}
+
+/// Replaces every aligned `from` in the writable pages of the allocation at
+/// `base` with `to`; returns how many.
+///
+/// # Safety
+///
+/// `base` is the start of a live allocation, and `to` does what `from` does.
+unsafe fn swap_pointers(base: usize, from: usize, to: usize) -> usize {
+    const WRITABLE: PAGE_PROTECTION_FLAGS = PAGE_READWRITE | PAGE_WRITECOPY;
+    let mut at = base;
+    let mut swapped = 0;
+    loop {
+        let mut region = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a query into a local of the right size.
+        let got = unsafe { VirtualQuery(at as *const _, &mut region, size_of_val(&region)) };
+        if got == 0 || region.AllocationBase as usize != base {
+            return swapped;
+        }
+        let end = region.BaseAddress as usize + region.RegionSize;
+        if region.State == MEM_COMMIT && WRITABLE & region.Protect != 0 {
+            for slot in (at..end).step_by(size_of::<usize>()) {
+                // SAFETY: an aligned word in a committed, writable region.
+                let word = unsafe { AtomicUsize::from_ptr(slot as *mut usize) };
+                if word.load(Ordering::Relaxed) == from
+                    && word.compare_exchange(from, to, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+                {
+                    swapped += 1;
+                }
+            }
+        }
+        at = end;
+    }
+}
+
+/// Swaps TrueKeys' saved `GetAsyncKeyState`, once it has looked it up.
+fn gate_truekeys() {
+    // TrueKeys goes by the FidelityFX loader's name in the game folder.
+    let Some(base) = crate::runtime::image_named("amd_fidelityfx_loader_xbox.dll") else {
+        return;
+    };
+    // SAFETY: NUL-terminated names of a module that is loaded.
+    let real = unsafe {
+        GetProcAddress(GetModuleHandleW(windows_sys::w!("user32.dll")), c"GetAsyncKeyState".as_ptr().cast())
+    };
+    let Some(real) = real else { return };
+    let ours: unsafe extern "system" fn(i32) -> i16 = key_state;
+    // SAFETY: a mapped title image; the replacement has the same signature.
+    let swapped = unsafe { swap_pointers(base, real as usize, ours as usize) };
+    SWAPPED.fetch_add(swapped, Ordering::Relaxed);
+}
 
 /// Whether a mouse event is kept from the process. A press is swallowed while
 /// input is held and the click is on the game; its release is swallowed too,
@@ -80,8 +284,9 @@ unsafe extern "system" fn hook(code: i32, wparam: usize, lparam: isize) -> isize
     if code >= 0 {
         // SAFETY: a low-level mouse hook's `lparam` is its `MSLLHOOKSTRUCT`.
         let event = unsafe { &*(lparam as *const wm::MSLLHOOKSTRUCT) };
-        let blocked = || super::warmup_blocks_input() && on_our_window(event.pt);
+        let blocked = || blocked() && on_our_window(event.pt);
         if swallow(wparam as u32, event.mouseData, blocked, &HELD) {
+            KEPT_HOOK.fetch_add(1, Ordering::Relaxed);
             return 1;
         }
     }
@@ -90,7 +295,7 @@ unsafe extern "system" fn hook(code: i32, wparam: usize, lparam: isize) -> isize
 }
 
 /// The process's raw mouse registration, if it has one.
-fn raw_mouse() -> Option<RAWINPUTDEVICE> {
+pub(super) fn raw_mouse() -> Option<RAWINPUTDEVICE> {
     let size = size_of::<RAWINPUTDEVICE>() as u32;
     // SAFETY: an all-zero registration is a valid empty one.
     let mut list: [RAWINPUTDEVICE; 16] = unsafe { std::mem::zeroed() };
@@ -108,21 +313,51 @@ fn register(device: &RAWINPUTDEVICE) {
     unsafe { RegisterRawInputDevices(device, 1, size_of::<RAWINPUTDEVICE>() as u32) };
 }
 
+const REHOOK: Duration = Duration::from_secs(1);
+
+fn low_level_hook() -> wm::HHOOK {
+    // SAFETY: a hook procedure in this module, run by this thread's message loop.
+    unsafe { wm::SetWindowsHookExW(wm::WH_MOUSE_LL, Some(hook), GetModuleHandleW(std::ptr::null()), 0) }
+}
+
+fn unhook(hook: wm::HHOOK) {
+    if !hook.is_null() {
+        // SAFETY: a hook this thread installed.
+        unsafe { wm::UnhookWindowsHookEx(hook) };
+    }
+}
+
 fn run() {
     // SAFETY: this thread's own priority.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
     let mut installed: wm::HHOOK = std::ptr::null_mut();
+    let mut since = Instant::now();
     let mut taken: Option<RAWINPUTDEVICE> = None;
+    let mut held_since: Option<Instant> = None;
     loop {
-        let warming = super::warmup_blocks_input();
+        let warming = blocked();
+        if warming && held_since.is_none() {
+            held_since = Some(Instant::now());
+            tracing::info!("input: held while shaders compile");
+        } else if !warming && let Some(began) = held_since.take() {
+            tracing::info!(
+                seconds = began.elapsed().as_secs(),
+                clicks_kept_by_hook = KEPT_HOOK.swap(0, Ordering::Relaxed),
+                messages_kept = KEPT_MESSAGES.swap(0, Ordering::Relaxed),
+                truekeys_key_reads_gated = SWAPPED.load(Ordering::Relaxed),
+                "input: released, the shader screen is gone"
+            );
+        }
         let pending = HELD.load(Ordering::Relaxed) != 0;
         if warming {
-            if installed.is_null() {
-                // SAFETY: a hook procedure in this module, run by this thread's message loop.
-                installed = unsafe {
-                    wm::SetWindowsHookExW(wm::WH_MOUSE_LL, Some(hook), GetModuleHandleW(std::ptr::null()), 0)
-                };
+            if installed.is_null() || since.elapsed() >= REHOOK {
+                let fresh = low_level_hook();
+                if !fresh.is_null() {
+                    unhook(std::mem::replace(&mut installed, fresh));
+                    since = Instant::now();
+                }
             }
+            gate_truekeys();
             // Again every turn: the title or a mod may register during the wait.
             if let Some(device) = raw_mouse() {
                 taken = Some(device);
@@ -133,11 +368,7 @@ fn run() {
                 });
             }
         } else if !pending {
-            if !installed.is_null() {
-                // SAFETY: the hook installed above.
-                unsafe { wm::UnhookWindowsHookEx(installed) };
-                installed = std::ptr::null_mut();
-            }
+            unhook(std::mem::replace(&mut installed, std::ptr::null_mut()));
             if let Some(device) = taken.take()
                 && raw_mouse().is_none()
             {
@@ -159,8 +390,10 @@ fn run() {
     }
 }
 
-/// Starts the watcher, once, when the title first has a window.
+/// Called on the window's thread for each of its messages: filters that
+/// thread and starts the watcher, once.
 pub(super) fn start() {
+    filter_this_thread();
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
         if let Err(e) = std::thread::Builder::new().name("larp-warmup-mouse".into()).spawn(run) {
@@ -208,6 +441,81 @@ mod tests {
         register(&taken);
         assert!(raw_mouse().is_some());
         register(&RAWINPUTDEVICE { dwFlags: RIDEV_REMOVE, ..mouse });
+    }
+
+    #[test]
+    fn presses_on_the_shader_screen_are_kept_from_window_procedures() {
+        let (buttons, keys) = (AtomicU32::new(0), Latch::new());
+        let kept = |message, lparam, blocked| keep_message(message, 0, lparam, blocked, &buttons, &keys);
+        let space = 0x39 << 16;
+        let repeat = space | 1 << 30;
+        assert!(kept(wm::WM_LBUTTONDOWN, 0, true));
+        assert!(kept(wm::WM_LBUTTONDBLCLK, 0, true));
+        assert!(kept(wm::WM_LBUTTONUP, 0, false));
+        assert!(kept(wm::WM_KEYDOWN, space, true));
+        // Still held after the screen: its repeats are kept, a fresh press is not.
+        assert!(kept(wm::WM_KEYDOWN, repeat, false));
+        assert!(kept(wm::WM_CHAR, repeat, false));
+        assert!(!kept(wm::WM_KEYUP, space, false));
+        assert!(!kept(wm::WM_KEYDOWN, space, false));
+        assert!(!kept(wm::WM_KEYDOWN, repeat, false));
+        assert!(!kept(wm::WM_LBUTTONDOWN, 0, false));
+        assert!(!kept(wm::WM_SYSKEYDOWN, space, true));
+        assert!(!kept(wm::WM_MOUSEMOVE, 0, true));
+    }
+
+    #[test]
+    fn a_taken_click_message_arrives_as_nothing() {
+        std::thread::spawn(|| {
+            let take = |post| {
+                let mut msg = wm::MSG::default();
+                // SAFETY: this thread's own queue.
+                unsafe {
+                    wm::PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, wm::PM_NOREMOVE);
+                    wm::PostThreadMessageW(
+                        windows_sys::Win32::System::Threading::GetCurrentThreadId(),
+                        post,
+                        0,
+                        0,
+                    );
+                    assert_ne!(wm::PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, wm::PM_REMOVE), 0);
+                }
+                msg.message
+            };
+            filter_this_thread();
+            TEST_BLOCKED.set(true);
+            assert_eq!(take(wm::WM_LBUTTONDOWN), wm::WM_NULL);
+            assert_eq!(take(wm::WM_LBUTTONUP), wm::WM_NULL);
+            TEST_BLOCKED.set(false);
+            assert_eq!(take(wm::WM_LBUTTONDOWN), wm::WM_LBUTTONDOWN);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn polled_keys_read_up_until_released() {
+        let latch = Latch::new();
+        assert!(hide_poll(1, true, true, &latch));
+        assert!(hide_poll(1, true, false, &latch));
+        assert!(!hide_poll(1, false, false, &latch));
+        assert!(!hide_poll(1, true, false, &latch));
+    }
+
+    #[test]
+    fn saved_pointers_are_swapped_in_an_allocation() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree};
+        // SAFETY: a fresh allocation, written within its length and freed.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+                .cast::<usize>();
+            base.add(3).write(0x1234);
+            base.add(700).write(0x1234);
+            base.add(4).write(0x1235);
+            assert_eq!(swap_pointers(base as usize, 0x1234, 0x9999), 2);
+            assert_eq!([base.add(3).read(), base.add(700).read(), base.add(4).read()], [0x9999, 0x9999, 0x1235]);
+            VirtualFree(base.cast(), 0, MEM_RELEASE);
+        }
     }
 
     #[test]

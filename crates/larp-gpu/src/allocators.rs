@@ -174,12 +174,12 @@ fn allocator_trim_on() -> bool {
 fn allocator_recycle_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let enabled = !matches!(
+        // Taken::drop can initialize this after the tracing formatter TLS was destroyed.
+        // Never log from this initializer.
+        !matches!(
             std::env::var("LARP_V2_ALLOC_RECYCLE").ok().as_deref().map(str::trim),
             Some("0" | "false" | "off" | "no")
-        );
-        tracing::info!(enabled, "allocators: v2 command allocator recycle after 256 resets (LARP_V2_ALLOC_RECYCLE)");
-        enabled
+        )
     })
 }
 
@@ -507,6 +507,34 @@ mod tests {
     use super::{
         COPY, DIRECT, Home, MAX_RESETS, RECYCLE_SPREAD, drain_preserving_capacity, recycle_due, recycle_threshold,
     };
+
+    #[test]
+    fn recycle_policy_can_initialize_after_formatter_teardown() {
+        const CHILD: &str = "LARP_TEST_RECYCLE_TEARDOWN";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "allocators::tests::recycle_policy_can_initialize_after_formatter_teardown"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{}", String::from_utf8_lossy(&result.stderr));
+            return;
+        }
+
+        struct Probe;
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                super::allocator_recycle_on();
+            }
+        }
+        thread_local! { static PROBE: Probe = const { Probe }; }
+        larp_core::logging::init();
+        std::thread::spawn(|| {
+            PROBE.with(|_| ());
+            tracing::info!("initialize the thread formatter after the allocator probe");
+        }).join().unwrap();
+    }
 
     #[test]
     fn recycle_threshold_never_drops_before_the_reset_limit_and_spreads_a_cohort() {

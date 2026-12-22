@@ -254,6 +254,9 @@ impl AppState {
                     catalog::change(&root, i, op, http.as_ref(), |n| {
                         progress.store(n, Ordering::Relaxed)
                     })?;
+                    if i == 0 && op == Change::Install && !catalog::vise_menu_present(&root) {
+                        return Ok("VISE installed. Switch on VISE menu to use F4".into());
+                    }
                     Ok(format!(
                         "{} {}",
                         CATALOG[i].name,

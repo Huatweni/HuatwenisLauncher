@@ -1,5 +1,11 @@
 # Credits and Build Lineage
 
+## Launcher 2.2 integrations
+
+- Adaptive frame pacing is adapted from [VODKA v0.9.0](https://github.com/skuza-oss/vodka/releases/tag/v0.9.0), contribution #2566 by @MiB119 and LarpedChimera.
+- The bounded archive read retry follows VODKA #4657 by @VGLALALA (@ddxsuperman), building on #2619 by Elijah-J.
+- Raw mouse recovery after an overlay takes input follows VODKA #4069 by @Gaetarra.
+
 ## Launcher 2.0 integrations
 
 - [VIrage](https://github.com/VIrage-bench/VIrage) by VIrage-bench provides repeatable benchmark routes and measurements.

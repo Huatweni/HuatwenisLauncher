@@ -1483,14 +1483,21 @@ struct State {
 // Adapted from LMB v0.8.0 via VODKA rc.3 a73b329 (GPL-3.0-or-later).
 // Reseed after a gap so a slower sustained cadence does not repeatedly reset FG.
 fn history_gap(usual: &mut Option<std::time::Duration>, interval: std::time::Duration) -> bool {
-    if interval > std::time::Duration::from_millis(100) || usual.is_some_and(|step| interval > step * 3) {
-        *usual = None;
-        return true;
+    const LONG: std::time::Duration = std::time::Duration::from_millis(100);
+    if interval.is_zero() {
+        return false;
     }
-    if !interval.is_zero() {
-        *usual = Some(usual.map_or(interval, |step| (step * 7 + interval) / 8));
+    let spike = usual.is_some_and(|step| interval > step.saturating_mul(3));
+    if interval > LONG {
+        // Reset on entry to a slow stretch, or a further stall within it.
+        // Keep its cadence separate from the normal moving average.
+        let entering = usual.is_none_or(|step| step <= LONG);
+        *usual = Some(interval);
+        return entering || spike;
     }
-    false
+    let baseline = usual.filter(|&step| step <= LONG);
+    *usual = (!spike).then(|| baseline.map_or(interval, |step| (step * 7 + interval) / 8));
+    spike
 }
 
 fn history_format_changed(old: abi::DlssgFormats, new: abi::DlssgFormats, check_inputs: bool) -> bool {
@@ -2552,6 +2559,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn history_gap_recovers_during_a_slow_stretch_and_after_it() {
+        let ms = std::time::Duration::from_millis;
+        let mut usual = Some(ms(33));
+        assert!(history_gap(&mut usual, ms(120)));
+        for gap in [115, 130, 120] {
+            assert!(!history_gap(&mut usual, ms(gap)));
+        }
+        assert!(history_gap(&mut usual, ms(500)));
+        assert!(!history_gap(&mut usual, ms(16)));
+        assert_eq!(usual, Some(ms(16)));
+        assert!(history_gap(&mut usual, ms(55)));
+    }
+
+    #[test]
     fn history_gap_reseeds_after_relative_and_absolute_hitches() {
         let ms = std::time::Duration::from_millis;
         let mut usual = None;
@@ -2562,7 +2583,7 @@ pub(crate) mod tests {
         assert!(!history_gap(&mut usual, ms(49)));
         assert!(!history_gap(&mut usual, ms(100)));
         assert!(history_gap(&mut usual, ms(101)));
-        assert_eq!(usual, None);
+        assert_eq!(usual, Some(ms(101)));
         assert!(!history_gap(&mut usual, ms(33)));
         assert!(!history_gap(&mut usual, ms(99)));
     }

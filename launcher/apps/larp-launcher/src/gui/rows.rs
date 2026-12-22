@@ -412,7 +412,7 @@ pub(crate) const ROWS: &[Row] = &[
     Row {
         key: "dlss_preset",
         title: "DLSS model preset",
-        help: "Auto selects a DLSS model based on upscaling quality.",
+        help: "Auto uses K. On RTX 40/50, Performance uses M and Ultra Performance uses L.",
         section: Section::Advanced,
         kind: Kind::Choice(&[("default", "Auto"), ("k", "K"), ("m", "M"), ("l", "L")]),
         get: |c| match c.graphics.dlss_preset.as_str() {
@@ -581,6 +581,15 @@ pub(crate) const ROWS: &[Row] = &[
         kind: Kind::FrameRate,
         get: |c| c.display.frame_rate.to_string(),
         set: |c, v| c.display.frame_rate = num(v),
+    },
+    Row {
+        key: "adaptive_pacing",
+        title: "Smooth frame pacing",
+        help: "Evens out CPU-limited frames. Pauses with frame generation or an explicit pacing mode.",
+        section: Section::Display,
+        kind: Kind::Toggle,
+        get: |c| flag(c.display.adaptive_pacing),
+        set: |c, v| c.display.adaptive_pacing = on(v),
     },
     Row {
         key: "vsync",

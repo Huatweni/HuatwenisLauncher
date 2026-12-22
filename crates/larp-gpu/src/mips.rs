@@ -2276,10 +2276,18 @@ fn going_at(finished: u64, frame: u64, started: u64, at: u64) -> bool {
     finished < started || frame < at + GOING_FRAMES
 }
 
+// VODKA 3c502046: ignoring reusable space can repeatedly drain the cache
+// on 8 GiB cards as drops retire into partially occupied heaps. On smaller
+// cards keep counting only releasable heaps at the target or when growth
+// forces a trim: fragmented space may not fit the pending allocation.
+fn credit_holes(large: bool, force: bool, used: u64, target: u64) -> bool {
+    large || (!force && used < target)
+}
+
 fn free_block_bytes(
-    large: bool, bytes: impl FnOnce() -> Option<[u64; 2]>, empty: impl FnOnce() -> u64,
+    holes: bool, bytes: impl FnOnce() -> Option<[u64; 2]>, empty: impl FnOnce() -> u64,
 ) -> Option<u64> {
-    if large { bytes().map(|[heaps, taken]| heaps.saturating_sub(taken)) } else { Some(empty()) }
+    if holes { bytes().map(|[heaps, taken]| heaps.saturating_sub(taken)) } else { Some(empty()) }
 }
 
 // Leave at least twice the deferred bytes free below the target. A smaller
@@ -2298,7 +2306,7 @@ mod ledger_credit_tests {
     use super::*;
 
     #[test]
-    fn holes_in_used_blocks_are_not_credited_as_free() {
+    fn deficit_saturates_after_pending_drops_and_free_space() {
         let gib = 1u64 << 30;
         let asked = 64 << 20;
         assert_eq!(kept_deficit(asked, 0, 0), asked);
@@ -2309,7 +2317,25 @@ mod ledger_credit_tests {
     }
 
     #[test]
-    fn a_large_card_keeps_crediting_holes_and_a_smaller_one_only_empty_blocks() {
+    fn retired_drops_satisfy_reserve_without_another_eviction() {
+        let mib = 1 << 20;
+        let target = 7 << 30;
+        let used = target - 64 * mib;
+        let asked = used + 128 * mib - target;
+        assert_eq!(kept_deficit(asked, 64 * mib, 0), 0);
+        let free = |large, force, usage| {
+            free_block_bytes(credit_holes(large, force, usage, target),
+                || Some([512 * mib, 448 * mib]), || 0).unwrap()
+        };
+        assert_eq!(kept_deficit(asked, 0, free(false, false, used)), 0);
+        assert_eq!(free(false, true, used), 0);
+        assert_eq!(free(false, false, target), 0);
+        assert_eq!(free(false, false, target + mib), 0);
+        assert_eq!(free(true, true, target), 64 * mib);
+    }
+
+    #[test]
+    fn free_space_queries_only_the_selected_counter() {
         let heaps_and_taken = || Some([512 << 20, 448 << 20]);
         assert_eq!(free_block_bytes(true, heaps_and_taken, || 32 << 20), Some(64 << 20));
         assert_eq!(free_block_bytes(false, heaps_and_taken, || 32 << 20), Some(32 << 20));
@@ -2574,9 +2600,9 @@ impl Store {
         if asked == 0 {
             return;
         }
-        let large = crate::heaps::large_card(dedicated);
+        let holes = credit_holes(crate::heaps::large_card(dedicated), force, f.used, f.target());
         let Some(free) = measure(Detail::TrimReserve, || {
-            free_block_bytes(large, crate::texheap::bytes, crate::texheap::empty_bytes)
+            free_block_bytes(holes, crate::texheap::bytes, crate::texheap::empty_bytes)
         }) else { return };
         let short = kept_deficit(asked, self.going_bytes, free);
         let floor = kept_floor().min(self.limit);

@@ -206,6 +206,12 @@ impl AppState {
         }
     }
     pub fn paint(&mut self, spec: OutputSpec) -> Result<()> {
+        if self.update_panel.is_some() && self.splash.is_none() && self.launch.is_none() {
+            return self.paint_update_panel(spec);
+        }
+        self.paint_page(spec)
+    }
+    pub(super) fn paint_page(&mut self, spec: OutputSpec) -> Result<()> {
         use super::shell::{BOTTOM_TOP, CONTENT_TOP};
         let (w, h) = (spec.width, spec.height);
         let (s, x, _) = canvas(w, h);

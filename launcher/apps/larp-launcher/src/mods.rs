@@ -328,10 +328,11 @@ pub fn change(
 }
 
 // VISE preloads its optional bridge before the standalone loader in mods/.
-// Two DLLs with this basename cause the second to skip every sibling ASI.
+// Two DLLs with this basename cause the second to skip every sibling ASI,
+// whether the launcher or the player put VISE there. Only the exact pinned
+// bridge is ever renamed.
 fn reconcile_bridge(root: &Path) -> Result<()> {
-    let vise = &CATALOG[0];
-    if !cache(root, vise).is_file() {
+    if !cache(root, &CATALOG[0]).is_file() && !root.join("bin/vise_core.dll").is_file() {
         return Ok(());
     }
     let bridge = root.join("bin/ViceHook.dll");
@@ -492,6 +493,23 @@ mod tests {
         fs::write(dir.join("huatweni.ini"), "hand edit")?;
         prepare_menu(root, "graphite")?;
         assert_eq!(fs::read_to_string(dir.join("huatweni.ini"))?, "hand edit");
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires an existing VISE 0.9.5 and HuatweniMenu fixture"]
+    fn hand_installed_bridge_is_parked() -> Result<()> {
+        let src = PathBuf::from(std::env::var_os("MENU_FIXTURE").context("MENU_FIXTURE")?);
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::create_dir_all(root.join("mods"))?;
+        fs::create_dir_all(root.join("bin"))?;
+        fs::write(root.join("bin/vise_core.dll"), b"hand installed")?;
+        for file in ["mods/ViceHook.dll", "bin/ViceHook.dll"] {
+            fs::copy(src.join(file), root.join(file))?;
+        }
+        prepare_menu(root, "")?;
+        assert!(root.join("bin/ViceHook.dll.huatweni-off").is_file());
+        assert!(!root.join("bin/ViceHook.dll").exists());
         Ok(())
     }
     #[test]

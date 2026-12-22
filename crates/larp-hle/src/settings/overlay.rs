@@ -135,6 +135,7 @@ fn link(id: SettingId) -> Link {
             key: "resolution",
             picks: &["", "5120x2160", "3840x2160", "5120x1440", "3840x1600", "3440x1440", "2560x1600", "2560x1440", "2560x1080", "1920x1200", "1920x1080", "1664x936", "1280x720"],
         },
+        SettingId::AdaptivePacing => Link::Kept { key: "adaptive_pacing", var: Some("LARP_ADAPTIVE_PACING"), values: &["0", "1"], takes: Takes::Now },
         SettingId::Vsync => Link::Kept { key: "vsync", var: Some("LARP_VSYNC"), values: &["0", "1"], takes: Takes::Now },
         SettingId::RtGiUltra => Link::Kept { key: "rt_gi_ultra", var: Some("LARP_RT_GI_ULTRA"), values: &["0", "1"], takes: Takes::Start },
         SettingId::ControlPreset => Link::Kept { key: "preset", var: None, values: &["default", "vodka", "classic"], takes: Takes::Now },
@@ -299,6 +300,7 @@ fn apply(s: &mut State, id: SettingId, v: u8) -> Result<Takes, HostError> {
                     }
                 }
                 SettingId::PerfHud => larp_gpu::overlay::ingame::set_hud_mode(v),
+                SettingId::AdaptivePacing => larp_gpu::frame::set_frame_pacing(v == value::ON),
                 SettingId::Vsync => larp_gpu::set_vsync(v == value::ON),
                 // In the game it waits for the next start, as the upscaler does (TEST 4).
                 SettingId::DlssPreset if !s.live => larp_gpu::dlss::set_sr_preset(kept),
@@ -545,7 +547,7 @@ fn env_alias<'a>(key: &str, kept: &'a str) -> &'a str {
         "fg_backend" if kept.eq_ignore_ascii_case("auto") => "",
         "fg_backend" if kept.eq_ignore_ascii_case("sl") => "streamline",
         "ds_triggers" | "ds_haptics" if kept.eq_ignore_ascii_case("auto") => "1",
-        "vsync" | "rt_gi_ultra" | "vignette" | "heatwave" | "ds_touchpad_map" | "ds_triggers" | "ds_haptics" => {
+        "adaptive_pacing" | "vsync" | "rt_gi_ultra" | "vignette" | "heatwave" | "ds_touchpad_map" | "ds_triggers" | "ds_haptics" => {
             match super::lmb_config::parse_tolerant_bool(kept) {
                 Some(true) => "1",
                 Some(false) => "0",

@@ -24,6 +24,7 @@ pub mod lmb_config;
 mod look;
 mod menu;
 mod overlay;
+mod reset_gate;
 mod share;
 
 use std::path::{Path, PathBuf};
@@ -218,6 +219,9 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
+/// When the title was last given a change that resets its frame
+/// ([`reset_gate`]).
+static LAST_RESET: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
@@ -2057,7 +2061,16 @@ pub unsafe fn asking(manager: usize) {
     };
     let mut given = Vec::new();
     let mut live_frame_rate: Option<Option<u32>> = None;
+    let now = std::time::Instant::now();
+    let mut last_reset = LAST_RESET.lock().unwrap_or_else(|e| e.into_inner());
+    let hold = reset_gate::holds(*last_reset, now, larp_gpu::old_pool_on_card());
+    let mut waits = false;
     for o in &mut s.opts {
+        let resets = o.def.when == When::Reset && o.def.target.in_block();
+        if hold && resets && o.queued.is_some() {
+            waits = true;
+            continue;
+        }
         let Some(pick) = o.queued.take() else {
             continue;
         };
@@ -2082,7 +2095,13 @@ pub unsafe fn asking(manager: usize) {
             }
             if let Some(v) = val {
                 // SAFETY: our copy, BLOCK_SIZE bytes.
+                let before = resets.then(|| unsafe { std::slice::from_raw_parts(block, BLOCK_SIZE) }.to_vec());
+                // SAFETY: our copy, BLOCK_SIZE bytes.
                 unsafe { put(block, o.def.target, v) };
+                // SAFETY: as above.
+                if before.is_some_and(|b| b != unsafe { std::slice::from_raw_parts(block, BLOCK_SIZE) }) {
+                    *last_reset = Some(now);
+                }
                 given.push(format!("{}={}", o.def.key, o.number(v)));
                 if o.def.key == "frame_rate" {
                     live_frame_rate = Some(Some(v.round() as u32));
@@ -2092,7 +2111,8 @@ pub unsafe fn asking(manager: usize) {
             live_frame_rate = Some(None);
         }
     }
-    QUEUED.store(false, Ordering::Release);
+    QUEUED.store(waits, Ordering::Release);
+    drop(last_reset);
     drop(guard);
     if given.is_empty() {
         return;

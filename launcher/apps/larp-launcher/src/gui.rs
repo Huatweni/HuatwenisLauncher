@@ -32,6 +32,7 @@ mod legacy_cache;
 mod paint;
 mod splash;
 mod theme_picker;
+mod update_panel;
 mod performance;
 mod rows;
 mod kit;
@@ -249,8 +250,6 @@ pub enum Action {
     DeveloperMode,
     Hide,
     Restore,
-    /// A new stable build is offered: show the Update now / Later / Skip pop-up.
-    StablePrompt(String),
     Quit,
 }
 /// The user's answer to the stable update pop-up.
@@ -351,6 +350,7 @@ pub struct AppState {
     update_manual: bool,
     /// A stable update arrived that the user has not been asked about yet.
     stable_prompt: bool,
+    update_panel: Option<update_panel::UpdatePanel>,
     http: Http,
     page: Page,
     focus: u32,
@@ -560,6 +560,7 @@ impl AppState {
             update_job: None,
             update_manual: false,
             stable_prompt: false,
+            update_panel: None,
             http,
             page: Page::Home,
             focus: PLAY,
@@ -1423,10 +1424,11 @@ impl AppState {
         if let Some(action) = self.poll_launch()? {
             return Ok(action);
         }
-        if self.stable_prompt && self.task.is_none() && self.launch.is_none() {
+        // Asked only after START: the check often finishes while that screen is still up.
+        if self.stable_prompt && self.splash.is_none() && self.task.is_none() && self.launch.is_none() {
             self.stable_prompt = false;
             if let Some(u) = self.update.as_ref() {
-                return Ok(Action::StablePrompt(u.version.clone()));
+                self.open_update_panel(u.version.clone());
             }
         }
         if self.task.as_ref().is_none_or(|t| !t.worker.is_finished()) {
@@ -2319,6 +2321,9 @@ impl AppState {
     pub fn input(&mut self, input: Input) -> Result<Action> {
         if self.splash.is_some() {
             return Ok(self.splash_input(input));
+        }
+        if self.update_panel.is_some() {
+            return self.update_panel_input(input);
         }
         if let Input::Wheel(notches) = input {
             self.wheel(notches);

@@ -3553,6 +3553,29 @@ unsafe extern "system" fn raw_input_sink_wndproc(
     unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
+/// Whether to register the raw mouse again. `owner` is the current registration,
+/// if any, and whether its window still exists. The shader screen takes the
+/// registration away itself and puts it back.
+fn reclaim_raw_mouse(owner: Option<bool>, focused: bool, warming: bool) -> bool {
+    focused && !warming && owner != Some(true)
+}
+
+#[test]
+fn the_raw_mouse_is_taken_back_only_once_let_go() {
+    assert!(reclaim_raw_mouse(None, true, false));
+    assert!(reclaim_raw_mouse(Some(false), true, false));
+    assert!(!reclaim_raw_mouse(Some(true), true, false));
+    assert!(!reclaim_raw_mouse(None, false, false));
+    assert!(!reclaim_raw_mouse(None, true, true));
+}
+
+#[test]
+fn one_unreadable_bindings_line_keeps_the_others() {
+    // VODKA #5182: a bad line is skipped, never a reason to turn input off.
+    let entries = parse_bindings_ini_entries("noise\n= = =\nSensitivity = 2\n");
+    assert_eq!(entries.get("sensitivity").map(String::as_str), Some("2"));
+}
+
 /// Spawns a dedicated `THREAD_PRIORITY_HIGHEST` message-only window (`HWND_MESSAGE`)
 /// registered with `RIDEV_INPUTSINK` so 1000–8000 Hz USB mouse packets are drained
 /// within `<0.2 ms` of hardware arrival instead of stalling behind the title's 40 FPS
@@ -3617,8 +3640,21 @@ fn start_raw_input_thread() -> bool {
             RAWINPUT_THREAD_ACTIVE.store(true, Ordering::Release);
             let _ = tx.send(Ok(()));
 
+            // An overlay (NVIDIA's) can take the raw mouse over and then drop
+            // it; nobody else would register ours again (VODKA #4069).
+            wm::SetTimer(msg_hwnd, 1, 500, None);
             let mut msg: wm::MSG = std::mem::zeroed();
             while wm::GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                if msg.message == wm::WM_TIMER && msg.hwnd == msg_hwnd {
+                    let owner = super::warmup_mouse::raw_mouse()
+                        .map(|d| d.hwndTarget.is_null() || wm::IsWindow(d.hwndTarget) != 0);
+                    if reclaim_raw_mouse(owner, game_window_focused(), super::warmup_blocks_input())
+                        && RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0
+                    {
+                        tracing::info!("mouse: took the raw mouse back after it was let go");
+                    }
+                    continue;
+                }
                 wm::DispatchMessageW(&msg);
             }
         });
@@ -3922,7 +3958,7 @@ fn mouse_button_message(message: u32) -> bool {
 }
 
 #[cfg(windows)]
-fn queued_before_release(release: u64, now: u64, posted: u32) -> bool {
+pub(super) fn queued_before_release(release: u64, now: u64, posted: u32) -> bool {
     // Message timestamps wrap every 49 days. Only check shortly after boot.
     release != 0 && now.saturating_sub(release) < 60_000
         && (release as u32).wrapping_sub(posted) as i32 >= 0

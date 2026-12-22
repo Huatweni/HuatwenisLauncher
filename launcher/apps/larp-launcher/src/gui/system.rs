@@ -42,24 +42,19 @@ impl SystemState {
     }
 }
 /// Each hardware target with what this PC has in brackets; 0 means it wasn't detected.
-fn hardware_targets(avx: bool, threads: u32, ram_gb: u32, vram_mb: u32) -> [(String, Option<bool>); 4] {
+fn hardware_targets(avx: bool, threads: u32, ram_gb: u32, vram_mb: u32) -> [(&'static str, String, Option<bool>); 4] {
     let have = |n: u32, unit: &str| match n {
-        0 => "unknown".to_string(),
-        n => format!("you have {n}{unit}"),
+        0 => "(unknown)".to_string(),
+        n => format!("(you have {n}{unit})"),
     };
-    let cpu = if avx { "your CPU has them" } else { "your CPU lacks them" };
+    let cpu = if avx { "(your CPU has them)" } else { "(your CPU lacks them)" };
     [
-        (format!("AVX2, BMI2 and FMA ({cpu})"), Some(avx)),
+        ("AVX2, BMI2 and FMA", cpu.to_string(), Some(avx)),
+        ("8 logical processors", have(threads, ""), (threads > 0).then_some(threads >= 8)),
+        ("16 GB system memory", have(ram_gb, " GB"), (ram_gb > 0).then_some(ram_gb >= 16)),
         (
-            format!("8 logical processors ({})", have(threads, "")),
-            (threads > 0).then_some(threads >= 8),
-        ),
-        (
-            format!("16 GB system memory ({})", have(ram_gb, " GB")),
-            (ram_gb > 0).then_some(ram_gb >= 16),
-        ),
-        (
-            format!("8 GB dedicated graphics memory ({})", have((vram_mb + 512) / 1024, " GB")),
+            "8 GB dedicated graphics memory",
+            have((vram_mb + 512) / 1024, " GB"),
             (vram_mb > 0).then_some(vram_mb >= 8000),
         ),
     ]
@@ -68,14 +63,13 @@ fn hardware_targets(avx: bool, threads: u32, ram_gb: u32, vram_mb: u32) -> [(Str
 #[test]
 fn hardware_targets_name_what_this_pc_has() {
     let owner = hardware_targets(true, 28, 32, 10053);
-    assert_eq!(owner[1].0, "8 logical processors (you have 28)");
-    assert_eq!(owner[2].0, "16 GB system memory (you have 32 GB)");
-    assert_eq!(owner[3].0, "8 GB dedicated graphics memory (you have 10 GB)");
-    assert!(owner.iter().all(|t| t.1 == Some(true)));
+    assert_eq!((owner[1].0, owner[1].1.as_str()), ("8 logical processors", "(you have 28)"));
+    assert_eq!(owner[2].1, "(you have 32 GB)");
+    assert_eq!(owner[3].1, "(you have 10 GB)");
+    assert!(owner.iter().all(|t| t.2 == Some(true)));
     let none = hardware_targets(false, 0, 0, 0);
-    assert!(none[1..].iter().all(|t| t.0.ends_with("(unknown)") && t.1.is_none()));
+    assert!(none[1..].iter().all(|t| t.1 == "(unknown)" && t.2.is_none()));
 }
-
 impl AppState {
     pub(crate) fn system_page(&mut self, p: &mut Painter, sub: usize, area: Rect) {
         if self.system.last != Some(sub) {
@@ -141,12 +135,17 @@ impl AppState {
             && std::is_x86_feature_detected!("fma");
         #[cfg(not(target_arch = "x86_64"))]
         let avx = false;
-        for (i, (label, ok)) in hardware_targets(avx, s.threads, s.ram_gb, s.vram_mb)
+        for (i, (label, have, ok)) in hardware_targets(avx, s.threads, s.ram_gb, s.vram_mb)
             .into_iter()
             .enumerate()
         {
-            let label = kit::clip_text(p, &label, w - 78., kit::tok(Size::Body));
-            self.check_line(p, x, y + 382. + i as f32 * 55., &label, ok);
+            let top = y + 382. + i as f32 * 55.;
+            let label = kit::clip_text(p, label, w - 78., kit::tok(Size::Body));
+            self.check_line(p, x, top, &label, ok);
+            // What this PC has: smaller and dimmer than the target itself.
+            let used = p.measure(&label, kit::tok(Size::Body), false) + 8.;
+            let have = kit::clip_text(p, &have, w - 78. - used, kit::tok(Size::Small));
+            self.text(p, &have, x + 30. + used, top + 15., Size::Small, Ink::Dim);
         }
         let x = right + 24.;
         self.heading(p, x, y + 39., "Plugins");

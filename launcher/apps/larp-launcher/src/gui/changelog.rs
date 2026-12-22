@@ -7,6 +7,24 @@ pub(crate) const CHANGELOG: u32 = 1070;
 /// (version, date, changes), newest first. The first entry is this build's version.
 pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
     (
+        "2.1.2",
+        "22 Dec 2026",
+        &[
+            "2.1.0 Hotfix 2.",
+            "Changing several graphics options quickly now applies them one reset at a time, to prevent a lasting frame rate drop. Upscaler changes still apply at the next start.",
+            "Full video memory: texture space that can be reused is now counted, so kept textures are not thrown out again and again.",
+            "DLSS frame generation is reset once when a slow stretch starts, not again on every frame over 100 ms.",
+            "After a video memory paging timeout, texture loading in the background resumes once it has drained and memory has been measured again.",
+            "MODS: a VISE copied in by hand no longer blocks the other mod menu, and installing VISE says when its own menu is off.",
+            "The update question is now a panel inside the launcher, over a blurred page, and waits until you press START.",
+            "Shader screen: clicks and keys no longer reach the game through TrueKeys, and the mouse is taken back after an overlay drops it.",
+            "Smooth frame pacing, adapted from VODKA 0.9.0, is on by default: switch it under Display or in F10. It steps aside for frame generation, Reflex limits and VSync holds.",
+            "Reading game archives retries a few times when Windows is short on memory.",
+            "DLSS Auto, standard engines only: RTX 40 and 50 use model M for Performance and L for Ultra Performance, everything else K.",
+            "SYSTEM: what your PC has is shown smaller and dimmer next to each hardware target.",
+        ],
+    ),
+    (
         "2.1.1",
         "22 Dec 2026",
         &[
