@@ -648,6 +648,26 @@ fn taken() -> u64 {
     }
 }
 
+/// How long a new choice must stand before the frame reset is asked for. Each reset has the
+/// title make its targets again while the card still holds the old ones, so stepping through the
+/// modes in the menu would stack rebuilds, which a card with little memory pays for by spilling.
+/// (After Darner `850db4ef` by way of Pina Colada v2.PINA.32, GPL-3.0, ported 2026-12-23.)
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(1200);
+
+/// The choice waiting to settle, and since when: the title's render thread's.
+static SETTLING: Mutex<Option<(u64, std::time::Instant)>> = Mutex::new(None);
+
+/// Whether `asked` has stood for [`SETTLE`] at `now`.
+fn settled(since: &mut Option<(u64, std::time::Instant)>, asked: u64, now: std::time::Instant) -> bool {
+    match *since {
+        Some((was, at)) if was == asked => now.saturating_duration_since(at) >= SETTLE,
+        _ => {
+            *since = Some((asked, now));
+            false
+        }
+    }
+}
+
 /// The title's render thread begins a frame: while what is asked is not
 /// what the title was answered with, its request for the frame reset is
 /// raised, here and on this thread so that the frame's end finds it at its
@@ -660,7 +680,15 @@ pub fn render_frame_begins(token: u64) {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
     let boot_pending = BOOT_RESET_PENDING.load(Relaxed);
-    if request != 0 && ((taken != NOT_TAKEN && taken != asked_for()) || boot_pending) {
+    let asked = asked_for();
+    let mut since = SETTLING.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = if taken != NOT_TAKEN && taken != asked {
+        settled(&mut since, asked, std::time::Instant::now())
+    } else {
+        *since = None;
+        false
+    };
+    if request != 0 && (changed || boot_pending) {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -4933,6 +4961,21 @@ mod tests {
             assert_eq!(effective_sr_preset(PRESET_F, quality), PRESET_F);
             assert_ne!(effective_sr_preset(PRESET_DEFAULT, quality), PRESET_F);
         }
+    }
+
+    #[test]
+    fn stepping_through_the_modes_asks_for_one_reset() {
+        use super::settled;
+        let start = std::time::Instant::now();
+        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+        let mut since = None;
+        assert!(!settled(&mut since, 2, at(0)));
+        assert!(!settled(&mut since, 2, at(1100)));
+        // The next step came before the first had settled: only it is asked for.
+        assert!(!settled(&mut since, 3, at(1150)));
+        assert!(!settled(&mut since, 3, at(2349)));
+        assert!(settled(&mut since, 3, at(2350)));
+        assert!(settled(&mut since, 3, at(2400)), "until the reset has taken it");
     }
 
     #[test]

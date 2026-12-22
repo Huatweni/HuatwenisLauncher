@@ -1888,7 +1888,7 @@ pub(crate) fn tag_on_list(
     let hudless = hudless_with_fmt.map(|(color, _)| color);
     let ui_capture = crate::hudless::presented_ui(shown, size);
     let ui_fmt = ui_capture.as_ref().map(|(_, _, fmt)| *fmt);
-    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
+    let inputs = crate::dlssfg::for_streamline(reads_inputs(asked_now, frame));
     let formats = normalize_dlssg_formats(
         shown_format,
         inputs.as_ref().map(|f| f.vectors_format),
@@ -2148,6 +2148,13 @@ const fn dlssg_result_ok(code: i32) -> bool {
 
 fn realizable(state: &State, asked: u32) -> u32 {
     if state.most == 0 { asked } else { asked.min(state.most) }
+}
+
+/// Whether the frame's inputs are read and tagged: by what is asked, not by what [`gate`] lets
+/// through. The gate opens once the cap is enforced for the count asked, and the cap hears of that
+/// count only from a frame with inputs ([`pend`]): a held frame without them would hold for good.
+const fn reads_inputs(asked_now: u32, frame: u64) -> bool {
+    asked_now != 0 && frame != 0
 }
 
 fn gate(state: &State, asked: u32) -> u32 {
@@ -3374,6 +3381,37 @@ pub(crate) mod tests {
         crate::pacing::testing::drain_records();
         crate::pacing::testing::force(None);
         crate::pacing::testing::reset();
+    }
+
+    #[test]
+    fn a_held_start_under_a_cap_still_reads_inputs_and_comes_on() {
+        use crate::pacing::{CapRequest, Refresh};
+        let _one = crate::pacing::testing::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::pacing::testing::reset();
+        crate::pacing::testing::force(Some(CapRequest::Auto));
+        crate::pacing::observe_refresh(Some(Refresh::hz(144)), true);
+        let functions = scripted();
+        let run = |inputs_follow_the_gate: bool| {
+            crate::pacing::arm(0);
+            crate::pacing::note_off();
+            let mut state = State::default();
+            for frame in 1..=8 {
+                let wanted = gate(&state, 1);
+                let valid = reads_inputs(if inputs_follow_the_gate { wanted } else { 1 }, frame);
+                pend(&state, 1, valid);
+                switch_to(&functions, &mut state, valid && wanted != 0, wanted, [1920, 1080], None);
+                // The cap is enforced for a count once that count is asked of it.
+                crate::pacing::arm(crate::pacing::fg().requested);
+            }
+            state.on
+        };
+        let (held_for_good, comes_on) = (run(true), run(false));
+        crate::pacing::testing::drain_records();
+        crate::pacing::testing::force(None);
+        crate::pacing::testing::reset();
+        assert!(!held_for_good, "what 2.1.3 did");
+        assert!(comes_on);
+        assert!(!reads_inputs(0, 5) && !reads_inputs(1, 0));
     }
 
     #[test]

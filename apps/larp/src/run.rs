@@ -385,6 +385,8 @@ pub fn run(
     unsafe { larp_hle::mapmouse::install(image.base()) };
     // SAFETY: the title image is mapped and its threads have not started.
     unsafe { larp_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
+    // SAFETY: the title image is mapped and its threads have not started.
+    unsafe { larp_hle::first_speed::install(&hash, image.base()) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
