@@ -413,6 +413,8 @@
         "setting.upscaler_mode.label": "超分模式",
         "setting.upscaler_sharpening.about": "超分畫面的銳化：FSR 使用內建 RCAS，DLSS 使用 NVIDIA Image Scaling，遊戲內建超分下不啟用。",
         "setting.upscaler_sharpening.label": "超分銳化",
+        "setting.upscaler_stabilise.about": "減輕遊戲以半尺寸計算的光線追蹤反射和陰影在 DLSS 畫面中留下的細微閃爍(頭髮、鍍鉻、光亮表面)。時間模式在靜止像素閃爍處混入前幾幀,陷波模式在原生算繪解析度下去除單像素圖案,開啟則兩者都做,強模式還會作用於移動的像素,畫面可能更柔和。使用光線重建、FSR 或遊戲自帶的升頻時不生效。",
+        "setting.upscaler_stabilise.label": "DLSS 穩定器(測試)",
         "setting.vehicle_hd_count.about": "同時維持高精度模型的載具數量。",
         "setting.vehicle_hd_count.label": "高精度載具數",
         "setting.vehicle_lod_bias.about": "載具細節偏移。",

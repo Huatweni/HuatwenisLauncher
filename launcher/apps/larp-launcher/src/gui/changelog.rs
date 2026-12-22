@@ -7,6 +7,32 @@ pub(crate) const CHANGELOG: u32 = 1070;
 /// (version, date, changes), newest first. The first entry is this build's version.
 pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
     (
+        "2.1.5",
+        "23 Dec 2026",
+        &[
+            "The first sweep of light over the title plays a short shimmer. Turn off Startup sound to mute it.",
+            "Standard engines should fix issues with distant trees, window lighting, grainy reflections, glass reflections and dotted ray-traced shadows.",
+            "Quick changes between upscaling modes now share a single history reset on standard engines.",
+            "Standard engines can fall back to FSR frame generation if DLSS frame generation cannot start.",
+            "Beer RR should fix a startup issue that could keep frame generation off with a frame cap.",
+            "LARP_FIRST_SPEED, LARP_FG_FALLBACK and LARP_SHARPEN_COMPUTE_SYNC default to 1. Experimental LARP_FG_KEEP_HISTORY defaults to 0.",
+            "Standard engines finish mesh pipelines on worker threads and request a video memory reservation on smaller cards.",
+            "Standard engines reset native DLSS frame generation after a hitch and clear texture recovery delays when memory pressure drops.",
+            "DLSS Stabiliser is available in F10 on standard engines without Ray Reconstruction. It starts off.",
+        ],
+    ),
+    (
+        "2.1.4-rc.1",
+        "22 Dec 2026",
+        &[
+            "Experimental release candidate. Keep a backup of your settings before testing.",
+            "All engines adjust motion vectors when render size changes, reset DLSS history after gaps over one second and reuse Streamline frame tokens.",
+            "Standard engines reset native DLSS frame generation after a hitch and clear texture recovery delays after VRAM pressure subsides.",
+            "Standard engines add DLSS Stabiliser in F10. It starts off and is unavailable with Ray Reconstruction.",
+            "Turn on Test builds to receive release candidates. Stable updates remain available.",
+        ],
+    ),
+    (
         "2.1.3",
         "22 Dec 2026",
         &[
@@ -257,7 +283,7 @@ pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
         &[
             "Controls and Hotkeys are one tab: keybinds with Save, Import and Export, plus mouse, aiming and vehicle sensitivity and invert Y (live in a running game).",
             "New Audio tab: crackle protection and the controller speaker.",
-            "Tools: turn the Rockstar intro back on, and choose what Discord shows (everything, the game only, or nothing).",
+            "Tools: turn the intro back on, and choose what Discord shows (everything, the game only, or nothing).",
             "Smaller F9 HUD in one accent colour; the mod menu is 18% smaller.",
             "\"Compiling shaders\" screen in Montserrat, with an animated bar and light rays at its edge.",
         ],
@@ -295,7 +321,7 @@ pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
         "19 Dec 2026",
         &[
             "Keyboard and mouse through truekeys: V horn, G camera view in vehicles, M map.",
-            "Discord Rich Presence: Grand Theft Auto VI with where you are and what you're doing.",
+            "The launcher can show its own Discord status.",
             "New launcher design: sidebar from the top-left corner, Home in a grid, the GTA VI icon.",
             "The mod menu became Huatweni's Menu, in the launcher's colours.",
             "The pipeline bar shows real progress instead of filling early.",
@@ -320,17 +346,22 @@ pub(crate) const VERSION: &str = CHANGES[0].0;
 fn listed(test_builds: bool) -> Vec<&'static (&'static str, &'static str, &'static [&'static str])> {
     CHANGES
         .iter()
-        .filter(|(version, ..)| test_builds || !version.contains("-TEST"))
+        .filter(|(version, ..)| test_builds || !version.contains('-'))
         .collect()
 }
 
 #[test]
 fn test_versions_need_test_builds() {
-    assert_eq!(listed(true).len(), CHANGES.len());
+    let all = listed(true);
+    assert_eq!(all.len(), CHANGES.len());
+    assert_eq!(all[0].0, VERSION);
     let stable = listed(false);
     assert!(stable.len() < CHANGES.len());
-    assert!(stable.iter().all(|c| !c.0.contains("TEST")));
-    assert_eq!(stable[0].0, VERSION);
+    assert!(stable.iter().all(|c| !c.0.contains('-')));
+    if !VERSION.contains('-') {
+        assert_eq!(stable[0].0, VERSION);
+    }
+    assert!(stable.iter().any(|entry| entry.0 == "2.1.3"));
     assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
 }
 

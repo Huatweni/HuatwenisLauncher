@@ -226,10 +226,30 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     })
 }
 
-/// The generator [`ask_generator`] named; unless it named one, DLSS where it
-/// can generate, else FSR where it can.
+/// `generator` was asked and cannot generate in this run ([`can`] is also false before it is asked).
+fn cannot(generator: Generator) -> bool {
+    GAVE_UP[generator.index()].get().is_some() || matches!(OFFERED[generator.index()].get(), Some(Err(_)))
+}
+
+/// DLSS was named, as every preset does, but cannot generate here (an RTX 20 or 30 card without the
+/// unlocker): FSR generates where it can. Not on a swap chain of Streamline's, which only DLSS
+/// presents through. (After GimzzyLarp #118 by way of Pina Colada v2.PINA.32, GPL-3.0, ported 2026-12-23.)
+fn falls_to_fsr(no_dlss: bool, fsr: bool, streamline: bool) -> bool {
+    no_dlss && fsr && !streamline
+}
+
+fn named_falls_back() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_on(&ON, "LARP_FG_FALLBACK", "frame generation by FSR where DLSS was named and cannot")
+}
+
+/// The generator [`ask_generator`] named, DLSS as [`falls_to_fsr`] has it; unless it named one,
+/// DLSS where it can generate, else FSR where it can.
 fn chosen() -> Generator {
     match ASKED_GENERATOR.load(Relaxed) {
+        1 if falls_to_fsr(cannot(Generator::Dlss), can(Generator::Fsr), crate::slfg::live()) && named_falls_back() => {
+            Generator::Fsr
+        }
         1 => Generator::Dlss,
         2 => Generator::Fsr,
         3 => Generator::Mvfg,
@@ -1304,7 +1324,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
             },
         );
     }
-    let inputs = Inputs {
+    let mut inputs = Inputs {
         copies,
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
@@ -1319,7 +1339,34 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
         late_input: framewarp::sample(),
     };
+    if keeps_history() {
+        let view = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));
+        let frame = crate::frame::current();
+        let before = held(&LAST_DISPATCH).replace((frame, view));
+        inputs.reset = kept_reset(d.reset, before, frame, view.as_ref());
+    }
     pending_input(title_list, Some(inputs));
+}
+
+// After mothercore a6c4bc1 by way of Pina Colada v2.PINA.30 (GPL-3.0), ported 2026-12-23.
+/// `LARP_FG_KEEP_HISTORY=1` (off by default: not measured here): a reset the title asks of its
+/// upscaler starts frame generation anew only where the picture really breaks ([`kept_reset`]).
+fn keeps_history() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_FG_KEEP_HISTORY", "frame generation keeps its history over resets without a cut")
+}
+
+/// The frame and camera of the last dispatch whose inputs were copied.
+static LAST_DISPATCH: Mutex<Option<(u64, Option<View>)>> = Mutex::new(None);
+
+/// Whether a reset the title `asked` stands for frame generation: a frame was left out, a camera
+/// could not be read, or the camera cut. The upscaler gets every reset either way.
+fn kept_reset(asked: bool, before: Option<(u64, Option<View>)>, frame: u64, now: Option<&View>) -> bool {
+    if !asked {
+        return false;
+    }
+    let (Some((then, Some(earlier))), Some(now)) = (before, now) else { return true };
+    frame > then.saturating_add(1) || now.is_cut_from(&earlier)
 }
 
 /// Replaces inputs from an earlier dispatch on `title_list` with a miss marker,
@@ -1546,6 +1593,14 @@ impl View {
     /// names. Converts the title's right-handed camera basis (`-Z` forward)
     /// into DLSS-G's left-handed view space (`+Z` forward) so `to_clip`,
     /// `from_clip`, `clip_to_prev_clip`, and `axes()` all agree.
+    /// A cut, not a move: turned by over 60 degrees, over 10 m away, or zoomed at once.
+    fn is_cut_from(&self, earlier: &View) -> bool {
+        let row = |v: &View, i: usize| [0, 1, 2].map(|j| v.to_world[i][j]);
+        let facing: f64 = row(self, 2).iter().zip(row(earlier, 2)).map(|(a, b)| a * b).sum();
+        let away: f64 = row(self, 3).iter().zip(row(earlier, 3)).map(|(a, b)| (a - b).powi(2)).sum();
+        facing < 0.5 || away > 100.0 || (self.fov - earlier.fov).abs() > 0.25
+    }
+
     fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
         Self::of_parts(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
     }
@@ -1770,6 +1825,43 @@ struct WarpBatch {
     generated: u32,
 }
 
+// After LarpCity v1.4-rc.3, PR #375 (GPL-3.0-or-later), 2026-12-22, with the hitch test
+// Streamline's path already uses here.
+/// Whether the pictures generated to this frame are made without the one before it: where the
+/// caller says so (`anew`), or where `checked` and `step`, the time since the title's present
+/// before, is a hitch against the `usual` one. The feature would else stretch its motion over
+/// the gap, which shows as a smear behind the hitch.
+fn starts_anew(checked: bool, usual: &mut Option<Duration>, step: Duration, anew: bool) -> bool {
+    if anew || !checked {
+        *usual = None;
+        return anew;
+    }
+    crate::slfg::history_gap(usual, step)
+}
+
+#[cfg(test)]
+#[test]
+fn a_hitch_starts_dlss_frame_generation_anew_once() {
+    let ms = Duration::from_millis;
+    let mut usual = None;
+    assert!(starts_anew(true, &mut usual, ms(16), true));
+    for _ in 0..30 {
+        assert!(!starts_anew(true, &mut usual, ms(16), false));
+    }
+    assert!(starts_anew(true, &mut usual, ms(250), false));
+    // Back at the usual rate, and through a slower stretch that lasts: no further one.
+    assert!(!starts_anew(true, &mut usual, ms(16), false));
+    assert!(!starts_anew(true, &mut usual, ms(16), false));
+    assert!(starts_anew(true, &mut usual, ms(120), false));
+    for _ in 0..5 {
+        assert!(!starts_anew(true, &mut usual, ms(120), false));
+    }
+    // Another generator, or the check switched off: only what the caller says.
+    assert!(!starts_anew(false, &mut usual, ms(900), false));
+    assert!(starts_anew(false, &mut usual, ms(16), true));
+    assert_eq!(usual, None);
+}
+
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 /// Outcome of submitting one of [`Presenting`]'s command lists.
@@ -1852,6 +1944,8 @@ struct Presenting {
     anew: bool,
     /// The time between the title's last two presents.
     step: Duration,
+    /// The usual one, for telling a hitch from it ([`starts_anew`]).
+    usual: Option<Duration>,
     failures: u32,
     /// True after a single transient `0xBAD0_0002` (`PlatformError`) evaluation
     /// triggered a clean NGX feature recreate with `DLSSG.Reset = 1`.
@@ -2153,6 +2247,7 @@ impl Presenting {
             was_bare: false,
             anew: true,
             step: Duration::from_micros(33_333),
+            usual: None,
             failures: 0,
             platform_error_retried: false,
         })
@@ -3287,7 +3382,7 @@ fn give_up(
 ) {
     let why = why.to_string();
     if GAVE_UP[generator.index()].set(why.clone()).is_ok() {
-        let named = ASKED_GENERATOR.load(Relaxed) != 0;
+        let named = !matches!(ASKED_GENERATOR.load(Relaxed), 0 | 1);
         tracing::error!(
             "{}",
             give_up_line(generator, &why, named, to_try().as_deref())
@@ -3454,6 +3549,7 @@ fn forget_inputs() {
         PENDING_ANY.store(false, Relaxed);
     }
     *held(&SUBMITTED) = None;
+    *held(&LAST_DISPATCH) = None;
     held(&COPIES).clear();
 }
 
@@ -4106,7 +4202,9 @@ fn present_frame(
             return out;
         }
     }
-    let base_reset = p.anew || inputs.reset || p.earlier.is_none();
+    let anew = p.anew || inputs.reset || p.earlier.is_none();
+    let checked = generator == Generator::Dlss && crate::slfg::hitch_reset();
+    let base_reset = starts_anew(checked, &mut p.usual, p.step, anew);
     let earlier = p.earlier.unwrap_or(view);
     let mut feature = p.feature.clone().filter(|f| each != 0 && f.made_for == wanted);
     // Drain and release any superseded `NgxFeature` BEFORE creating the replacement
@@ -5577,6 +5675,46 @@ mod camera_math_tests {
         for i in 0..3 {
             assert!((reproj_ndc[i] - prev_ndc[i]).abs() < 1e-6, "axis {i}: {reproj_ndc:?} vs {prev_ndc:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod kept_history_tests {
+    use super::{View, falls_to_fsr, kept_reset};
+
+    fn view(x: f64, turned: f64, fov: f32) -> View {
+        let one = |i: usize| std::array::from_fn(|j| f64::from(u8::from(i == j)));
+        let unit: super::M4 = std::array::from_fn(one);
+        let (sin, cos) = turned.to_radians().sin_cos();
+        let mut to_world = unit;
+        to_world[2] = [sin, 0.0, cos, 0.0];
+        to_world[3] = [x, 0.0, 0.0, 1.0];
+        View { to_world, from_world: unit, to_clip: unit, from_clip: unit, near: 0.05, far: 10_000.0, fov, aspect: 16.0 / 9.0 }
+    }
+
+    #[test]
+    fn a_reset_stands_only_at_a_cut_a_gap_or_without_a_camera() {
+        let here = view(0.0, 0.0, 0.9);
+        let driven = view(1.5, 4.0, 0.9);
+        let before = Some((10, Some(here)));
+        assert!(!kept_reset(false, None, 1, None), "none asked");
+        assert!(!kept_reset(true, before, 11, Some(&driven)));
+        assert!(!kept_reset(true, before, 10, Some(&driven)), "twice in a frame");
+        assert!(kept_reset(true, before, 12, Some(&driven)), "a frame left out");
+        assert!(kept_reset(true, None, 11, Some(&driven)));
+        assert!(kept_reset(true, Some((10, None)), 11, Some(&driven)));
+        assert!(kept_reset(true, before, 11, None));
+        for cut in [view(11.0, 0.0, 0.9), view(0.0, 90.0, 0.9), view(0.0, 0.0, 0.5)] {
+            assert!(kept_reset(true, before, 11, Some(&cut)));
+        }
+    }
+
+    #[test]
+    fn a_named_dlss_falls_to_fsr_only_where_it_cannot_and_streamline_does_not_present() {
+        assert!(falls_to_fsr(true, true, false));
+        assert!(!falls_to_fsr(false, true, false), "DLSS can, or was not asked yet");
+        assert!(!falls_to_fsr(true, false, false), "nor can FSR");
+        assert!(!falls_to_fsr(true, true, true), "Streamline's swap chain");
     }
 }
 

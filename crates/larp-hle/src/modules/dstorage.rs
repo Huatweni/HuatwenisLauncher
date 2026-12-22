@@ -310,10 +310,12 @@ fn on_wine() -> bool {
     })
 }
 
+/// Whether bulk reads carry the low IO priority hint: only when asked for.
+/// Under load from other programs Windows can hold hinted reads back for up
+/// to half a second, which starves streaming (larp-more-better #623).
 fn low_io_priority(value: Option<&str>, wine: bool) -> bool {
-    !wine && value.is_none_or(|v| {
-        let v = v.trim();
-        v != "0" && !v.eq_ignore_ascii_case("off")
+    !wine && value.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "low")
     })
 }
 
@@ -2886,8 +2888,8 @@ mod queue_tests {
     }
 
     #[test]
-    fn bulk_priority_defaults_on_only_on_native_windows() {
-        assert!(low_io_priority(None, false));
+    fn bulk_priority_is_lowered_only_when_asked_on_native_windows() {
+        assert!(!low_io_priority(None, false));
         assert!(low_io_priority(Some("1"), false));
         for off in ["0", "off", " OFF "] {
             assert!(!low_io_priority(Some(off), false));

@@ -1,12 +1,26 @@
 # Credits and Build Lineage
 
+## Pina Colada
+
+Thanks to [Pina Colada](https://github.com/tobias77jo-pixel/pinacolada) and its upstream contributors (GPL-3.0). Version 2.1.5 adapts mesh pipeline work, video memory reservation and streaming priority from v2.PINA.32 (GimzzyLarp #164 and #155, larp-more-better #623).
+
+Graphics fixes from v2.PINA.26 through v2.PINA.29 draw on larp-more-better #571, #552, #459 and #578. Frame generation, upscaling and sharpening changes through v2.PINA.32 draw on Darner (850db4ef), GimzzyLarp #118, mothercore (a6c4bc1) and Omega-VI (4bc5b51).
+
+The material fix for distant windows and lights follows skuza-oss/VODKA #5124 (larp-ultimate v0.7, GPL-3.0) and extends it to two additional shaders.
+
+## LarpCity
+
+Thanks to the [LarpCity larp contributors](https://git.larpcity.xyz/larpcity/larp/releases/tag/v1.4-rc.3) for v1.4-rc.3 (5b93652c714aeb6d8fda39e1b26be3501d85e054, GPL-3.0-or-later). See [LICENSE](LICENSE) for the license text.
+
+On 22 December 2026 we adapted #537, #239 and the Streamline token cache from #374 for both standard engines and Beer RR. The standard engines also include #375, #675, #690 and Logan's texture recovery change #708.
+
 ## Huatweni's Menu
 
 Huatweni's Menu ships with the launcher. It is a renamed and themed build of Kerosene 0.13.0 by ACDevkit and the Kerosene contributors (MIT). It is loaded with ViceHook by Ethan Aldrich. Its Body Shape feature builds on work by KLVS and Z-ROX. License and third-party notices are included with the download.
 
 ## Launcher 2.2 integrations
 
-- Adaptive frame pacing is adapted from [VODKA v0.9.0](https://github.com/skuza-oss/vodka/releases/tag/v0.9.0), contribution #2566 by @MiB119 and LarpedChimera.
+- Adaptive frame pacing is adapted from VODKA v0.9.0, contribution #2566 by @MiB119 and LarpedChimera.
 - The bounded archive read retry follows VODKA #4657 by @VGLALALA (@ddxsuperman), building on #2619 by Elijah-J.
 - Raw mouse recovery after an overlay takes input follows VODKA #4069 by @Gaetarra.
 

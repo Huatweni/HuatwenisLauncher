@@ -203,6 +203,9 @@ impl Pending {
             if !compute && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
                 refresh_drawn_commit_guard();
             }
+            if let Some(p) = &made {
+                super::mesh_warm::before_publish(p);
+            }
             let _ = self.made.set(made);
             self.done.store(true, Ordering::SeqCst);
         } else {
@@ -2941,6 +2944,7 @@ fn workers() -> bool {
             let spawned = builder.spawn(move || {
                     set_power_throttling_opt_out(true);
                     register_worker(i);
+                    super::mesh_warm::mark_worker();
                     let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
                     let (lock, mark) = match (PRIORITY_LOCKS.get(i), BOOSTED.get(i)) {
                         (Some(lock), Some(mark)) => (lock, mark),

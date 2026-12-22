@@ -414,6 +414,8 @@
         "setting.upscaler_mode.label": "Mode upscaler",
         "setting.upscaler_sharpening.about": "Netteté de l'image mise à l'échelle : RCAS pour FSR, NVIDIA Image Scaling pour DLSS, aucune pour l'upscaler du jeu.",
         "setting.upscaler_sharpening.label": "Netteté upscaler",
+        "setting.upscaler_stabilise.about": "Calme le fin scintillement que les reflets et ombres en ray tracing, calculés à demi-taille, laissent dans l'image du DLSS (cheveux, chromes, surfaces brillantes). Temporel mélange les dernières images là où des pixels immobiles scintillent, encoche retire les motifs d'un pixel en résolution native, activé fait les deux, fort agit aussi sur les pixels en mouvement et peut paraître plus doux. Inactif avec Ray Reconstruction, FSR ou l'upscaler du jeu.",
+        "setting.upscaler_stabilise.label": "Stabilisateur DLSS (test)",
         "setting.vehicle_hd_count.about": "Véhicules en haute définition simultanément.",
         "setting.vehicle_hd_count.label": "Véhicules HD",
         "setting.vehicle_lod_bias.about": "Biais de détail des véhicules.",

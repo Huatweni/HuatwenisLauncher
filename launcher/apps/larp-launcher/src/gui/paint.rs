@@ -1157,7 +1157,7 @@ impl AppState {
         } else {
             "Zip of logs for a bug report"
         };
-        let intro = if self.intro_plays() { "Off · the Rockstar intro plays" } else { "On · starts at the game's menu" };
+        let intro = if self.intro_plays() { "Off · the intro plays" } else { "On · starts at the game's menu" };
         let presence = presence_label(&self.presence_mode()).to_string();
         let test_builds = match (self.cfg.ui.test_builds, self.cfg.ui.update_feed.trim().is_empty()) {
             (_, true) => "Set update_feed in lmb.toml first".to_string(),

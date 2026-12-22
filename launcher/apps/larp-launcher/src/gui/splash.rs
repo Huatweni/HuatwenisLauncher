@@ -2,6 +2,22 @@ use super::kit::{bold, hatch, primary_fill};
 use super::paint::{BASE, CYAN, DARK, SUB, WHITE};
 use super::*;
 
+mod sound;
+
+fn first_glare(age: f32, sounded: &mut bool) -> bool {
+    (0.0..GLARE_SECS).contains(&age) && !std::mem::replace(sounded, true)
+}
+
+#[test]
+fn sound_only_on_first_glare() {
+    let mut played = false;
+    assert!(!first_glare(-0.01, &mut played));
+    assert!(first_glare(0.0, &mut played));
+    assert!(!first_glare(0.1, &mut played));
+    assert!(!first_glare(GLARE_SECS, &mut false));
+    assert!(!first_glare(GLARE_EVERY + 0.1, &mut false));
+}
+
 const TITLE: &str = "Huatweni's Launcher";
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 pub(super) const START: u32 = 0x53544152;
@@ -21,6 +37,8 @@ pub(super) struct Splash {
     since: Option<Instant>,
     ready: bool,
     pressed: bool,
+    sounded: bool,
+    sound: Option<sound::Playback>,
     // Set when Start was pressed; the splash then animates out before it is removed.
     leaving: Option<(Instant, Duration)>,
 }
@@ -155,6 +173,9 @@ impl AppState {
             // A glare runs over the letters (and only them), then again every few seconds.
             self.animate = true;
             let done = total_chars() as f32 * STEP_MS as f32 / 1000. + 0.25;
+            if self.cfg.ui.intro_sound && !self.smoke && first_glare(t - done, &mut splash.sounded) {
+                splash.sound = sound::play(t - done);
+            }
             let sweep = ((t - done).max(0.) % GLARE_EVERY / GLARE_SECS).min(1.);
             if t > done && sweep < 1. {
                 let at = left - 140. + (full + 280.) * ease(sweep);
@@ -247,6 +268,7 @@ impl AppState {
             _ => false,
         };
         if start {
+            splash.sound = None;
             if reduced {
                 self.finish_splash();
             } else {

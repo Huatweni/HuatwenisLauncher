@@ -364,6 +364,7 @@ pub struct UiConfig {
     pub panel_scale: u32,
     pub ui_theme: String,
     pub skip_splash: bool,
+    pub intro_sound: bool,
     pub test_builds: bool,
     pub update_feed: String,
     pub panel_color: String,
@@ -384,6 +385,7 @@ impl Default for UiConfig {
             panel_scale: 100,
             ui_theme: "graphite".into(),
             skip_splash: false,
+            intro_sound: true,
             test_builds: false,
             update_feed: "github:Huatweni/HuatwenisLauncher".into(),
             panel_color: "graphite".into(),
@@ -695,6 +697,7 @@ impl LmbConfig {
         write_u32(&mut out, "panel_scale", copy.ui.panel_scale);
         write_str(&mut out, "ui_theme", &copy.ui.ui_theme);
         write_bool(&mut out, "skip_splash", copy.ui.skip_splash);
+        write_bool(&mut out, "intro_sound", copy.ui.intro_sound);
         write_bool(&mut out, "test_builds", copy.ui.test_builds);
         write_str(&mut out, "update_feed", &copy.ui.update_feed);
         write_str(&mut out, "panel_color", &copy.ui.panel_color);
@@ -1667,6 +1670,7 @@ impl LmbConfig {
                 }
                 "ui_theme" => self.ui.ui_theme = as_string(&val),
                 "skip_splash" => if let Some(b) = as_bool(&val) { self.ui.skip_splash = b; },
+                "intro_sound" => if let Some(b) = as_bool(&val) { self.ui.intro_sound = b; },
                 "test_builds" => if let Some(b) = as_bool(&val) { self.ui.test_builds = b; },
                 "update_feed" => self.ui.update_feed = as_string(&val),
                 "panel_color" => self.ui.panel_color = as_string(&val).to_ascii_lowercase(),
@@ -2646,6 +2650,8 @@ fn ui_preferences_round_trip() {
     assert_eq!(cfg.ui.ui_theme, "graphite");
     assert!(!cfg.ui.skip_splash && !cfg.ui.test_builds);
     cfg.ui.skip_splash = true;
+    assert!(cfg.ui.intro_sound);
+    cfg.ui.intro_sound = false;
     cfg.ui.test_builds = true;
     cfg.ui.update_feed = "C:/Builds".into();
     for theme in crate::theme::THEMES {

@@ -32,8 +32,7 @@ Tests: `cargo test --locked --offline --release --target x86_64-pc-windows-msvc`
   but that this version no longer ships are moved into that backup.
 - **Never touched.** `lmb.toml`, `data\`, `logs\`, `cache\`, `keybinds\`, `screenshots\`,
   `settings-backup\` and `game-dir.txt` (once it exists). Existing `mods\*.ini` files are kept,
-  with one exception: `mods\HuatweniPresence.ini` is replaced when its `client_id` is empty and
-  the shipped one has an ID, so Discord presence works without editing.
+  except that Setup repairs missing Discord app details in `mods\HuatweniPresence.ini`.
 - **Uninstall.** Use `uninstall.exe` (also in the Start menu and in Installed apps). It removes
   only the files listed in `setup-installed.json`, plus `bin\mfg\MFGUnlocker.dll`, the
   shortcuts and the registry entries. Settings, saves, logs, mod settings and backups stay.

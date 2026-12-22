@@ -27,7 +27,7 @@ std::wstring g_dir;  // the plugin's folder, with a trailing backslash
 struct Config {
     std::string clientId;
     std::string largeImage = "logo";
-    std::string largeText = "Grand Theft Auto VI";
+    std::string largeText = "Huatweni Launcher";
     bool showLocation = true;
     // full: the game and what the player is doing; game: the game only; off: no presence.
     std::string mode = "full";
@@ -77,18 +77,15 @@ void loadConfig() {
     if (GetFileAttributesW(ini.c_str()) == INVALID_FILE_ATTRIBUTES) {
         FILE* f = _wfopen(ini.c_str(), L"w");
         if (f) {
-            fputs("; Huatweni Presence: Discord Rich Presence for GTA VI.\n"
-                  "; client_id: the Application ID of your Discord application (Discord Developer Portal >\n"
-                  ";   Applications > your app > General Information). Its name is what Discord shows (\"Playing ...\").\n"
-                  "; large_image: the name of the art asset you uploaded (Rich Presence > Art Assets), or an https URL.\n"
-                  "[presence]\nclient_id=\nlarge_image=logo\nlarge_text=Grand Theft Auto VI\nshow_location=1\nmode=full\n",
+            fputs("; Turn Discord status off in Settings > Tools > Discord status.\n"
+                  "[presence]\nclient_id=\nlarge_image=logo\nlarge_text=Huatweni Launcher\nshow_location=1\nmode=full\n",
                   f);
             fclose(f);
         }
     }
     g_cfg.clientId = iniGet(L"client_id", "");
     g_cfg.largeImage = iniGet(L"large_image", "logo");
-    g_cfg.largeText = iniGet(L"large_text", "Grand Theft Auto VI");
+    g_cfg.largeText = iniGet(L"large_text", "Huatweni Launcher");
     g_cfg.showLocation = iniGet(L"show_location", "1") != "0";
     g_cfg.mode = iniGet(L"mode", "full");
     for (auto& c : g_cfg.mode) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));

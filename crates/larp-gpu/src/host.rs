@@ -1178,6 +1178,7 @@ fn sweep() {
     }.enqueue();
     crate::rt::trim_spare_slabs();
     crate::rt::prune_obsolete_live();
+    crate::stabilise::reclaim_idle();
     crate::heaps::trim_idle();
     crate::card_pool::trim(2);
     crate::copyslab::warm();
@@ -23793,6 +23794,24 @@ impl Host {
             self.log_video_memory("right after that change");
         }
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+    }
+
+    /// Of the card's own memory, in bytes: what the system could still reserve
+    /// for this process, and what it holds reserved.
+    pub(crate) fn video_memory_reservation(&self) -> Option<[u64; 2]> {
+        let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: a plain query that fills our structure.
+        unsafe { self.adapter.as_ref()?.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own) }.ok()?;
+        Some([own.AvailableForReservation, own.CurrentReservation])
+    }
+
+    /// Asks the system to keep `bytes` of the card's own memory for this process.
+    pub(crate) fn reserve_video_memory(&self, bytes: u64) -> windows::core::Result<()> {
+        let Some(adapter) = self.adapter.as_ref() else {
+            return Err(windows::Win32::Foundation::E_NOINTERFACE.into());
+        };
+        // SAFETY: a live adapter, its first node and the card's own memory group.
+        unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, bytes) }
     }
 
     /// The host adapter's effective dedicated video memory in bytes, or 0

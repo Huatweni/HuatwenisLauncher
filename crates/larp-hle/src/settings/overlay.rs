@@ -86,6 +86,10 @@ fn link(id: SettingId) -> Link {
             key: "upscaler_sharpening",
             picks: &["off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1"],
         },
+        SettingId::Stabilise => Link::Opt {
+            key: "upscaler_stabilise",
+            picks: &["off", "notch", "temporal", "on", "strong"],
+        },
         SettingId::RtQuality => {
             Link::Kept { key: "rt_ultra", var: Some("LARP_RT_ULTRA"), values: &["", "crisp", "max", "auto"], takes: Takes::Start }
         }

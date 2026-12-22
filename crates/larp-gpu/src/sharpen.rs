@@ -674,7 +674,7 @@ impl Pass {
 
 /// Whether shaders on the host can sample `format` and store to it through
 /// a typed unordered access view.
-fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+pub(crate) fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
     let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
     // SAFETY: a plain query into a struct of its size.
     let asked = unsafe {
@@ -736,8 +736,13 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
     };
-    let [output_there, output_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
-    let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
+    let [output_there, mut output_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
+    let [copy_there, mut copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
+    if compute_sync() {
+        // Only the dispatch below waits for the copy: draws recorded after it need not.
+        output_back.sync[1] = crate::barriers::SYNC_COMPUTE_SHADING;
+        copy_back.sync[1] = crate::barriers::SYNC_COMPUTE_SHADING;
+    }
     match mode {
         Mode::Nis => crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture"),
         Mode::Cas => crate::cardzones::own(list, "layer: FidelityFX CAS sharpening of DLSS's picture"),
@@ -781,6 +786,13 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     list.keep(&copy);
     state.after_foreign(list);
     PASSES.fetch_add(1, Relaxed);
+}
+
+/// `LARP_SHARPEN_COMPUTE_SYNC=0` has every stage wait for the sharpener's copy, as before. (After
+/// Omega-VI `4bc5b51` by way of Pina Colada v2.PINA.32, GPL-3.0, ported 2026-12-23.)
+fn compute_sync() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_on(&ON, "LARP_SHARPEN_COMPUTE_SYNC", "sharpening's copy holds back its own dispatch only")
 }
 
 /// For the settings menu: which sharpener runs, or why none.

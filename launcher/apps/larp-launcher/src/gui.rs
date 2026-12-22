@@ -103,7 +103,7 @@ const DESKTOP: u32 = 53;
 const INCLUDE_SAVE: u32 = 54;
 const CACHE_PICK: u32 = 55;
 const CACHE_RESET: u32 = 56;
-/// Tools: the Rockstar intro movie at start, and what Discord shows.
+/// Tools: the intro movie at start, and what Discord shows.
 const INTRO: u32 = 83;
 const PRESENCE: u32 = 84;
 /// The Discord switch's three stops, left to right: off, game only, everything.
@@ -1022,7 +1022,7 @@ impl AppState {
             fresh.apply_profile(PRESETS[i].0).is_ok() && fresh != self.cfg
         })
     }
-    /// Whether the Rockstar intro movie plays at start.
+    /// Whether the intro movie plays at start.
     pub(crate) fn intro_plays(&self) -> bool {
         self.cfg.graphics.movies == "all" && self.cfg.overrides.get("LARP_SKIP_INTRO").is_none_or(|v| v.trim() != "1")
     }
@@ -2114,7 +2114,7 @@ impl AppState {
             INCLUDE_SAVE => self.include_save = !self.include_save,
             INTRO => {
                 let play = !self.intro_plays();
-                self.save_now(if play { "The Rockstar intro plays" } else { "Intro skipped" }, |c| {
+                self.save_now(if play { "The intro plays" } else { "Intro skipped" }, |c| {
                     if play {
                         c.graphics.movies = "all".into();
                         c.overrides.remove("LARP_SKIP_INTRO");

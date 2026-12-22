@@ -44,6 +44,276 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     0x8100_0481, // +0x88 s_add_i32 s0, 1, s4 (src_pops_exiting_wave_id for the 1)
 ];
 &[
+    // Ported 2026-12-23 from Pina Colada v2.PINA.29 (GPL-3.0), after larp-more-better #552
+    // (reflection grain) and #571 (far trees).
+    // CS_GenerateMaterialMasks (f0c91b4d2578f5bf) picks, pixel by pixel, whether a surface
+    // gets its reflection: it fades the reflection out with roughness by comparing the fade
+    // with interleaved gradient noise. The noise moves with `frame & 7`, so a camera jitter
+    // whose cycle is a multiple of 8 frames always meets the same noise at one of its
+    // positions, and the fade stays on screen as fixed grain. These take the whole frame
+    // number instead. The program converts its low byte: the noise repeats after 256 frames.
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x32ac,
+        to: 0x32b0,
+        every_host: true,
+        words: &[0xBE97_0330], // s_mov_b32 s23, s48
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x3368,
+        to: 0x336c,
+        every_host: true,
+        words: &[0xBE97_0330], // s_mov_b32 s23, s48
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x3428,
+        to: 0x342c,
+        every_host: true,
+        words: &[0xBE97_0330], // s_mov_b32 s23, s48
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x3690,
+        to: 0x3694,
+        every_host: true,
+        words: &[0xBE97_0330], // s_mov_b32 s23, s48
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x374c,
+        to: 0x3750,
+        every_host: true,
+        words: &[0xBE97_0330], // s_mov_b32 s23, s48
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x37fc,
+        to: 0x3800,
+        every_host: true,
+        words: &[0xBE97_0330], // s_mov_b32 s23, s48
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x39c8,
+        to: 0x39cc,
+        every_host: true,
+        words: &[0xBE94_0330], // s_mov_b32 s20, s48
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x3a84,
+        to: 0x3a88,
+        every_host: true,
+        words: &[0xBE94_0330], // s_mov_b32 s20, s48
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x3b34,
+        to: 0x3b38,
+        every_host: true,
+        words: &[0xBE84_0330], // s_mov_b32 s4, s48
+    },
+    // CS_Slod_BatchCull and its five siblings: the far trees and plants. Each group of 64 threads
+    // adds the plants it keeps to its batch's draw arguments (`buffer_atomic_add` on the count),
+    // then its first lane alone takes the group off the batch's count of groups still at work, and
+    // the group that was the last one packs the counts (plants, by 16, to instances). On the
+    // console the group is one wave: every lane's adds come before the first lane's. In two host
+    // waves of 32 the first half could take the group off while the second still had plants to add:
+    // counts were packed too early and up to 16 plants of a batch went missing for a frame (about
+    // 1 frame in 12 for a batch watched, 0 in 1064 with the halves waiting). `s_barrier` where the
+    // halves meet: before the first lane's branch, in the room of the wait before `ds_write_b32`
+    // (which the translation drops), and in place of `s_waitcnt_vscnt` before the result is read.
+    // CS_Slod_BatchCull (1c4b3c0547e3e6fa).
+    Code {
+        len: 21376,
+        fnv: 0x0d55_91d8_3a5a_8bcb,
+        from: 0x4ee8,
+        to: 0x4f1c,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE86_2400, // s_and_saveexec_b64 s[6:7], s[0:1]
+            0xBF88_000C, // s_cbranch_execz to +0x3c
+            0xF408_0002, // s_load_dwordx4 s[0:3], s[4:5], 0x001720
+            0xFA00_1720,
+            0x8108_1F1B, // s_add_i32 s8, s27, s31
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9308_9408, // s_mul_i32 s8, s8, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8108_5108, // s_add_i32 s8, s8, s81
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[0:3], s8 glc
+            0x0800_0100,
+        ],
+    },
+    Code {
+        len: 21376,
+        fnv: 0x0d55_91d8_3a5a_8bcb,
+        from: 0x4f30,
+        to: 0x4f34,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // CS_Slod_BatchCull_ImposterOnly (651c3e09492461e5).
+    Code {
+        len: 11136,
+        fnv: 0x0454_e1ad_b35e_9aac,
+        from: 0x26c8,
+        to: 0x26fc,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE86_2400, // s_and_saveexec_b64 s[6:7], s[0:1]
+            0xBF88_000C, // s_cbranch_execz to +0x3c
+            0xF408_0002, // s_load_dwordx4 s[0:3], s[4:5], 0x001720
+            0xFA00_1720,
+            0x8108_2723, // s_add_i32 s8, s35, s39
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9308_9408, // s_mul_i32 s8, s8, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8108_4A08, // s_add_i32 s8, s8, s74
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[0:3], s8 glc
+            0x0800_0100,
+        ],
+    },
+    Code {
+        len: 11136,
+        fnv: 0x0454_e1ad_b35e_9aac,
+        from: 0x2710,
+        to: 0x2714,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // CS_Slod_BatchCullReflect (038bdace6570bb21).
+    Code {
+        len: 8832,
+        fnv: 0x3038_4946_b5c4_c819,
+        from: 0x1e74,
+        to: 0x1e9c,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE80_2400, // s_and_saveexec_b64 s[0:1], s[0:1]
+            0xBF88_0009, // s_cbranch_execz to +0x30
+            0x8102_563B, // s_add_i32 s2, s59, s86
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9302_9402, // s_mul_i32 s2, s2, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8102_4002, // s_add_i32 s2, s2, s64
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[12:15], s2 glc
+            0x0203_0100,
+        ],
+    },
+    Code {
+        len: 8832,
+        fnv: 0x3038_4946_b5c4_c819,
+        from: 0x1eb0,
+        to: 0x1eb4,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // CS_Slod_BatchNoCull (508bd37c5156bbe2).
+    Code {
+        len: 8832,
+        fnv: 0x9b23_a084_7bc3_2624,
+        from: 0x1e74,
+        to: 0x1e9c,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE80_2400, // s_and_saveexec_b64 s[0:1], s[0:1]
+            0xBF88_0009, // s_cbranch_execz to +0x30
+            0x8102_563B, // s_add_i32 s2, s59, s86
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9302_9402, // s_mul_i32 s2, s2, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8102_4002, // s_add_i32 s2, s2, s64
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[12:15], s2 glc
+            0x0203_0100,
+        ],
+    },
+    Code {
+        len: 8832,
+        fnv: 0x9b23_a084_7bc3_2624,
+        from: 0x1eb0,
+        to: 0x1eb4,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // CS_Slod_BatchCull_ValidateInst (a80875c42562d595).
+    Code {
+        len: 19584,
+        fnv: 0x3f88_2082_9385_7e16,
+        from: 0x4808,
+        to: 0x483c,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE86_2400, // s_and_saveexec_b64 s[6:7], s[0:1]
+            0xBF88_000C, // s_cbranch_execz to +0x3c
+            0xF408_0002, // s_load_dwordx4 s[0:3], s[4:5], 0x001720
+            0xFA00_1720,
+            0x8108_1F1B, // s_add_i32 s8, s27, s31
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9308_9408, // s_mul_i32 s8, s8, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8108_5308, // s_add_i32 s8, s8, s83
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[0:3], s8 glc
+            0x0800_0100,
+        ],
+    },
+    Code {
+        len: 19584,
+        fnv: 0x3f88_2082_9385_7e16,
+        from: 0x4850,
+        to: 0x4854,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // CS_Slod_BatchCull_ValidateInstInv (67988243e32ad516).
+    Code {
+        len: 19584,
+        fnv: 0xf37f_3f88_02d6_64ce,
+        from: 0x4800,
+        to: 0x4834,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE86_2400, // s_and_saveexec_b64 s[6:7], s[0:1]
+            0xBF88_000C, // s_cbranch_execz to +0x3c
+            0xF408_0002, // s_load_dwordx4 s[0:3], s[4:5], 0x001720
+            0xFA00_1720,
+            0x8108_1F1B, // s_add_i32 s8, s27, s31
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9308_9408, // s_mul_i32 s8, s8, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8108_5308, // s_add_i32 s8, s8, s83
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[0:3], s8 glc
+            0x0800_0100,
+        ],
+    },
+    Code {
+        len: 19584,
+        fnv: 0xf37f_3f88_02d6_64ce,
+        from: 0x4848,
+        to: 0x484c,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
     // CS_TemporalResolve2_Water (9a33a94e28209a2f). Nerr f73e22b, via aqu1nex
     // (#533). Full resolution dispatches four groups per tile. Half resolution
     // still doubles coordinates.
@@ -1841,6 +2111,27 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0xBE84_047E, 0xBEFE_046A, 0xBF88_0022, 0xF408_0008,
             0xFA00_0040, 0xBE8D_0380,
         ],
+    },
+    // Material ids read from the title's 16-bit depth. The host keeps that depth in 24 bits, so
+    // an id times 65535 comes back up to 0.002 off, and `v_cvt_u32_f32` cuts one that falls short
+    // down to the id before it: distant windows and lights get another material's treatment.
+    // `v_cvt_rpi_i32_f32` (the nearest whole number) in its place. The cause was found by
+    // skuza-oss/vodka #5124 (larp-ultimate v0.7, GPL-3.0), which adds 1/64 in the translator for
+    // the three programs with an `image_load`; the first two here gather four ids at once.
+    Code { len: 512, fnv: 0x7cab_4be4_5bc8_c51d, every_host: true, from: 0xd0, to: 0xe0,
+        words: &[0x7E02_1901, 0x7E00_1900, 0x7E04_1902, 0x7E06_1903],
+    },
+    Code { len: 576, fnv: 0xe826_001e_45c6_e198, every_host: true, from: 0xdc, to: 0xec,
+        words: &[0x7E02_1901, 0x7E00_1900, 0x7E04_1902, 0x7E06_1903],
+    },
+    Code { len: 576, fnv: 0x228d_7f0f_c7cd_5718, every_host: true, from: 0x7c, to: 0x80,
+        words: &[0x7E00_1900],
+    },
+    Code { len: 1024, fnv: 0xc508_a6a8_e6d2_4cc1, every_host: true, from: 0x54, to: 0x58,
+        words: &[0x7E04_1902],
+    },
+    Code { len: 704, fnv: 0xa1c2_10ee_1f7c_ec35, every_host: true, from: 0x7c, to: 0x80,
+        words: &[0x7E04_1902],
     },
 ]
 }

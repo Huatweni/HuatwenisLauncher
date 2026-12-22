@@ -113,9 +113,10 @@ pub enum SettingId {
     DsTriggers,
     DsHaptics,
     FirstPersonFov,
+    Stabilise,
 }
 
-pub const SETTING_COUNT: usize = 43;
+pub const SETTING_COUNT: usize = 44;
 
 impl SettingId {
     pub const ALL: [SettingId; SETTING_COUNT] = [
@@ -162,6 +163,7 @@ impl SettingId {
         SettingId::DsTriggers,
         SettingId::DsHaptics,
         SettingId::FirstPersonFov,
+        SettingId::Stabilise,
     ];
 
     pub const fn index(self) -> usize {
@@ -867,6 +869,18 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
             "Off keeps the game's own view. Game build 1.0.2.1 only.",
         ],
     },
+    SettingSpec {
+        id: SettingId::Stabilise,
+        label: "DLSS Stabiliser (Test)",
+        home: Tab::Upscaling,
+        quick: false,
+        advanced: false,
+        when: When::Now,
+        control: Control::Choice,
+        options: &["Off", "Notch", "Temporal", "On", "Strong"],
+        default: 0,
+        blurb: ["Calms shimmer on hair, chrome and glossy surfaces.", "Not used with Ray Reconstruction. Applies straight away."],
+    },
 ];
 
 /// Returns `Some(reason)` when a row does not apply to the currently active upscaler
@@ -893,6 +907,7 @@ pub fn row_disabled_reason(settings: &Settings, id: SettingId) -> Option<&'stati
         SettingId::DlssPreset if rr_controls(settings, id)
             || upscaler.is_some_and(|u| u != value::UPSCALER_DLSS) => Some("DLSS only"),
         SettingId::UpscaleQuality if rr_controls(settings, id) => Some("Using RR Mode"),
+        SettingId::Stabilise if rr_active(settings) || upscaler.is_some_and(|u| u != value::UPSCALER_DLSS) => Some("DLSS only"),
         _ => None,
     }
 }
@@ -1146,6 +1161,7 @@ mod tests {
         assert_eq!(SettingId::FirstPersonFov.spec().options[61], "120\u{b0}");
         assert_eq!(s.label(SettingId::HdrBrightness), "1.00");
         assert_eq!(s.label(SettingId::SharpenMode), "NIS");
+        assert_eq!(s.label(SettingId::Stabilise), "Off");
         assert_eq!((s.get(SettingId::DsTriggers), s.get(SettingId::DsHaptics)), (value::ON, value::ON));
     }
 

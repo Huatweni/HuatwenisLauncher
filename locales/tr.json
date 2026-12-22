@@ -411,6 +411,8 @@
         "setting.upscaler_mode.label": "Ölçekleyici modu",
         "setting.upscaler_sharpening.about": "Ölçeklenen görüntü keskinleştirme: FSR için RCAS, DLSS için NVIDIA Image Scaling, oyun ölçekleyicisinde kapalı.",
         "setting.upscaler_sharpening.label": "Ölçekleyici keskin.",
+        "setting.upscaler_stabilise.about": "Oyunun yarı boyutta hesapladığı ışın izlemeli yansıma ve gölgelerin DLSS görüntüsünde bıraktığı ince titremeyi yatıştırır (saç, krom, parlak yüzeyler). Zamansal, duran piksellerin titrediği yerlere son kareleri karıştırır; çentik, doğal çözünürlükte tek piksellik desenleri siler; açık ikisini de yapar; güçlü, hareketli piksellere de etki eder ve daha yumuşak görünebilir. Ray Reconstruction, FSR veya oyunun kendi ölçekleyicisiyle kullanılmaz.",
+        "setting.upscaler_stabilise.label": "DLSS sabitleyici (test)",
         "setting.vehicle_hd_count.about": "Aynı anda yüksek ayrıntılı araç sayısı.",
         "setting.vehicle_hd_count.label": "HD araç sayısı",
         "setting.vehicle_lod_bias.about": "Araç ayrıntı sapması.",

@@ -2276,4 +2276,74 @@ mod shadow_classifier_tests {
             assert_eq!((mark, gate), (c.counts, c.counts), "{:016x}", c.hash);
         }
     }
+
+    /// CS_Slod_BatchCull and its siblings: the halves of a group meet before its first lane takes
+    /// the group off the batch's count, and again before that count is read, on hosts of 32-lane
+    /// waves only.
+    #[test]
+    fn slod_batches_wait_for_both_halves_of_a_group() {
+        const BARRIER: u32 = 0xbf8a_0000;
+        // The length and the key of the code, the patch before the branch, the wait after the count.
+        const PROGRAMS: [(usize, u64, usize, usize); 6] = [
+            (21376, 0x0d55_91d8_3a5a_8bcb, 0x4ee8, 0x4f30),
+            (11136, 0x0454_e1ad_b35e_9aac, 0x26c8, 0x2710),
+            (8832, 0x3038_4946_b5c4_c819, 0x1e74, 0x1eb0),
+            (8832, 0x9b23_a084_7bc3_2624, 0x1e74, 0x1eb0),
+            (19584, 0x3f88_2082_9385_7e16, 0x4808, 0x4850),
+            (19584, 0xf37f_3f88_02d6_64ce, 0x4800, 0x4848),
+        ];
+        for (len, fnv, before, after) in PROGRAMS {
+            let rules: Vec<&Code> = CODE.iter().filter(|r| r.len == len && r.fnv == fnv).collect();
+            let [count, read] = rules[..] else {
+                panic!("{fnv:#018x}: {} rules", rules.len());
+            };
+            assert_eq!((count.from, read.from, read.to), (before, after, after + 4), "{fnv:#018x}");
+            // The code moves by the room of a dropped wait: it fills its stretch exactly.
+            assert_eq!(count.to, before + 4 * count.words.len(), "{fnv:#018x}");
+            assert!(count.to <= read.from && read.to <= len, "{fnv:#018x}");
+            // Every lane waits: the barrier stands before exec is cut down to the first lane.
+            assert_eq!(count.words[0], BARRIER, "{fnv:#018x}");
+            assert_eq!(count.words[1] & 0xff80_ff00, 0xbe80_2400, "{fnv:#018x}: s_and_saveexec_b64");
+            assert_eq!(read.words, [BARRIER], "{fnv:#018x}");
+            // The other lanes' branch still passes the count, and not the second wait.
+            assert_eq!(count.words[2] >> 16, 0xbf88, "{fnv:#018x}: s_cbranch_execz");
+            let target = before + 12 + 4 * (count.words[2] & 0xffff) as usize;
+            assert!((count.to..=read.from).contains(&target), "{fnv:#018x}: to {target:#x}");
+            // A host with the console's waves keeps the title's code.
+            assert!(!count.every_host && !read.every_host, "{fnv:#018x}");
+        }
+    }
+
+    /// The programs that take a material id from the 16-bit depth round it to the nearest.
+    #[test]
+    fn material_ids_from_depth_are_rounded_not_cut() {
+        const PROGRAMS: [(usize, u64, usize); 5] = [
+            (512, 0x7cab_4be4_5bc8_c51d, 4),
+            (576, 0xe826_001e_45c6_e198, 4),
+            (576, 0x228d_7f0f_c7cd_5718, 1),
+            (1024, 0xc508_a6a8_e6d2_4cc1, 1),
+            (704, 0xa1c2_10ee_1f7c_ec35, 1),
+        ];
+        for (len, fnv, ids) in PROGRAMS {
+            let rules: Vec<&Code> = CODE.iter().filter(|r| r.len == len && r.fnv == fnv).collect();
+            let [rule] = rules[..] else {
+                panic!("{fnv:#018x}: {} rules", rules.len());
+            };
+            assert!(rule.every_host && rule.to <= len);
+            assert_eq!((rule.words.len(), rule.to - rule.from), (ids, 4 * ids), "{fnv:#018x}");
+            for word in rule.words {
+                // VOP1 `v_cvt_rpi_i32_f32` of a register into itself.
+                assert_eq!(word & 0xfe01_ff00, 0x7e00_1900, "{fnv:#018x}: {word:#010x}");
+                assert_eq!(word >> 17 & 0xff, word & 0xff, "{fnv:#018x}: {word:#010x}");
+            }
+        }
+        // Every id the 24-bit depth can hold comes back as itself; cut down, many would not.
+        let back = |id: u32| {
+            let kept = (f64::from(id) / 65535.0 * 16_777_215.0).round();
+            (kept / 16_777_215.0) as f32 * 65535.0
+        };
+        assert!((0..=65535).all(|id| (back(id) + 0.5).floor() as u32 == id));
+        assert!((0..=65535).any(|id| back(id) as u32 != id));
+        assert!((0..32).any(|id| back(id) as u32 != id));
+    }
 }

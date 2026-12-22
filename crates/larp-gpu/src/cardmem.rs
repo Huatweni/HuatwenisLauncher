@@ -55,6 +55,7 @@ pub(crate) fn vram_fg() -> bool {
 }
 
 pub(crate) mod commit;
+mod reserve;
 pub(crate) mod trim;
 
 /// What may be done with a pool's memory when the use nears the target
@@ -693,6 +694,9 @@ pub(crate) fn figures() -> Option<Figures> {
     let (l, refreshed) = look();
     let figures = l.figures;
     drop(l);
+    if refreshed.is_some() {
+        reserve::look(figures);
+    }
     ask_deferred_trims(refreshed);
     figures
 }
@@ -783,7 +787,7 @@ fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// only while the use is past the budget; down one after a calm of [`LOWER_FRAMES`] frames, the
 /// calm asked for doubling each time a lowering is undone within
 /// [`BOUNCE_FRAMES`], up to [`MOST_BOUNCES`] doublings. A card with room
-/// stays at level 0, where nothing changes.
+/// stays at level 0. A full quiet interval there clears residual backoff.
 ///
 /// Ported from larpcity (#6865), with livingprism's step past the budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -848,8 +852,20 @@ impl Pressure {
             self.calm = 0;
             return None;
         }
+        if self.level == 0 {
+            // A fully recovered, quiet interval ends the old pressure
+            // episode. Never make a later unrelated spike pay its backoff.
+            if self.bounces != 0 {
+                self.calm += 1;
+                if self.calm >= LOWER_FRAMES {
+                    self.bounces = 0;
+                    self.calm = 0;
+                }
+            }
+            return None;
+        }
         self.calm += 1;
-        if self.level > 0 && self.calm >= LOWER_FRAMES << self.bounces {
+        if self.calm >= LOWER_FRAMES << self.bounces {
             self.calm = 0;
             self.level -= 1;
             self.since_lower = 0;
@@ -2516,6 +2532,22 @@ mod pressure_tests {
     }
 
     #[test]
+    fn old_bounces_expire_only_after_a_full_quiet_interval_at_zero() {
+        let mut p = Pressure { level: 1, bounces: MOST_BOUNCES, ..Pressure::NEW };
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES), [0]);
+        assert_eq!(p.bounces, MOST_BOUNCES - 1);
+        assert!(run(&mut p, CALM, LOWER_FRAMES - 1).is_empty());
+        assert!(p.bounces > 0);
+        assert_eq!(p.step(PRESSED), None);
+        assert!(run(&mut p, CALM, LOWER_FRAMES - 1).is_empty());
+        assert!(p.bounces > 0);
+        assert_eq!(p.step(CALM), None);
+        assert_eq!(p.bounces, 0);
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [1]);
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES), [0]);
+    }
+
+    #[test]
     fn a_lowering_undone_soon_after_asks_for_a_longer_calm() {
         let mut p = Pressure::default();
         run(&mut p, PRESSED, RAISE_FRAMES * 2);
@@ -2529,8 +2561,10 @@ mod pressure_tests {
         }
         assert!(run(&mut p, CALM, (LOWER_FRAMES << MOST_BOUNCES) - 1).is_empty());
         assert_eq!(run(&mut p, CALM, 1), [1]);
-        assert_eq!(run(&mut p, CALM, 1_000_000), [0]);
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES), [0]);
         assert_eq!(p.bounces, MOST_BOUNCES - 1);
+        assert!(run(&mut p, CALM, 1_000_000).is_empty());
+        assert_eq!(p.bounces, 0);
     }
 
     #[test]

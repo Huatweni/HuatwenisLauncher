@@ -987,6 +987,15 @@ pub(crate) const ROWS: &[Row] = &[
         set: |c, v| c.ui.skip_splash = on(v),
     },
     Row {
+        key: "intro_sound",
+        title: "Startup sound",
+        help: "Play a soft shimmer with the first sweep of light over the title.",
+        section: Section::Overlay,
+        kind: Kind::Toggle,
+        get: |c| flag(c.ui.intro_sound),
+        set: |c, v| c.ui.intro_sound = on(v),
+    },
+    Row {
         key: "reduce_motion",
         title: "Reduce motion",
         help: "Turns off launcher animations.",

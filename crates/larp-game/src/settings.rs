@@ -43,6 +43,10 @@ pub enum Target {
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// The stabiliser of DLSS super resolution's picture
+    /// (`larp_gpu::stabilise`): 0 off, 1 the notch, 2 the temporal part,
+    /// 3 both, 4 both with looser thresholds.
+    Stabilise,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
     HudPlacement,
@@ -97,6 +101,7 @@ impl Target {
             Target::RrScale => Some("as Upscaler mode"),
             Target::RrPreset => Some("F"),
             Target::Sharpening => Some("off"),
+            Target::Stabilise => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
@@ -130,6 +135,7 @@ impl Target {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Stabilise
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -425,6 +431,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_SHARPENING"),
+    },
+    Setting {
+        key: "upscaler_stabilise",
+        page: Page::Picture,
+        label: "DLSS stabiliser (test)",
+        about: "Calms the fine shimmer that the game's half-size ray-traced reflections and shadows leave in DLSS's picture (hair, chrome, glossy surfaces). Temporal blends the last frames in where still pixels flicker, notch removes one-pixel patterns at native render size, on does both, strong also acts on moving pixels and may look softer. Not used with Ray Reconstruction, FSR or the game's own upscaler.",
+        target: Target::Stabilise,
+        choices: &[c("off", 0.0), c("notch", 1.0), c("temporal", 2.0), c("on", 3.0), c("strong", 4.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_STABILISE"),
     },
     Setting {
         key: "hud_placement",

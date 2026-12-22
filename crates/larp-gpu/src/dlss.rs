@@ -427,16 +427,44 @@ fn taken() -> u64 {
     }
 }
 
+/// How long a new choice must stand before the frame reset is asked for. Each reset has the
+/// title make its targets again while the card still holds the old ones, so stepping through the
+/// modes in the menu would stack rebuilds, which a card with little memory pays for by spilling.
+/// (After Darner `850db4ef` by way of Pina Colada v2.PINA.32, GPL-3.0, ported 2026-12-23.)
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(1200);
+
+/// The choice waiting to settle, and since when: the title's render thread's.
+static SETTLING: Mutex<Option<(u64, std::time::Instant)>> = Mutex::new(None);
+
+/// Whether `asked` has stood for [`SETTLE`] at `now`.
+fn settled(since: &mut Option<(u64, std::time::Instant)>, asked: u64, now: std::time::Instant) -> bool {
+    match *since {
+        Some((was, at)) if was == asked => now.saturating_duration_since(at) >= SETTLE,
+        _ => {
+            *since = Some((asked, now));
+            false
+        }
+    }
+}
+
 /// The title's render thread begins a frame: while what is asked is not
 /// what the title was answered with, its request for the frame reset is
 /// raised, here and on this thread so that the frame's end finds it at its
 /// first test (module comment), and at every frame until the reset has
-/// taken it.
+/// taken it; once the choice has stood for [`SETTLE`].
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
     let boot_pending = BOOT_RESET_PENDING.load(Relaxed);
-    if request != 0 && ((taken != NOT_TAKEN && taken != asked_for()) || boot_pending) {
+    let asked = asked_for();
+    let mut since = SETTLING.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = if taken != NOT_TAKEN && taken != asked {
+        settled(&mut since, asked, std::time::Instant::now())
+    } else {
+        *since = None;
+        false
+    };
+    if request != 0 && (changed || boot_pending) {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -1540,12 +1568,25 @@ struct Feature {
 struct History {
     /// Context dispatches start at one. Zero means the feature has no history.
     next_dispatch: AtomicU64,
+    /// [`crate::host::now_us`] at the last evaluation.
+    evaluated_us: AtomicU64,
 }
+
+// Ported from LarpCity v1.4-rc.3, PR #239 (GPL-3.0-or-later), 2026-12-22.
+/// Dispatches in a row can lie on either side of a pause (alt-tab, a load) although the title
+/// reports a normal frame time: past this long between two evaluations the history is not reused.
+const MAX_HISTORY_GAP_US: u64 = 1_000_000;
 
 impl History {
     /// Called under the NGX lock, together with the evaluation.
     fn needs_reset(&self, dispatch: u64, title_reset: bool) -> bool {
-        title_reset || self.next_dispatch.load(Relaxed) != dispatch
+        self.needs_reset_at(dispatch, title_reset, crate::host::now_us())
+    }
+
+    fn needs_reset_at(&self, dispatch: u64, title_reset: bool, now_us: u64) -> bool {
+        title_reset
+            || self.next_dispatch.load(Relaxed) != dispatch
+            || now_us.saturating_sub(self.evaluated_us.load(Relaxed)) > MAX_HISTORY_GAP_US
     }
 
     /// Whether the feature has a history that `dispatch` does not follow:
@@ -1556,6 +1597,11 @@ impl History {
     }
 
     fn evaluated(&self, dispatch: u64, result: u32) {
+        self.evaluated_at(dispatch, result, crate::host::now_us());
+    }
+
+    fn evaluated_at(&self, dispatch: u64, result: u32, now_us: u64) {
+        self.evaluated_us.store(now_us, Relaxed);
         self.next_dispatch.store(if succeeded(result) { dispatch.wrapping_add(1) } else { 0 }, Relaxed);
     }
 }
@@ -3303,6 +3349,27 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             RECONSTRUCTED.fetch_add(u64::from(rr), Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
+            if rr {
+                crate::stabilise::reconstructed();
+            } else {
+                crate::stabilise::record(
+                    list,
+                    state,
+                    &crate::stabilise::Frame {
+                        context: std::ptr::from_ref(ctx).addr(),
+                        dispatch,
+                        output: out,
+                        vectors,
+                        render,
+                        upscale,
+                        vectors_scale: scale,
+                        vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                        vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
+                        hdr: ctx.flags & FFX_HDR != 0,
+                        reset,
+                    },
+                );
+            }
             if crate::nr::on() {
                 crate::nr::record(
                     list,
@@ -3791,6 +3858,25 @@ mod tests {
     }
 
     #[test]
+    fn a_pause_of_over_a_second_resets_history_once() {
+        let (history, other) = (History::default(), History::default());
+        for h in [&history, &other] {
+            assert!(h.needs_reset_at(1, false, 0));
+            h.evaluated_at(1, NGX_SUCCESS, 0);
+        }
+        assert!(!history.needs_reset_at(2, false, 16_000));
+        history.evaluated_at(2, NGX_SUCCESS, 16_000);
+        // Exactly one second is still followed.
+        assert!(!history.needs_reset_at(3, false, 1_016_000));
+        history.evaluated_at(3, NGX_SUCCESS, 1_016_000);
+        assert!(history.needs_reset_at(4, false, 2_016_001));
+        history.evaluated_at(4, NGX_SUCCESS, 2_016_001);
+        assert!(!history.needs_reset_at(5, false, 2_032_001));
+        // One feature's evaluations do not keep another's history alive.
+        assert!(other.needs_reset_at(2, false, 2_032_001));
+    }
+
+    #[test]
     fn a_failed_camera_cut_is_retried_on_the_next_evaluation() {
         let history = History::default();
         history.evaluated(1, NGX_SUCCESS);
@@ -3842,6 +3928,21 @@ mod tests {
             assert_eq!(effective_sr_preset(PRESET_F, quality), PRESET_F);
             assert_ne!(effective_sr_preset(PRESET_DEFAULT, quality), PRESET_F);
         }
+    }
+
+    #[test]
+    fn stepping_through_the_modes_asks_for_one_reset() {
+        use super::settled;
+        let start = std::time::Instant::now();
+        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+        let mut since = None;
+        assert!(!settled(&mut since, 2, at(0)));
+        assert!(!settled(&mut since, 2, at(1100)));
+        // The next step came before the first had settled: only it is asked for.
+        assert!(!settled(&mut since, 3, at(1150)));
+        assert!(!settled(&mut since, 3, at(2349)));
+        assert!(settled(&mut since, 3, at(2350)));
+        assert!(settled(&mut since, 3, at(2400)), "until the reset has taken it");
     }
 
     #[test]

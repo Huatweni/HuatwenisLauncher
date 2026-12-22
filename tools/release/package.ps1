@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$InstallDir,
-    [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+(-TEST\d+)?$')][string]$Version,
+    [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+(-(TEST|rc\.)\d+)?$')][string]$Version,
     [string]$OutputRoot = "$HOME\Huatweni-Releases",
     # Staged menu payload, with paths relative to this directory. Defaults to InstallDir.
     [string]$MenuRoot,
@@ -19,7 +19,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 if ($BuildSetup -and $SetupExe) { throw 'Use -BuildSetup or -SetupExe individually.' }
-$Version = $Version.ToUpperInvariant()
+$Version = $Version.ToUpperInvariant().Replace('-RC.', '-rc.')
 $root = (Get-Item -LiteralPath $InstallDir).FullName
 $entries = 'huatweni-launcher.exe','bin/larp.exe','bin/larp-alderlake.exe','bin/version.json'
 if ($BeerRRSha256) {
@@ -122,7 +122,6 @@ if ($hasPlugin) {
     }
     $iniText = @(
         '; Huatweni Presence: Discord Rich Presence for Huatweni Launcher.'
-        '; client_id: public Application ID of a Discord application (Developer Portal > General Information).'
         '; Turn Discord presence off in Settings > Tools > Discord status. Never put a token or secret here.'
         '[presence]'
         "client_id=$DiscordClientId"
@@ -222,10 +221,10 @@ if ($SetupExe) {
 $sums = Join-Path $dir SHA256SUMS
 [IO.File]::WriteAllText($sums, $sumLines, [Text.Encoding]::ASCII)
 $notes = Join-Path $dir release-notes.md
-$channel = if ($Version.Contains('-TEST')) { 'Experimental prerelease' } else { 'Stable release' }
+$channel = if ($Version.Contains('-')) { 'Experimental prerelease' } else { 'Stable release' }
 if ($hasPlugin) {
     $dl = "Downloads: $fullBase is the complete install. It contains the launcher, engines, all required runtime support files, Huatweni's Menu, ViceHook and the Discord presence plugin. $base is a small update package (launcher, engines, Huatweni's Menu and ViceHook) for people who already have the complete install."
-    $dp = "Discord presence: works out of the box. Open the Discord desktop app and allow activity sharing before starting the game. To switch it off, go to Settings > Tools > Discord status. To use your own Discord app instead, replace client_id in mods\HuatweniPresence.ini with its Application ID; updates keep your own ID."
+    $dp = "The launcher can show its own Discord status. Turn it off in Settings > Tools > Discord status."
     $setup = "First-time setup (full ZIP): 1) Extract the -full ZIP to a new folder. 2) Run huatweni-launcher.exe. 3) Point it at your own legally obtained game files. No separate runtime download is needed. Updating an existing complete install: extract the small ZIP over it, then check with: huatweni-launcher.exe --inventory (should report Verified)."
     if ($SetupExe) {
         $setup = "Run $setupBase and select the folder for your launcher. Point the launcher at your own game files. To update an existing installation, choose its current folder."
@@ -242,6 +241,34 @@ if ($hasPlugin) {
     ""
     "$channel."
     ""
+    if ($Version -eq '2.1.5') {
+        "## Changes since 2.1.3"
+        ""
+        "- The first sweep of light over the title plays a short shimmer. Turn off Startup sound to mute it."
+        "- Standard engines should fix issues with distant trees, window lighting, grainy reflections, glass reflections and dotted ray-traced shadows."
+        "- Quick changes between upscaling modes now share a single history reset on standard engines."
+        "- Standard engines can fall back to FSR frame generation if DLSS frame generation cannot start."
+        "- Beer RR should fix a startup issue that could keep frame generation off with a frame cap."
+        "- LARP_FIRST_SPEED, LARP_FG_FALLBACK and LARP_SHARPEN_COMPUTE_SYNC default to 1. Experimental LARP_FG_KEEP_HISTORY defaults to 0."
+        "- Standard engines finish mesh pipelines on worker threads and request a video memory reservation on smaller cards."
+        "- Standard engines reset native DLSS frame generation after a hitch and clear texture recovery delays when memory pressure drops."
+        "- DLSS Stabiliser is available in F10 on standard engines without Ray Reconstruction. It starts off."
+        ""
+        "## Installation"
+        ""
+    }
+    if ($Version -eq '2.1.4-rc.1') {
+        "## Changes since 2.1.3"
+        ""
+        "- All engines adjust motion vectors when render size changes, reset DLSS history after gaps over one second and reuse Streamline frame tokens."
+        "- The standard engines reset native DLSS frame generation after a hitch and clear texture recovery delays once VRAM pressure subsides."
+        "- The standard engines add DLSS Stabiliser in F10. It starts off and is unavailable with Ray Reconstruction."
+        ""
+        "This candidate has no gameplay or benchmark results yet. Back up your settings before testing. Enable Test builds in the launcher to receive experimental updates. Leave it off to stay on stable releases."
+        ""
+        "## Installation"
+        ""
+    }
     if ($Version -eq '2.1.3') {
         "## What's new"
         ""
