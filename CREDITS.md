@@ -1,5 +1,9 @@
 # Credits and Build Lineage
 
+## Huatweni's Menu
+
+Huatweni's Menu ships with the launcher. It is a renamed and themed build of Kerosene 0.13.0 by ACDevkit and the Kerosene contributors (MIT). It is loaded with ViceHook by Ethan Aldrich. Its Body Shape feature builds on work by KLVS and Z-ROX. License and third-party notices are included with the download.
+
 ## Launcher 2.2 integrations
 
 - Adaptive frame pacing is adapted from [VODKA v0.9.0](https://github.com/skuza-oss/vodka/releases/tag/v0.9.0), contribution #2566 by @MiB119 and LarpedChimera.
@@ -9,7 +13,7 @@
 ## Launcher 2.0 integrations
 
 - [VIrage](https://github.com/VIrage-bench/VIrage) by VIrage-bench provides repeatable benchmark routes and measurements.
-- [VISE](https://github.com/letilav0/VISE) by letilav0 and contributors provides the optional script loader, Luau runtime integration and a separately selectable menu. The local HuatweniMenu skin supports an existing Kerosene installation. The launcher does not distribute Kerosene or the standalone ViceHook binary.
+- [VISE](https://github.com/letilav0/VISE) by letilav0 and contributors provides the optional script loader, Luau runtime integration and a separately selectable menu.
 - [No Filter](https://github.com/keiranross/nofilter) and [Sorry Officer](https://github.com/keiranross/SorryOfficer) are optional VISE scripts by keiranross.
 
 The launcher retrieves these components on demand from their release pages. Their respective licenses apply.

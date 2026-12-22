@@ -268,6 +268,9 @@ fn run() -> Result<()> {
         CliAction::Gui => {
             #[cfg(windows)]
             {
+                if let Err(err) = larp_launcher::mods::reconcile_menu(root) {
+                    launch::launcher_log(root, &format!("Menu switch: {err:#}"));
+                }
                 window::run(root)
             }
             #[cfg(not(windows))]

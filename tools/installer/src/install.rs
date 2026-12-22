@@ -7,6 +7,10 @@ use std::io::{self, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
+#[path = "../../menu_update.rs"]
+mod menu_update;
+use menu_update::{ON, OFF, HOOK};
+
 use crate::fg::{self, FgPath};
 use crate::payload::Payload;
 use crate::shell::{self, RegVal};
@@ -31,7 +35,7 @@ fn is_user_path(rel: &str) -> bool {
 /// Shipped files that hold user choices: written only when missing.
 fn keep_if_present(rel: &str) -> bool {
     let low = rel.replace('\\', "/").to_ascii_lowercase();
-    low.starts_with("mods/") && low.ends_with(".ini")
+    menu_update::keep_settings(&low)
 }
 
 fn ini_client_id(b: &[u8]) -> Option<String> {
@@ -174,6 +178,14 @@ fn rel_key(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
+// MODS can rename the installed plugin after Setup records its name.
+fn include_menu_aliases(files: &mut BTreeSet<String>) {
+    if files.contains(ON) || files.contains(OFF) {
+        files.insert(ON.into());
+        files.insert(OFF.into());
+    }
+}
+
 fn read_record(dir: &Path) -> BTreeSet<String> {
     fs::read(dir.join(RECORD))
         .ok()
@@ -266,7 +278,8 @@ pub fn install(payload: &Payload, opts: &Options, mut step: impl FnMut(Step)) ->
     }
 
     // Extract.
-    let old_record = read_record(dir);
+    let mut old_record = read_record(dir);
+    include_menu_aliases(&mut old_record);
     let mut zip = zip::ZipArchive::new(payload.reader().map_err(|e| e.to_string())?)
         .map_err(|e| format!("The files inside this setup are unreadable: {e}"))?;
     let total = zip.len();
@@ -277,8 +290,9 @@ pub fn install(payload: &Payload, opts: &Options, mut step: impl FnMut(Step)) ->
         let name = e.name().to_owned();
         let Some(rel) = safe_rel(&name) else { continue };
         let key = rel_key(&rel);
+        let key = menu_update::destination(dir, &key).map_err(|e| e.to_string())?.to_owned();
         step(Step::Files { done: i, total, name: key.clone() });
-        let dst = dir.join(&rel);
+        let dst = dir.join(&key);
         if e.is_dir() {
             let _ = fs::create_dir_all(&dst);
             continue;
@@ -314,6 +328,18 @@ pub fn install(payload: &Payload, opts: &Options, mut step: impl FnMut(Step)) ->
                 out.write_all(&buf[..n]).map_err(|er| format!("Could not write {key}: {er}"))?;
             }
         }
+        if dst.is_file() && [ON, OFF, HOOK].iter().any(|name| key.eq_ignore_ascii_case(name)) {
+            if key.eq_ignore_ascii_case(HOOK) && menu_update::keep_hook(&dst, &part) {
+                fs::remove_file(&part).map_err(|er| er.to_string())?;
+                old_record.remove(&key);
+                sum.kept.push(key);
+                continue;
+            }
+            if let Err(er) = copy_into(&dst, &backup_dir.join(&key)) {
+                let _ = fs::remove_file(&part);
+                return Err(format!("Backup of {key} failed: {er}"));
+            }
+        }
         if let Err(er) = fs::rename(&part, &dst) {
             let _ = fs::remove_file(&part);
             return Err(format!("Could not replace {key}: {er}. Close the launcher and the game, then try again."));
@@ -331,7 +357,7 @@ pub fn install(payload: &Payload, opts: &Options, mut step: impl FnMut(Step)) ->
         if let Some(rel) = safe_rel(stale) {
             let p = dir.join(&rel);
             if p.is_file() {
-                let _ = copy_into(&p, &backup_dir.join(&rel));
+                copy_into(&p, &backup_dir.join(&rel)).map_err(|er| format!("Backup of {stale} failed: {er}"))?;
                 let _ = fs::remove_file(&p);
             }
         }
@@ -461,6 +487,7 @@ pub fn uninstall(dir: &Path) -> Result<Vec<String>, String> {
         return Err(format!("{APP_NAME} is still running ({}). Close it and the game first.", busy.join(", ")));
     }
     let mut files = read_record(dir);
+    include_menu_aliases(&mut files);
     if files.is_empty() {
         files.insert(LAUNCHER_EXE.into());
     }
@@ -533,6 +560,23 @@ mod tests {
         fs::remove_dir(dir).unwrap();
         assert_eq!(busy, [name]);
         assert!(!is_user_path(name) && !keep_if_present(name));
+    }
+
+    #[test]
+    fn menu_record_follows_toggle() {
+        let dir = std::env::temp_dir().join(format!("huatweni-menu-{}", std::process::id()));
+        fs::create_dir_all(dir.join("mods")).unwrap();
+        assert_eq!(menu_update::destination(&dir, ON).unwrap(), ON);
+        fs::write(dir.join(OFF), b"off").unwrap();
+        let key = menu_update::destination(&dir, ON).unwrap();
+        assert_eq!(key, OFF);
+        let mut files = BTreeSet::from([key.to_owned()]);
+        include_menu_aliases(&mut files);
+        assert!(files.contains(ON) && files.contains(OFF));
+        assert!(keep_if_present("mods/HuatweniMenu/themes/huatweni.ini.original"));
+        fs::remove_file(dir.join(OFF)).unwrap();
+        fs::remove_dir(dir.join("mods")).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

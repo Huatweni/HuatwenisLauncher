@@ -1,21 +1,21 @@
-# Huatweni's Launcher 2.1.2
+# Huatweni's Launcher 2.1.3
 
-Huatweni's Launcher combines **LMB (larp-more-better)** and **VODKA** in one Windows port. Pick a quality preset, check your system and launch from one window. The installer includes the launcher, engines and runtime support files. Bring your own legally obtained Xbox Series GDK game files.
+Huatweni's Launcher combines **LMB (larp-more-better)** and **VODKA** in one Windows port. Pick a quality preset, check your system and launch from one window. The installer includes the launcher, engines and runtime support files, plus Huatweni's Menu. Bring your own legally obtained Xbox Series GDK game files.
 
-[Download the Windows installer](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v2.1.2) | [Release history](https://github.com/Huatweni/HuatwenisLauncher/releases) | [Credits](CREDITS.md)
+[Download the Windows installer](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v2.1.3) | [Release history](https://github.com/Huatweni/HuatwenisLauncher/releases) | [Credits](CREDITS.md)
 
-## Updating from 2.1.0 or 2.1.1
+## Updating from 2.1.x
 
-2.1.0 Hotfix 2 uses version **2.1.2** so launchers on 2.1.0 and 2.1.1 can detect it. Close the game, open the version menu at the bottom left and choose **Check for updates**. If your update feed is disabled, run the installer over your existing folder. Back up your settings and mods first.
+2.1.0 Hotfix 3 uses version **2.1.3** so launchers on 2.1.0, 2.1.1 and 2.1.2 can detect it. Close the game, open the version menu at the bottom left and choose **Check for updates**. If your update feed is disabled, run the installer over your existing folder. Back up your settings and mods first.
 
 ## Install and play
 
-1. On 64-bit Windows with a DirectX 12 GPU, download **Huatweni-Launcher-Setup-2.1.2.exe** and **SHA256SUMS**. Run the command below in PowerShell in your download folder. Check that the hash matches the installer entry before opening it.
+1. On 64-bit Windows with a DirectX 12 GPU, download **Huatweni-Launcher-Setup-2.1.3.exe** and **SHA256SUMS**. Run the command below in PowerShell in your download folder. Check that the hash matches the installer entry before opening it.
 2. Run setup. Choose a writable folder separate from your game files. If setup misses your game, browse to the folder containing `MicrosoftGame.config`.
 3. Open **Huatweni's Launcher** and click **Play**. To compile shaders first, use the arrow beside Play. Two cats mark progress on the centered bar. The first run can take longer while caches fill.
 
 ~~~powershell
-Get-FileHash .\Huatweni-Launcher-Setup-2.1.2.exe -Algorithm SHA256
+Get-FileHash .\Huatweni-Launcher-Setup-2.1.3.exe -Algorithm SHA256
 ~~~
 
 For an upgrade, close the game and launcher, back up your installation and select the existing launcher folder in setup. Setup keeps your configuration and creates a backup under **settings-backup**. Click the version at the bottom left for updates, release notes and older versions. Keep your backup if you plan to downgrade.
@@ -47,9 +47,30 @@ Start with frame generation off and choose a preset that keeps normal gameplay s
 
 Check **System > Runtimes** and **Overview**, then restart the game after changing the upscaler or frame generation. If motion looks unstable, compare the same scene with frame generation off.
 
+## Huatweni's Menu
+
+Huatweni's Menu ships with the launcher: Setup, the full ZIP and the update ZIP all include it, and it is on by default. In the game, press **F4**, or hold **RB** and press **D-pad left** on a controller. It is built on [Kerosene](CREDITS.md) and follows your launcher theme.
+
+To turn it off, close the game, open **MODS** and switch off **Huatweni's Menu**. Your choice is kept through updates. If you prefer VISE's menu, install VISE from **Catalog** and switch on **VISE menu**. Both use F4, so only one is on at a time: switching one on switches the other off.
+
+| Category | What you can do |
+| --- | --- |
+| Player | God mode, invisibility, noclip, health and armour, wanted level, training stats and cash |
+| Character | Model changer, wardrobe, saved outfits and looks, face and body appearance |
+| Weapons | Give and customize weapons, loadouts, infinite ammo, no reload or recoil, special gun modes |
+| Vehicles | Spawn and save vehicles, paint, parts and upgrades, repair, handling and auto drive |
+| Teleport | Waypoint and place lists, saved positions and undo |
+| World | Weather, time, game speed, gravity, traffic and pedestrians, effects such as meteor showers |
+| Peds | Spawn people and animals, bodyguards, animations and scenarios |
+| Objects | Object browser and spawner, placing and attaching objects |
+| Camera and overlays | Freecam, first person, ped and vehicle markers, radar |
+| Settings | Hotkeys and controller combos, favorites, themes, size and position, language |
+
+The menu is available in English, German, Spanish (Mexico), French, Polish, Portuguese (Brazil), Russian, Turkish and Simplified Chinese. Some options depend on your game build. Mods change how the game behaves, so back up your save before experimenting.
+
 ## Mods
 
-**Catalog** offers VISE and two Luau scripts, No Filter and Sorry Officer. Install VISE first. The separate VISE menu is optional and defaults to off for new installations. Install only software you trust. Mods run with your account's permissions when you play.
+**Catalog** offers VISE and two Luau scripts, No Filter and Sorry Officer. Install VISE before the scripts. VISE's own menu is optional and defaults to off for new installations. Install only software you trust. Mods run with your account's permissions when you play.
 
 Downloads use HTTPS and a pinned SHA-256 digest. The launcher stages each file in quarantine and checks it before installation. This verifies the release bytes. It cannot guarantee that third-party code is safe or compatible with your build.
 
@@ -64,19 +85,19 @@ Downloads use HTTPS and a pinned SHA-256 digest. The launcher stages each file i
 
 ## Known bugs
 
-2.1.2 (2.1.0 Hotfix 2) changes several of these, but none of the engine changes has been confirmed in gameplay yet.
+2.1.2 (2.1.0 Hotfix 2) changed several of these, but none of those engine changes has been confirmed in gameplay yet.
 
 - Changing graphics options during play can cause a large, lasting frame rate drop. Quick changes are now applied one reset at a time. If it still happens, restart the game. Upscaler changes apply at the next start.
 - Frame generation can show artifacts or briefly stop after a long hitch. Repeated history resets during a slow stretch are fixed in the standard engines.
 - Dense areas can stutter when video memory runs low. Reusable texture space is now counted, which should reduce repeated reloading. The cause of texture pop-in is still unknown.
 - Some 8 GB cards have reported GPU timeouts. The cause is not confirmed.
-- The mod menu may not open. The VISE menu is off until you turn it on under **MODS**. A different VISE version copied in by hand can still block another loader, so back up hand-installed plugins before changing them.
+- A mod menu may not open. Check under **MODS** that the one you want is switched on. A different VISE version copied in by hand can still block another loader, so back up hand-installed plugins before changing them.
 
 ## Troubleshooting
 
 If the launcher opens read-only, run `.\huatweni-launcher.exe --inventory` from its folder in PowerShell. Look for **Verified**. If verification fails, rerun the installer. For missing VCRUNTIME140 or MSVCP140 files, repair the [Visual C++ x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 
-For Discord presence, open the desktop app and enable activity sharing. To opt out, set **mode=off** in **mods\HuatweniPresence.ini**. A custom **client_id** takes a public application ID only. Never enter a token or secret.
+For Discord presence, open the Discord desktop app and enable activity sharing. To change what is shown or turn it off, use **Settings > Tools > Discord status** in the launcher. A custom **client_id** in **mods\HuatweniPresence.ini** takes a public application ID only. Never enter a token or secret.
 
 ## License and credits
 

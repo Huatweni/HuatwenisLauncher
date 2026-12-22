@@ -1,6 +1,6 @@
 use super::kit::{Ink, SURFACE, Size, Tone};
 use super::*;
-use larp_launcher::mods::{self as catalog, CATALOG, Change, State};
+use larp_launcher::mods::{self as catalog, CATALOG, Change, Menu, State};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 pub(crate) const MODS_TABS: &[&str] = &["Catalog", "Installed"];
@@ -8,6 +8,9 @@ const BASE: u32 = 30000;
 const REFRESH: u32 = 30100;
 const PREV: u32 = 30101;
 const NEXT: u32 = 30102;
+const OURS: u32 = 30103;
+/// Row number of Huatweni's Menu, outside the catalog and local file ranges.
+const OURS_ROW: usize = usize::MAX;
 const PAGE: usize = 4;
 
 #[derive(Default)]
@@ -17,6 +20,8 @@ pub(crate) struct ModsState {
     active: usize,
     states: Vec<State>,
     vise_menu: bool,
+    menu: Menu,
+    clash: bool,
     files: Vec<String>,
     page: usize,
     confirm: Option<usize>,
@@ -28,6 +33,8 @@ impl ModsState {
     fn refresh(&mut self, root: &Path) {
         self.states = CATALOG.iter().map(|m| catalog::state(root, m)).collect();
         self.vise_menu = catalog::vise_menu_present(root);
+        self.menu = catalog::menu_state(root);
+        self.clash = self.menu == Menu::On && catalog::vise_menu_active(root);
         self.files = catalog::local(root);
         self.page = 0;
         self.confirm = None;
@@ -68,6 +75,9 @@ impl AppState {
         let mut rows: Vec<usize> = (0..CATALOG.len())
             .filter(|&i| !installed || self.mods.states[i] != State::Available)
             .collect();
+        if self.mods.menu != Menu::Missing {
+            rows.insert(0, OURS_ROW);
+        }
         if installed {
             rows.extend(CATALOG.len()..CATALOG.len() + self.mods.files.len());
         }
@@ -87,6 +97,25 @@ impl AppState {
             let r = Rect::new(x, y, area.w, 106.0);
             let active = self.mods.running() && self.mods.active == i;
             self.card(p, r, active);
+            if i == OURS_ROW {
+                let on = self.mods.menu == Menu::On;
+                self.text(p, "Huatweni's Menu", x + 24.0, y + 43.0, Size::H, Ink::Main);
+                self.text(p, "Menu  (F4)", x + 24.0, y + 78.0, Size::Body, Ink::Dim);
+                self.switch(p, OURS, x + 202.0, y + 59.0, on);
+                self.text(
+                    p,
+                    if self.mods.clash {
+                        "VISE menu is also on. Turn one off"
+                    } else {
+                        "Included with the launcher"
+                    },
+                    right - 300.0,
+                    y + 52.0,
+                    Size::Body,
+                    if self.mods.clash { Ink::Accent } else { Ink::Mute },
+                );
+                continue;
+            }
             let Some(item) = CATALOG.get(i) else {
                 let name =
                     super::paint::fit(p, &self.mods.files[i - CATALOG.len()], area.w - 200.0, 17.0);
@@ -228,6 +257,19 @@ impl AppState {
             REFRESH => self.mods.refresh(&self.root),
             PREV => self.mods.page = self.mods.page.saturating_sub(1),
             NEXT => self.mods.page += 1,
+            OURS => {
+                let on = self.mods.menu != Menu::On;
+                let message = match catalog::set_menu(&self.root, on) {
+                    Ok(true) => "Huatweni's Menu enabled. VISE menu switched off".into(),
+                    Ok(false) if on => "Huatweni's Menu enabled".into(),
+                    Ok(false) => "Huatweni's Menu disabled".into(),
+                    Err(e) => format!("{e:#}"),
+                };
+                let page = self.mods.page;
+                self.mods.refresh(&self.root);
+                self.mods.page = page;
+                self.toast(message, None);
+            }
             BASE..=30011 => {
                 let i = ((id - BASE) / 4) as usize;
                 let Some(&state) = self.mods.states.get(i) else {
@@ -250,10 +292,14 @@ impl AppState {
                 let http = self.http.clone();
                 let progress = self.mods.progress.clone();
                 progress.store(0, Ordering::Relaxed);
+                let ours_was_on = self.mods.menu == Menu::On;
                 self.mods.worker = Some(std::thread::spawn(move || {
                     catalog::change(&root, i, op, http.as_ref(), |n| {
                         progress.store(n, Ordering::Relaxed)
                     })?;
+                    if ours_was_on && catalog::menu_state(&root) == Menu::Off {
+                        return Ok("VISE menu enabled. Huatweni's Menu switched off".into());
+                    }
                     if i == 0 && op == Change::Install && !catalog::vise_menu_present(&root) {
                         return Ok("VISE installed. Switch on VISE menu to use F4".into());
                     }
@@ -305,6 +351,7 @@ fn catalog_and_local_pages_render() -> Result<()> {
     for i in 0..5 {
         std::fs::write(root.join(format!("mods/Local{i}.asi")), [])?;
     }
+    std::fs::write(root.join("mods/HuatweniMenu.asi"), [])?;
     app.goto(Page::Mods);
     app.until = 0.;
     for (sub, control) in [(0, BASE), (1, NEXT)] {
@@ -334,5 +381,19 @@ fn catalog_and_local_pages_render() -> Result<()> {
             ensure!(app.hits.iter().any(|h| h.node == control));
         }
     }
+    // The fourth row keeps every catalog action on the one catalog page.
+    ensure!(app.hits.iter().any(|h| h.node == OURS));
+    ensure!(app.hits.iter().any(|h| h.node == BASE + 8));
+    for on in [false, true] {
+        app.mods_click(OURS, 1, None)?;
+        ensure!((app.mods.menu == Menu::On) == on);
+        smoke::frame(&mut app)?;
+        ensure!(app.hits.iter().any(|h| h.node == OURS));
+    }
+    app.mods.states = vec![State::Available; CATALOG.len()];
+    app.sub = 1;
+    app.mods.page = 0;
+    smoke::frame(&mut app)?;
+    ensure!(app.hits.iter().any(|h| h.node == OURS));
     Ok(())
 }

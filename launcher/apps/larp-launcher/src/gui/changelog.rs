@@ -7,6 +7,16 @@ pub(crate) const CHANGELOG: u32 = 1070;
 /// (version, date, changes), newest first. The first entry is this build's version.
 pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
     (
+        "2.1.3",
+        "22 Dec 2026",
+        &[
+            "2.1.0 Hotfix 3.",
+            "Huatweni's Menu now ships with the launcher and is on by default. Open it with F4, or RB and D-pad left.",
+            "MODS: Huatweni's Menu has its own switch. It and the VISE menu share F4, so turning one on turns the other off.",
+            "Updates keep the menu off if you turned it off.",
+        ],
+    ),
+    (
         "2.1.2",
         "22 Dec 2026",
         &[

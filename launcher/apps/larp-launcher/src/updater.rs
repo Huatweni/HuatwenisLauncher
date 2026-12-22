@@ -1,6 +1,9 @@
 //! Passive background release update checker (dynamic `winhttp.dll` FFI, zero new crates)
 //! and staged atomic zip updater that strictly preserves `data/` and `lmb.toml`.
 
+#[path = "../../../../tools/menu_update.rs"]
+mod menu_update;
+
 use super::*;
 use larp_settings::{legacy::parse_engine_version, semver::Version};
 use serde::{Deserialize, Serialize};
@@ -476,6 +479,13 @@ pub fn apply_staged_update(
             continue;
         }
         validate_target(rel)?;
+        let key = rel.to_string_lossy().replace('\\', "/");
+        let key = menu_update::destination(root, &key)?;
+        let rel = Path::new(key);
+        if menu_update::keep_settings(key) && inside(root, rel)?.try_exists()? {
+            report.preserved_paths.push(key.to_owned());
+            continue;
+        }
         ensure!(
             names.insert(rel.to_string_lossy().replace('\\', "/").to_lowercase()),
             "Duplicate update path"
@@ -490,6 +500,13 @@ pub fn apply_staged_update(
             "Incomplete update file"
         );
         output.sync_all()?;
+        drop(output);
+        if key.eq_ignore_ascii_case(menu_update::HOOK)
+            && menu_update::keep_hook(&inside(root, rel)?, &staged)
+        {
+            report.preserved_paths.push(key.to_owned());
+            continue;
+        }
         paths.push(rel.to_owned());
     }
     ensure!(!paths.is_empty(), "No installable files");
@@ -744,6 +761,25 @@ mod tests {
     }
 
     #[test]
+    fn disabled_menu_and_custom_theme_survive_update() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let theme = "mods/HuatweniMenu/themes/huatweni.ini";
+        let original = format!("{theme}.original");
+        fs::create_dir_all(root.join("mods/HuatweniMenu/themes"))?;
+        for key in [menu_update::OFF, theme, &original] {
+            fs::write(root.join(key), b"old")?;
+        }
+        apply_staged_update(root, &update_archive(&[menu_update::ON, theme, &original])?, None)?;
+        assert!(!root.join(menu_update::ON).exists());
+        assert_eq!(fs::read(root.join(menu_update::OFF))?, b"new");
+        for key in [theme, &original] {
+            assert_eq!(fs::read(root.join(key))?, b"old");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn later_readonly_target_preserves_entire_install() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
@@ -773,6 +809,7 @@ mod tests {
         let pending = root.join(PENDING);
         let paths: Vec<PathBuf> = [
             "bin/addon.dll",
+            menu_update::OFF,
             "bin/larp.exe",
             "bin/version.json",
             "larp-launcher.exe",
@@ -781,6 +818,8 @@ mod tests {
         .map(PathBuf::from)
         .collect();
         fs::create_dir(root.join("bin"))?;
+        fs::create_dir(root.join("mods"))?;
+        fs::create_dir_all(pending.join("files/mods"))?;
         fs::create_dir_all(pending.join("files/bin"))?;
         fs::create_dir(pending.join("before"))?;
         for rel in &paths {

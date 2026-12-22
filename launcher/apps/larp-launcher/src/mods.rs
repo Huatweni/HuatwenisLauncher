@@ -59,6 +59,138 @@ const MENU: &str = "plugins/vise-menu.asi";
 pub fn vise_menu_present(root: &Path) -> bool {
     root.join("bin").join(MENU).is_file()
 }
+/// Huatweni's Menu ships with the launcher. The file name is its switch.
+/// `mods/ViceHook.dll` stays either way: Discord presence uses it too.
+const HUATWENI: &str = "mods/HuatweniMenu.asi";
+/// The last choice made, so that an update cannot switch the menu back on.
+const CHOICE: &str = "mods/.managed/huatweni-menu";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Menu {
+    /// Not part of this install.
+    #[default]
+    Missing,
+    On,
+    Off,
+}
+pub fn menu_state(root: &Path) -> Menu {
+    let path = root.join(HUATWENI);
+    if off(&path).is_file() {
+        Menu::Off
+    } else if path.is_file() {
+        Menu::On
+    } else {
+        Menu::Missing
+    }
+}
+/// VISE's menu only opens while VISE itself is loaded.
+pub fn vise_menu_active(root: &Path) -> bool {
+    vise_menu_present(root) && entry(root, &CATALOG[0]).is_file()
+}
+fn record(root: &Path, on: bool) -> Result<()> {
+    let path = root.join(CHOICE);
+    check(root, &path)?;
+    fs::create_dir_all(path.parent().unwrap())?;
+    crate::atomic(&path, if on { b"on" } else { b"off" })
+}
+// Never replaces an existing destination.
+fn move_new(src: &Path, dest: &Path) -> Result<()> {
+    fs::hard_link(src, dest)?;
+    if let Err(e) = fs::remove_file(src) {
+        let _ = fs::remove_file(dest);
+        return Err(e.into());
+    }
+    Ok(())
+}
+/// Brings the files in line with the recorded choice. Runs at launcher start
+/// and before Play.
+pub fn reconcile_menu(root: &Path) -> Result<()> {
+    let path = root.join(HUATWENI);
+    let parked = off(&path);
+    let choice_path = root.join(CHOICE);
+    for p in [&path, &parked, &choice_path] {
+        check(root, p)?;
+    }
+    if path.is_file() && parked.is_file() {
+        // An update was unpacked over a switched-off menu: stay off and keep
+        // the newer file.
+        fs::rename(&path, &parked)?;
+        return record(root, false);
+    }
+    let choice = fs::read_to_string(&choice_path).ok();
+    match choice.as_deref().map(str::trim) {
+        Some("off") if path.is_file() => move_new(&path, &parked),
+        Some("on" | "off") => Ok(()),
+        _ if parked.is_file() => record(root, false),
+        _ if !path.is_file() => Ok(()),
+        _ => {
+            // First run with the menu. Neither of these files is shipped, so
+            // either one means the player already had it, and nothing changes.
+            // Otherwise it has just arrived and a VISE menu in use keeps F4.
+            let had_it = root.join("mods/ViceHook.log").exists()
+                || root
+                    .join("mods/HuatweniMenu/themes/huatweni.ini.original")
+                    .exists();
+            if !had_it && vise_menu_active(root) {
+                move_new(&path, &parked)?;
+                return record(root, false);
+            }
+            record(root, true)
+        }
+    }
+}
+/// The VISE menu file if it can be taken out safely (it comes back from the
+/// verified bundle). A changed or hand-installed one is never touched.
+fn removable_vise_menu(root: &Path) -> Result<Option<PathBuf>> {
+    let path = root.join("bin").join(MENU);
+    check(root, &path)?;
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let cached = cache(root, &CATALOG[0]);
+    check(root, &cached)?;
+    if cached.is_file() {
+        let files = payload(&CATALOG[0], fs::read(cached)?)?;
+        let data = fs::read(&path)?;
+        if files.iter().any(|(rel, d)| rel == Path::new(MENU) && *d == data) {
+            return Ok(Some(path));
+        }
+    }
+    ensure!(
+        !vise_menu_active(root),
+        "The VISE menu was changed or installed by hand. Remove bin/{MENU} first"
+    );
+    Ok(None)
+}
+/// Switches Huatweni's Menu. Returns true if that switched the VISE menu off.
+pub fn set_menu(root: &Path, on: bool) -> Result<bool> {
+    reconcile_menu(root)?;
+    let path = root.join(HUATWENI);
+    let parked = off(&path);
+    ensure!(
+        menu_state(root) != Menu::Missing,
+        "Huatweni's Menu files are missing. Reinstall the launcher"
+    );
+    if !on {
+        if path.is_file() {
+            move_new(&path, &parked)?;
+        }
+        record(root, false)?;
+        return Ok(false);
+    }
+    let vise = removable_vise_menu(root)?;
+    if parked.is_file() {
+        move_new(&parked, &path)?;
+    }
+    record(root, true)?;
+    if let Some(vise) = &vise
+        && let Err(e) = fs::remove_file(vise)
+    {
+        set_menu(root, false)?;
+        return Err(e).context("Could not switch off the VISE menu");
+    }
+    Ok(vise.is_some())
+}
 fn cache(root: &Path, item: &Item) -> PathBuf {
     root.join("mods/.managed").join(item.hash)
 }
@@ -108,6 +240,10 @@ pub fn local(root: &Path) -> Vec<String> {
                         | "vise-vfs.asi"
                 )
             {
+                continue;
+            }
+            // Listed as Huatweni's Menu.
+            if folder == "mods" && matches!(name.as_str(), "huatwenimenu.asi" | "vicehook.dll") {
                 continue;
             }
             if path.is_file()
@@ -236,7 +372,14 @@ pub fn change(
             fs::create_dir_all(path.parent().unwrap())?;
             let mut file = tempfile::NamedTempFile::new_in(quarantine.path())?;
             file.write_all(data)?;
-            file.persist_noclobber(path)?;
+            file.persist_noclobber(&path)?;
+            // Both menus use F4.
+            if menu_state(root) == Menu::On
+                && let Err(e) = set_menu(root, false)
+            {
+                let _ = fs::remove_file(&path);
+                return Err(e);
+            }
         } else {
             ensure!(
                 fs::read(&path)? == *data,
@@ -317,11 +460,15 @@ pub fn change(
             fs::read(src)? == files.last().unwrap().1,
             "Entry file changed"
         );
-        fs::hard_link(src, dest)?;
-        if let Err(e) = fs::remove_file(src) {
-            let _ = fs::remove_file(dest);
-            return Err(e.into());
+        // Turning VISE back on brings its menu with it.
+        if op == Enable
+            && index == 0
+            && vise_menu_present(root)
+            && menu_state(root) == Menu::On
+        {
+            set_menu(root, false)?;
         }
+        move_new(src, dest)?;
     }
     progress(100);
     Ok(())
@@ -397,10 +544,23 @@ fn menu_skin(template: &str, p: &larp_settings::theme::Palette) -> String {
 }
 
 pub(crate) fn prepare_menu(root: &Path, id: &str) -> Result<()> {
+    reconcile_menu(root)?;
     reconcile_bridge(root)?;
     let dir = root.join("mods/HuatweniMenu/themes");
     let ini = dir.join("huatweni.ini");
-    if !root.join("mods/HuatweniMenu.asi").is_file() || !ini.is_file() {
+    if !root.join(HUATWENI).is_file() {
+        return Ok(());
+    }
+    // Updates ship the theme as .stock so that they never replace a custom one.
+    let stock = dir.join("huatweni.ini.stock");
+    if !ini.try_exists()? && stock.is_file() {
+        check(root, &stock)?;
+        check(root, &ini)?;
+        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+        file.write_all(&fs::read(stock)?)?;
+        file.persist_noclobber(&ini)?;
+    }
+    if !ini.is_file() {
         return Ok(());
     }
     check(root, &ini)?;
@@ -464,6 +624,114 @@ pub(crate) fn prepare_menu(root: &Path, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn files(root: &Path, list: &[&str]) -> Result<()> {
+        for file in list {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, file.as_bytes())?;
+        }
+        Ok(())
+    }
+    const OURS: &str = "mods/HuatweniMenu.asi";
+    const PARKED: &str = "mods/HuatweniMenu.asi.disabled";
+
+    #[test]
+    fn huatweni_menu_switch_survives_updates() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        reconcile_menu(root)?;
+        assert_eq!(menu_state(root), Menu::Missing);
+        assert!(set_menu(root, true).is_err());
+        assert!(!root.join(CHOICE).exists());
+        files(root, &[OURS, "mods/ViceHook.dll"])?;
+        reconcile_menu(root)?;
+        assert_eq!(menu_state(root), Menu::On);
+        assert!(local(root).is_empty());
+        assert!(!set_menu(root, false)?);
+        assert_eq!(menu_state(root), Menu::Off);
+        assert!(!root.join(OURS).exists());
+        assert!(root.join("mods/ViceHook.dll").is_file());
+        // A ZIP unpacked over it: the newer file is kept, still off.
+        fs::write(root.join(OURS), b"newer")?;
+        reconcile_menu(root)?;
+        assert!(!root.join(OURS).exists());
+        assert_eq!(fs::read(root.join(PARKED))?, b"newer");
+        // An update that restores only the .asi stays off too.
+        fs::rename(root.join(PARKED), root.join(OURS))?;
+        reconcile_menu(root)?;
+        assert_eq!(menu_state(root), Menu::Off);
+        set_menu(root, true)?;
+        reconcile_menu(root)?;
+        assert_eq!(menu_state(root), Menu::On);
+        assert!(!root.join(PARKED).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn huatweni_menu_first_run_respects_vise() -> Result<()> {
+        let vise = ["bin/xinput1_4.dll", "bin/plugins/vise-menu.asi"];
+        // Just arrived: VISE's menu stays, ours is off.
+        let temp = tempfile::tempdir()?;
+        files(temp.path(), &vise)?;
+        files(temp.path(), &[OURS])?;
+        reconcile_menu(temp.path())?;
+        assert_eq!(menu_state(temp.path()), Menu::Off);
+        // A hand-installed VISE menu is never removed to make room for ours.
+        assert!(set_menu(temp.path(), true).is_err());
+        assert_eq!(menu_state(temp.path()), Menu::Off);
+        assert!(temp.path().join(vise[1]).is_file());
+        // With VISE itself switched off there is nothing to clash with.
+        fs::remove_file(temp.path().join(vise[0]))?;
+        assert!(!set_menu(temp.path(), true)?);
+        assert_eq!(menu_state(temp.path()), Menu::On);
+        // The player already had both: left alone, the page shows the clash.
+        let temp = tempfile::tempdir()?;
+        files(temp.path(), &vise)?;
+        files(temp.path(), &[OURS, "mods/ViceHook.log"])?;
+        reconcile_menu(temp.path())?;
+        assert_eq!(menu_state(temp.path()), Menu::On);
+        assert!(vise_menu_active(temp.path()));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "downloads the pinned VISE release"]
+    fn menus_are_exclusive() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let http = crate::updater::WinHttpClient;
+        files(root, &[OURS])?;
+        reconcile_menu(root)?;
+        change(root, 0, Change::Install, &http, |_| {})?;
+        change(root, 0, Change::ViseMenu(true), &http, |_| {})?;
+        assert_eq!(menu_state(root), Menu::Off);
+        assert!(set_menu(root, true)?);
+        assert!(!vise_menu_present(root));
+        assert_eq!(menu_state(root), Menu::On);
+        change(root, 0, Change::ViseMenu(true), &http, |_| {})?;
+        change(root, 0, Change::Disable, &http, |_| {})?;
+        set_menu(root, false)?;
+        fs::rename(root.join(PARKED), root.join(OURS))?;
+        record(root, true)?;
+        change(root, 0, Change::Enable, &http, |_| {})?;
+        assert_eq!(menu_state(root), Menu::Off);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_menu_theme_comes_from_stock() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let ini = root.join("mods/HuatweniMenu/themes/huatweni.ini");
+        files(root, &[OURS, "mods/HuatweniMenu/themes/huatweni.ini.stock"])?;
+        prepare_menu(root, "")?;
+        assert_eq!(fs::read(&ini)?, fs::read(ini.with_extension("ini.stock"))?);
+        fs::write(&ini, b"custom")?;
+        prepare_menu(root, "")?;
+        assert_eq!(fs::read(&ini)?, b"custom");
+        Ok(())
+    }
+
     #[test]
     fn menu_preserves_skin_and_unknown_bridge() -> Result<()> {
         let temp = tempfile::tempdir()?;

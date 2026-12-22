@@ -73,3 +73,12 @@ Git Bash rewrites arguments that start with `/`. When you test from Git Bash, se
 `[stub exe][zip][meta json][meta_len u64 LE][zip_len u64 LE]["HUATSET1"]`. The meta JSON
 holds `title`, `version`, `channel`, `payload_sha256` and `stub_len`. `uninstall.exe` is the
 stub without the payload.
+
+### Menu upgrades
+
+Setup updates a disabled menu in place under `mods/HuatweniMenu.asi.disabled`.
+It records the installed name and checks both names during cleanup and uninstall
+because the MODS switch renames the file. Setup backs up the plugin and
+`mods/ViceHook.dll` before replacing them. If the installed hook has a higher
+Windows file version, Setup leaves it in place and excludes it from uninstall.
+Existing menu INIs, original theme backups and unlisted files such as loadouts stay in place.

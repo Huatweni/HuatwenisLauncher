@@ -4,6 +4,8 @@ param(
     [Parameter(Mandatory)][string]$InstallDir,
     [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+(-TEST\d+)?$')][string]$Version,
     [string]$OutputRoot = "$HOME\Huatweni-Releases",
+    # Staged menu payload, with paths relative to this directory. Defaults to InstallDir.
+    [string]$MenuRoot,
     # Optional: installer built by tools/installer (Setup.exe). Copied as Huatweni-Launcher-Setup-<Version>.exe.
     [string]$SetupExe,
     # Only include a separately built experimental engine when its build digest is supplied.
@@ -67,6 +69,43 @@ foreach ($name in $runtimeFiles) {
         throw "Expected a nonempty regular file for $name"
     }
 }
+# Freeze the verified bytes for both archives. Never enumerate an installed mods directory.
+if (!$MenuRoot) { $MenuRoot = $root }
+$menu = [ordered]@{}
+$manifestPath = Join-Path $PSScriptRoot 'huatweni-menu.json'
+foreach ($item in (Get-Content -Raw -LiteralPath $manifestPath -Encoding UTF8 | ConvertFrom-Json)) {
+    $name = [string]$item.path
+    if ($name -match $forbidden -or $name -match '(^|/)\.{1,2}(/|$)|[\\:]|//|[. ](/|$)' -or
+        $name -cnotmatch '^mods/(HuatweniMenu\.asi|ViceHook\.dll|HuatweniMenu/.+)$' -or $menu.Contains($name)) {
+        throw "Forbidden or duplicate menu path: $name"
+    }
+    $file = Get-Item -LiteralPath (Join-Path $MenuRoot $name)
+    if ($file.PSIsContainer -or !$file.Length -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Expected a nonempty regular file for $name"
+    }
+    $bytes = [IO.File]::ReadAllBytes($file.FullName)
+    $stream = [IO.MemoryStream]::new($bytes, $false)
+    try { $hash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
+    finally { $stream.Dispose() }
+    if ($hash -ne [string]$item.sha256) { throw "Menu SHA-256 mismatch: $name" }
+    $menu[$name] = $bytes
+}
+foreach ($name in 'mods/HuatweniMenu.asi','mods/ViceHook.dll') {
+    if (!$menu.Contains($name)) { throw "Menu manifest missing $name" }
+}
+foreach ($notice in 'Kerosene-LICENSE.txt','Kerosene-THIRD-PARTY.txt','ViceHook-LICENSE.txt','ViceHook-NOTICE.md') {
+    $menu["bin/legal/$notice"] = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot "legal/$notice"))
+}
+function Add-MenuFiles($Archive, [switch]$Update) {
+    foreach ($name in $menu.Keys) {
+        # The 2.1.2 updater overwrites existing files, including customized themes.
+        $dest = $name
+        if ($Update -and $name -eq 'mods/HuatweniMenu/themes/huatweni.ini') { $dest += '.stock' }
+        $stream = $Archive.CreateEntry($dest).Open()
+        try { $stream.Write($menu[$name], 0, $menu[$name].Length) }
+        finally { $stream.Dispose() }
+    }
+}
 # Full install ZIP also carries the Discord presence plugin and a clean settings file.
 $plugin = 'mods/HuatweniPresence.asi'
 $iniSrc = Join-Path $root 'mods/HuatweniPresence.ini'
@@ -84,7 +123,7 @@ if ($hasPlugin) {
     $iniText = @(
         '; Huatweni Presence: Discord Rich Presence for Huatweni Launcher.'
         '; client_id: public Application ID of a Discord application (Developer Portal > General Information).'
-        '; Set mode=off to switch Discord presence off. Never put a token or secret here.'
+        '; Turn Discord presence off in Settings > Tools > Discord status. Never put a token or secret here.'
         '[presence]'
         "client_id=$DiscordClientId"
         'large_image=logo'
@@ -114,6 +153,7 @@ $base = "Huatweni-Launcher-$Version.zip"
 $zip = Join-Path $dir $base
 $archive = [IO.Compression.ZipFile]::Open($zip, 'Create')
 try {
+    Add-MenuFiles $archive -Update
     foreach ($name in $entries) {
         Add-ReleaseEntry $archive $name
     }
@@ -129,6 +169,7 @@ if ($hasPlugin) {
         foreach ($name in ($entries + $runtimeFiles + $plugin)) {
             Add-ReleaseEntry $archive $name
         }
+        Add-MenuFiles $archive
         $nt = @(
             'Huatweni Launcher - bundled runtime notice'
             '=========================================='
@@ -139,6 +180,7 @@ if ($hasPlugin) {
             'Each release also attaches its source ZIP.'
             ''
             'Bundled third-party files keep their makers'' licences; see bin\legal\THIRD-PARTY.txt and bin\streamline\*license*.txt.'
+            'Huatweni''s Menu and ViceHook are included. See bin/legal/Kerosene-* and bin/legal/ViceHook-* for credits and terms.'
             'Intel XeSS SDK 3.0.2 binaries and Intel Simplified Software License are in bin\xess (LICENSE.txt).'
             'CORRECTION to THIRD-PARTY.txt: the AMD FidelityFX DLLs in bin\fsr are signed binaries under the AMD FidelityFX binary terms, not plain MIT:'
             'https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/main/docs/license.md'
@@ -182,15 +224,15 @@ $sums = Join-Path $dir SHA256SUMS
 $notes = Join-Path $dir release-notes.md
 $channel = if ($Version.Contains('-TEST')) { 'Experimental prerelease' } else { 'Stable release' }
 if ($hasPlugin) {
-    $dl = "Downloads: $fullBase is the complete install. It contains the launcher, engines, all required runtime support files and the Discord presence plugin. $base is a small update package (launcher + engines only) for people who already have the complete install."
-    $dp = "Discord presence: works out of the box. Open the Discord desktop app and allow activity sharing before starting the game. To switch it off, set mode=off in mods\HuatweniPresence.ini. To use your own Discord app instead, replace client_id there with its Application ID; updates keep your own ID."
+    $dl = "Downloads: $fullBase is the complete install. It contains the launcher, engines, all required runtime support files, Huatweni's Menu, ViceHook and the Discord presence plugin. $base is a small update package (launcher, engines, Huatweni's Menu and ViceHook) for people who already have the complete install."
+    $dp = "Discord presence: works out of the box. Open the Discord desktop app and allow activity sharing before starting the game. To switch it off, go to Settings > Tools > Discord status. To use your own Discord app instead, replace client_id in mods\HuatweniPresence.ini with its Application ID; updates keep your own ID."
     $setup = "First-time setup (full ZIP): 1) Extract the -full ZIP to a new folder. 2) Run huatweni-launcher.exe. 3) Point it at your own legally obtained game files. No separate runtime download is needed. Updating an existing complete install: extract the small ZIP over it, then check with: huatweni-launcher.exe --inventory (should report Verified)."
     if ($SetupExe) {
         $setup = "Run $setupBase and select the folder for your launcher. Point the launcher at your own game files. To update an existing installation, choose its current folder."
     }
     $fgText = "On RTX 20 and 30 series cards, Setup offers a separate SHA-256 verified download of MFG Unlocker. Both ZIPs exclude it. RTX 40 and 50 series cards use built-in support."
 } else {
-    $dl = "Downloads: $base is an update package (launcher + engines only). It does not include the runtime support files; use a full install ZIP for a first-time setup."
+    $dl = "Downloads: $base is an update package (launcher, engines, Huatweni's Menu and ViceHook). It does not include the runtime support files; use a full install ZIP for a first-time setup."
     $dp = "This package does not include the Discord presence plugin."
     $setup = "Setup: this ZIP is an update package only. It needs an existing complete install. Extract it over that install, then check with: huatweni-launcher.exe --inventory (should report Verified)."
     $fgText = ""
@@ -200,6 +242,16 @@ if ($hasPlugin) {
     ""
     "$channel."
     ""
+    if ($Version -eq '2.1.3') {
+        "## What's new"
+        ""
+        "- Setup and both ZIPs include Huatweni's Menu and ViceHook. Press F4 in game to open the active menu."
+        "- In Mods, turn off Huatweni's Menu or select the VISE menu instead. Only one F4 menu can be active."
+        "- The engines are unchanged from 2.1.2."
+        ""
+        "## Installation"
+        ""
+    }
     if ($Version -eq '2.1.2') {
         "## What's new"
         ""
