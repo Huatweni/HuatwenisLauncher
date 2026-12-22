@@ -285,15 +285,11 @@ fn sheet(p: &mut Painter, v: &View, achievements: Option<&AchievementsSnapshot>)
     } else {
         (level * 2.5).min(1.0)
     });
-    let radius = vd::RADIUS_L * 1.4;
+    let radius = 10.0;
+    // The glass pass dims its backdrop even for light themes. Tint the surface separately.
     p.glass(sheet, OBSIDIAN, [radius; 4], 0.08);
+    p.rect(sheet, OBSIDIAN, radius);
     p.border(sheet, vd::BORDER_HAIRLINE, 1.0, radius, None);
-    p.gradient(
-        Rect::new(sheet.x, sheet.y + radius, 1.0, sheet.h * 0.6),
-        [faded(WHITE, 0.30), faded(WHITE, 0.10), faded(WHITE, 0.0)],
-        180.0,
-        0.0,
-    );
     p.hit(node::SHEET, Part::Row, sheet);
     p.push_clip(sheet);
 
@@ -378,7 +374,7 @@ fn full_menu_button(p: &mut Painter, v: &View, r: Rect) {
 }
 
 fn bundle_button(p: &mut Painter, v: &View, r: Rect) {
-    footer_button(p, v, r, v.footer_slot_base + 1, "Bug Bundle (Ctrl+F12)", node::BUG_BUNDLE);
+    footer_button(p, v, r, v.footer_slot_base + 1, "Bug Bundle", node::BUG_BUNDLE);
 }
 
 fn exit_game_button(p: &mut Painter, v: &View, r: Rect) {
@@ -386,13 +382,18 @@ fn exit_game_button(p: &mut Painter, v: &View, r: Rect) {
 }
 
 fn footer_button(p: &mut Painter, v: &View, r: Rect, slot: usize, label: &str, node: u32) {
-    if v.sheet_open && v.focus_visible && v.focus == slot {
-        focus_frame(p, r);
-    } else {
-        p.rect(r, faded(vd::SURFACE_BASE, 0.85), vd::RADIUS_PILL);
-        p.border(r, vd::BORDER_STRONG, 1.0, vd::RADIUS_PILL, None);
+    let focused = v.sheet_open && v.focus_visible && v.focus == slot;
+    let lean = r.h * 0.24;
+    let fill = if focused { vd::TEXT_PRIMARY } else { vd::SURFACE_RAISED };
+    p.slant(r, lean, fill);
+    p.slant_frame(r, lean, 1.0, vd::BORDER_HAIRLINE);
+    for row in (2..r.h as usize).step_by(4) {
+        let y = row as f32;
+        let x = r.x + lean * (1.0 - y / r.h);
+        p.rect(Rect::new(x, r.y + y, r.w - lean - 1.0, 1.0), faded(vd::TEXT_SECONDARY, 0.08), 0.0);
     }
-    p.text_center(label, r.x + r.w * 0.5, r.y + r.h * 0.5 + 5.0, FOOTER_TYPE, vd::TEXT_PRIMARY);
+    let ink = if focused { vd::SURFACE_VOID } else { vd::TEXT_PRIMARY };
+    p.text_center(label, r.x + r.w * 0.5, r.y + r.h * 0.5 + 5.0, FOOTER_TYPE, ink);
     p.hit(node, Part::Button, r);
 }
 
@@ -737,25 +738,14 @@ fn arrow_target(painted: Rect, row: Rect) -> Rect {
 }
 
 fn toggle(p: &mut Painter, right: f32, cy: f32, on: bool) -> Rect {
-    let track = Rect::new(right - 52.0, cy - 14.0, 52.0, 28.0);
-    if on {
-        p.gradient(
-            track,
-            vd::SUNSET_STOPS,
-            vd::SUNSET_ANGLE_DEG,
-            vd::RADIUS_PILL,
-        );
-    } else {
-        p.rect(track, vd::SURFACE_HOVER, vd::RADIUS_PILL);
-        p.border(track, vd::BORDER_CONTROL, 1.0, vd::RADIUS_PILL, None);
+    let track = Rect::new(right - 46.0, cy - 12.0, 46.0, 24.0);
+    p.rect(track, if on { vd::TEXT_PRIMARY } else { vd::SURFACE_HOVER }, 12.0);
+    if !on {
+        p.border(track, vd::BORDER_HAIRLINE, 1.0, 12.0, None);
     }
-    let kx = if on { track.x + 28.0 } else { track.x + 4.0 };
-    let knob = if on {
-        vd::TEXT_PRIMARY
-    } else {
-        vd::TEXT_SECONDARY
-    };
-    p.rect(Rect::new(kx, cy - 10.0, 20.0, 20.0), knob, vd::RADIUS_PILL);
+    let kx = track.x + if on { 25.0 } else { 3.0 };
+    let knob = if on { vd::SURFACE_VOID } else { vd::TEXT_SECONDARY };
+    p.rect(Rect::new(kx, cy - 9.0, 18.0, 18.0), knob, 9.0);
     track
 }
 
@@ -787,7 +777,7 @@ fn slider(
     let d = id.spec().default as f32 / steps;
     p.rect(
         Rect::new(x, cy - 3.0, w, 6.0),
-        vd::SURFACE_HOVER,
+        vd::BORDER_CONTROL,
         vd::RADIUS_PILL,
     );
     p.rect(
@@ -1234,7 +1224,7 @@ fn hud_frames(p: &mut Painter, v: &View) -> (Rect, Rect) {
         let available = p.full_w() - v.sheet_visible_w(p.full_w());
         let w = p.measure(rate_line_with_status(&v.stats, &v.status).as_str(), HUD_TEXT, true);
         return (
-            counter_rect(available, drop, w + HUD_PAD * 2.0, 32.0, true),
+            counter_rect(available, drop, w + 24.0 + HUD_PAD * 2.0, 32.0, true),
             counter_rect(available, drop, HUD_EXPANDED_W, expanded_height(&v.status), true),
         );
     }
@@ -1243,7 +1233,7 @@ fn hud_frames(p: &mut Painter, v: &View) -> (Rect, Rect) {
     let sub_w = if sub.as_str().is_empty() { 0.0 } else { 7.0 + p.measure(sub.as_str(), HUD_TEXT, true) };
     let cw = chips_width(p, &chips(&v.status));
     let line_w = rate_w + sub_w + if cw > 0.0 { 9.0 + cw } else { 0.0 };
-    let head_w = p.measure(HUD_TITLE, HUD_SMALL, false) + 14.0 + p.measure(version_text(&v.status).as_str(), HUD_SMALL, false);
+    let head_w = 24.0 + p.measure(HUD_TITLE, HUD_SMALL, false) + 14.0 + p.measure(version_text(&v.status).as_str(), HUD_SMALL, false);
     let compact_w = HUD_PAD * 2.0 + line_w.max(head_w);
     let compact = counter_rect(p.full_w(), drop, compact_w, HUD_COMPACT_H, false);
     let expanded = counter_rect(p.full_w(), drop, HUD_EXPANDED_W, expanded_height(&v.status), false);
@@ -1260,7 +1250,8 @@ fn hud_footprint(p: &mut Painter, v: &View) -> Option<Rect> {
 
 /// The heading row both sizes share: the title top left, the version top right.
 fn hud_heading(p: &mut Painter, st: &PerfStatus, x: f32, right: f32, y: f32) {
-    p.text(HUD_TITLE, x, y, HUD_SMALL, vd::ACCENT_CYAN, false);
+    p.logo(Rect::new(x, y - 15.0, 20.0, 20.0), 1.0);
+    p.text(HUD_TITLE, x + 24.0, y, HUD_SMALL, vd::ACCENT_CYAN, false);
     let ver = version_text(st);
     if !ver.as_str().is_empty() {
         p.text_right(ver.as_str(), right, y, HUD_SMALL, vd::TEXT_TERTIARY, true);
@@ -1273,23 +1264,19 @@ fn hud(p: &mut Painter, v: &View) {
     let c = chips(&v.status);
     let (compact, expanded) = hud_frames(p, v);
     let r = lerp_rect(compact, expanded, morph);
-    let radius = lerp(16.0, vd::RADIUS_L, morph);
+    let radius = 10.0;
     p.set_opacity(vis);
     // The F10 sheet: dark glass, a hairline rim, light falling down the left edge.
     p.glass(r, HUD_SHEET, [radius; 4], 0.08);
+    p.rect(r, HUD_SHEET, radius);
     p.border(r, vd::BORDER_HAIRLINE, 1.0, radius, None);
-    p.gradient(
-        Rect::new(r.x, r.y + radius, 1.0, (r.h - radius * 2.0).max(0.0) * 0.8),
-        [faded(WHITE, 0.30), faded(WHITE, 0.10), faded(WHITE, 0.0)],
-        180.0,
-        0.0,
-    );
     p.push_clip(r);
     let compact_alpha = (1.0 - morph * 2.5).clamp(0.0, 1.0) * vis;
     if compact_alpha > VISIBLE && classic_counter() {
         p.set_opacity(compact_alpha);
         let line = rate_line_with_status(&v.stats, &v.status);
-        p.text(line.as_str(), compact.x + HUD_PAD, compact.y + 21.0, HUD_TEXT, vd::TEXT_PRIMARY, true);
+        p.logo(Rect::new(compact.x + HUD_PAD, compact.y + 6.0, 20.0, 20.0), 1.0);
+        p.text(line.as_str(), compact.x + HUD_PAD + 24.0, compact.y + 21.0, HUD_TEXT, vd::TEXT_PRIMARY, true);
     } else if compact_alpha > VISIBLE {
         p.set_opacity(compact_alpha);
         let x = compact.x + HUD_PAD;
@@ -1532,6 +1519,7 @@ fn toast_rect(lane: ToastLane, w: f32, level: f32, motion: f32) -> Rect {
 fn toast_shell(p: &mut Painter, r: Rect, level: f32) {
     p.set_opacity(level.clamp(0.0, 1.0));
     p.glass(r, vd::GLASS_TINT_FULL, [r.h * 0.5; 4], vd::SHEEN_MAX);
+    p.rect(r, HUD_SHEET, r.h * 0.5);
     sheen_line(p, Rect::new(r.x + r.h * 0.5, r.y, r.w - r.h, 1.0), 0.40);
 }
 
@@ -1873,6 +1861,7 @@ fn achievement_toast(
     };
     p.set_opacity(level);
     p.glass(r, ACH_GRAPHITE, [14.0; 4], vd::SHEEN_MAX);
+    p.rect(r, HUD_SHEET, 14.0);
     p.border(r, faded(accent, 0.55), 1.0, 14.0, None);
     sheen_line(p, Rect::new(r.x + 14.0, r.y, r.w - 28.0, 1.0), 0.42);
 

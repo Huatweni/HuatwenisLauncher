@@ -1581,7 +1581,7 @@ fn demand_only() -> bool {
 
 fn listed() {
     if demand_only() {
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
         crate::drivercache::gameplay_entered_unheld();
         tracing::info!("pipelines: demand-only mode active (LARP_PIPELINE_DEMAND_ONLY=1)");
         return;
@@ -1624,11 +1624,11 @@ fn listed() {
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
     }
     progress();
 }
@@ -1653,6 +1653,57 @@ pub fn holding_input() -> bool {
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
+
+const FINISH_DISPLAY: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct BootFinish {
+    empty: Option<(u64, Instant)>,
+    visible: Option<Instant>,
+}
+
+impl BootFinish {
+    // Restart even if a small batch arrived and drained between samples.
+    fn ready(&mut self, now: Instant, made: u64, drained: bool, native: bool, presented: bool) -> bool {
+        if !drained {
+            *self = Self::default();
+            return false;
+        }
+        if self.empty.is_none_or(|(count, _)| count != made) {
+            self.empty = Some((made, now));
+            self.visible = None;
+        }
+        let elapsed = now.duration_since(self.empty.unwrap().1);
+        if !native || made == 0 {
+            return true;
+        }
+        if presented {
+            self.visible.get_or_insert(now);
+        }
+        match self.visible {
+            Some(start) => now.duration_since(start) >= FINISH_DISPLAY,
+            // A minimized window or failed renderer must never strand startup.
+            None => elapsed >= HOLD_EMPTY + FINISH_DISPLAY,
+        }
+    }
+}
+
+#[test]
+fn boot_finish_waits_for_a_presented_frame_and_restarts_on_more_work() {
+    let mut gate = BootFinish::default();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    assert!(!gate.ready(t, 99, false, true, true));
+    assert!(!gate.ready(at(500), 100, true, true, false));
+    assert!(!gate.ready(at(1000), 100, true, true, true));
+    assert!(!gate.ready(at(2999), 100, true, true, true));
+    assert!(gate.ready(at(3000), 100, true, true, true));
+    assert!(!gate.ready(at(3001), 101, true, true, false));
+    assert!(!gate.ready(at(3010), 101, false, true, false));
+    assert!(!gate.ready(at(3020), 101, true, true, false));
+    assert!(gate.ready(at(8020), 101, true, true, false));
+    assert!(gate.ready(at(9000), 200, true, false, false));
+}
 
 /// Signalled only when the last queued pipeline is finished ([`finished`]),
 /// for [`wait_until_all_made`]: on `DONE` the title's thread would wake at
@@ -1762,7 +1813,7 @@ fn progress() {
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
-        let mut empty_since: Option<Instant> = None;
+        let mut finish = BootFinish::default();
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
@@ -1789,10 +1840,30 @@ fn progress() {
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
             let loading_cache = loaded > 0 && loaded >= compiled;
             let hold = HOLD.load(Ordering::Relaxed);
+            let native = !bench && crate::overlay::ingame::draws_prewarm();
+            let boot = crate::overlay::ingame::boot_compile_active();
+            let listed = LISTED_QUEUED.load(Ordering::Acquire);
+            let now = Instant::now();
+            let ready = finish.ready(
+                now, made, waiting == 0 && (hold || boot) && (!hold || listed),
+                native, crate::overlay::ingame::completed_boot_frame(of),
+            );
             if waiting == 0 {
-                let since = *empty_since.get_or_insert_with(Instant::now);
-                if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
-                    QUEUE.set_hold(false);
+                // Preserve startup's three-second quiet period. Later loading batches
+                // have no queue hold, but their full-screen finish still owns input.
+                if boot && !ready && !hold {
+                    crate::overlay::ingame::report_prewarm(PrewarmReport::active(made, of, loading_cache, PrewarmLook::Boot));
+                    continue;
+                }
+                if hold && ready && finish.empty.is_some_and(|(_, since)| now.duration_since(since) >= HOLD_EMPTY) {
+                    // Enqueues increment WAITING under this same lock.
+                    {
+                        let _queue = QUEUE.lock();
+                        if WAITING.load(Ordering::Relaxed) != 0 || FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from) != made {
+                            continue;
+                        }
+                        HOLD.store(false, Ordering::Release);
+                    }
                     crate::drivercache::gameplay_entered();
                     lower_all_workers_below_normal();
                     tracing::info!(
@@ -1818,8 +1889,6 @@ fn progress() {
                     }
                     continue;
                 }
-            } else {
-                empty_since = None;
             }
             if hold || waiting > 0 {
                 if loading_cache {
@@ -1840,13 +1909,16 @@ fn progress() {
             }
             let loading_screen = !bench && crate::overlay::ingame::on_loading_screen();
             let look = prewarm_look(hold, waiting, of, loading_screen, show_compile_banner_in_gameplay());
-            let native = !bench && crate::overlay::ingame::draws_prewarm();
             let legacy = match look {
                 Some(look) if native => {
                     // While the startup list is still being queued, `made + waiting`
                     // is near `made` and reads as almost done: report the total as
                     // unknown (the screen pulses) until every listed pipeline is queued.
-                    let shown_of = if hold && !LISTED_QUEUED.load(Ordering::Relaxed) { 0 } else { of };
+                    // Reserve the last two seconds of the quiet period for the cats.
+                    let settling = hold && waiting == 0 && finish.empty.is_some_and(|(_, since)| {
+                        now.duration_since(since) < HOLD_EMPTY - FINISH_DISPLAY
+                    });
+                    let shown_of = if hold && !listed { 0 } else if settling { of + 1 } else { of };
                     crate::overlay::ingame::report_prewarm(PrewarmReport::active(made, shown_of, loading_cache, look));
                     false
                 }

@@ -18,7 +18,7 @@ pub struct Item {
 pub const CATALOG: &[Item] = &[
     Item {
         name: "VISE",
-        detail: "0.9.5   /   letilav0     Script loader, menu and Luau support",
+        detail: "0.9.5   /   letilav0     Script loader and Luau support",
         file: "xinput1_4.dll",
         url: "https://github.com/letilav0/VISE/releases/download/v0.9.5/VISE-Runner-Bundle-0.9.5-windows-x64.zip",
         hash: "d4295e512904354bd1932d01a71ea2cd91a9fd6718635e68794f2c75e584622e",
@@ -51,6 +51,13 @@ pub enum Change {
     Enable,
     Disable,
     Remove,
+    ViseMenu(bool),
+}
+
+const MENU: &str = "plugins/vise-menu.asi";
+
+pub fn vise_menu_present(root: &Path) -> bool {
+    root.join("bin").join(MENU).is_file()
 }
 fn cache(root: &Path, item: &Item) -> PathBuf {
     root.join("mods/.managed").join(item.hash)
@@ -217,11 +224,35 @@ pub fn change(
     progress(55);
     let files = payload(item, fs::read(source)?)?;
     progress(75);
-    if install {
+    if let ViseMenu(on) = op {
+        ensure!(index == 0, "Invalid VISE menu request");
+        let (_, data) = files
+            .iter()
+            .find(|(rel, _)| rel == Path::new(MENU))
+            .context("Missing VISE menu in bundle")?;
+        let path = root.join("bin").join(MENU);
+        check(root, &path)?;
+        if on {
+            fs::create_dir_all(path.parent().unwrap())?;
+            let mut file = tempfile::NamedTempFile::new_in(quarantine.path())?;
+            file.write_all(data)?;
+            file.persist_noclobber(path)?;
+        } else {
+            ensure!(
+                fs::read(&path)? == *data,
+                "VISE menu changed. Remove it manually"
+            );
+            fs::remove_file(path)?;
+        }
+    } else if install {
         let mut pending = Vec::new();
         // Keep a user-edited VISE configuration left by an earlier removal.
         let original_ini = root.join("bin/vise.ini");
         for (rel, data) in files {
+            // Older installs already have this plugin. Its presence is the switch state.
+            if rel == Path::new(MENU) {
+                continue;
+            }
             let dest = root.join("bin").join(&rel);
             check(root, &dest)?;
             if dest == original_ini && dest.is_file() && fs::read(&dest)? != data {
@@ -253,6 +284,9 @@ pub fn change(
         let mut remove = vec![];
         for (rel, data) in files.into_iter().rev() {
             let mut path = root.join("bin").join(rel);
+            if path == root.join("bin/ViceHook.dll") && !path.exists() {
+                path = root.join("bin/ViceHook.dll.huatweni-off");
+            }
             if path == main && !main.exists() {
                 path = disabled.clone()
             }
@@ -293,9 +327,244 @@ pub fn change(
     Ok(())
 }
 
+// VISE preloads its optional bridge before the standalone loader in mods/.
+// Two DLLs with this basename cause the second to skip every sibling ASI.
+fn reconcile_bridge(root: &Path) -> Result<()> {
+    let vise = &CATALOG[0];
+    if !cache(root, vise).is_file() {
+        return Ok(());
+    }
+    let bridge = root.join("bin/ViceHook.dll");
+    let parked = root.join("bin/ViceHook.dll.huatweni-off");
+    let external = root.join("mods/ViceHook.dll");
+    for path in [&bridge, &parked, &external] {
+        check(root, path)?;
+    }
+    let (src, dst) = if external.is_file() {
+        (&bridge, &parked)
+    } else {
+        (&parked, &bridge)
+    };
+    if src.is_file() && !dst.try_exists()? {
+        let data = fs::read(src)?;
+        if format!("{:X}", Sha256::digest(data))
+            == "4DCA0B91E0B6816043AE2F21292849BA566F6AFBCFDD2FFD352B56145A00DE35"
+        {
+            fs::rename(src, dst)?;
+        }
+    }
+    Ok(())
+}
+
+fn menu_skin(template: &str, p: &larp_settings::theme::Palette) -> String {
+    let mut skin = template
+        .replace("Inter-SemiBold.ttf", "Montserrat-SemiBold.ttf")
+        .replace("Inter-Regular.ttf", "Montserrat-Medium.ttf")
+        .replace("header.png", "launcher-logo.png")
+        .replace("menu_radius       = 22", "menu_radius       = 10")
+        .replace("select_radius       = 12", "select_radius       = 10")
+        .replace("corner_radius     = 12", "corner_radius     = 10")
+        .replace("desc_radius       = 16", "desc_radius       = 10")
+        .replace("notify_radius     = 16", "notify_radius     = 10")
+        .replace("select_shadow_size  = 12", "select_shadow_size  = 4")
+        .replace("#2E7C8A80", "#2E7C8A38")
+        .replace("#1C1E25DE", "#1C1E25F2")
+        .replace("slider_fill_color = #FFFFFF40", "slider_fill_color = $blue");
+    // Resolve through placeholders so a custom color matching a stock token
+    // can't be replaced a second time. Preserve each original alpha suffix.
+    let colors = [
+        ("1C1E25", p.surface),
+        ("16181E", p.bg),
+        ("45E0FF", p.accent),
+        ("FF5C9E", p.secondary),
+        ("F4F5F8", p.text),
+        ("A3A8B8", p.muted),
+        ("6E7385", p.muted),
+        ("3A3D48", p.raised),
+        ("FFFFFF", p.text),
+        ("24646F", p.accent),
+        ("2E7C8A", p.accent),
+        ("3A8E9C", p.accent),
+    ];
+    for (key, _) in colors {
+        skin = skin.replace(&format!("#{key}"), &format!("@{key}@"));
+    }
+    for (key, value) in colors {
+        skin = skin.replace(&format!("@{key}@"), &format!("#{value:06X}"));
+    }
+    skin
+}
+
+pub(crate) fn prepare_menu(root: &Path, id: &str) -> Result<()> {
+    reconcile_bridge(root)?;
+    let dir = root.join("mods/HuatweniMenu/themes");
+    let ini = dir.join("huatweni.ini");
+    if !root.join("mods/HuatweniMenu.asi").is_file() || !ini.is_file() {
+        return Ok(());
+    }
+    check(root, &ini)?;
+    let backup = dir.join("huatweni.ini.original");
+    check(root, &backup)?;
+    let current = fs::read_to_string(&ini)?;
+    if !backup.exists() {
+        if !current.contains(r"huatweni\Inter-SemiBold.ttf") {
+            return Ok(());
+        }
+        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+        file.write_all(current.as_bytes())?;
+        file.persist_noclobber(&backup)?;
+    }
+    let template = fs::read_to_string(backup)?;
+    // Keep later hand edits intact, including a replacement from a menu update.
+    if current != template {
+        let Some((stamp, body)) = current.split_once('\n') else {
+            return Ok(());
+        };
+        if stamp != format!("# Launcher skin {:x}", Sha256::digest(body.as_bytes())) {
+            return Ok(());
+        }
+    }
+    let body = menu_skin(&template, larp_settings::theme::palette(id));
+    let skin = format!(
+        "# Launcher skin {:x}\n{body}",
+        Sha256::digest(body.as_bytes())
+    );
+    let assets: [(&str, &[u8]); 4] = [
+        (
+            "Montserrat-SemiBold.ttf",
+            include_bytes!("../../../assets/fonts/Montserrat-SemiBold.ttf"),
+        ),
+        (
+            "Montserrat-Medium.ttf",
+            include_bytes!("../../../assets/fonts/Montserrat-Medium.ttf"),
+        ),
+        (
+            "launcher-logo.png",
+            include_bytes!("../assets/huatweni.png"),
+        ),
+        ("huatweni.ini", skin.as_bytes()),
+    ];
+    for (name, data) in assets {
+        let dest = if name == "huatweni.ini" {
+            ini.clone()
+        } else {
+            dir.join("huatweni").join(name)
+        };
+        check(root, &dest)?;
+        if fs::read(&dest).ok().as_deref() != Some(data) {
+            let mut file = tempfile::NamedTempFile::new_in(dest.parent().unwrap())?;
+            file.write_all(data)?;
+            file.persist(dest)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn menu_preserves_skin_and_unknown_bridge() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let dir = root.join("mods/HuatweniMenu/themes");
+        fs::create_dir_all(dir.join("huatweni"))?;
+        fs::create_dir_all(root.join("bin"))?;
+        fs::create_dir_all(root.join("mods/.managed"))?;
+        for file in [
+            cache(root, &CATALOG[0]),
+            root.join("mods/ViceHook.dll"),
+            root.join("bin/ViceHook.dll"),
+            root.join("mods/HuatweniMenu.asi"),
+        ] {
+            fs::write(file, b"fixture")?;
+        }
+        let stock = r"huatweni\Inter-SemiBold.ttf #45E0FF55";
+        fs::write(dir.join("huatweni.ini"), stock)?;
+        prepare_menu(root, "light")?;
+        prepare_menu(root, "light")?;
+        assert_eq!(
+            fs::read_to_string(dir.join("huatweni.ini.original"))?,
+            stock
+        );
+        assert!(fs::read_to_string(dir.join("huatweni.ini"))?.contains("Montserrat-SemiBold.ttf"));
+        assert!(root.join("bin/ViceHook.dll").exists());
+        fs::write(dir.join("huatweni.ini"), "hand edit")?;
+        prepare_menu(root, "graphite")?;
+        assert_eq!(fs::read_to_string(dir.join("huatweni.ini"))?, "hand edit");
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires an existing VISE 0.9.5 and HuatweniMenu fixture"]
+    fn installed_menu_bridge_round_trip() -> Result<()> {
+        let src = PathBuf::from(std::env::var_os("MENU_FIXTURE").context("MENU_FIXTURE")?);
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let dir = root.join("mods/HuatweniMenu/themes");
+        fs::create_dir_all(dir.join("huatweni"))?;
+        fs::create_dir_all(root.join("bin"))?;
+        fs::create_dir_all(root.join("mods/.managed"))?;
+        fs::write(cache(root, &CATALOG[0]), [])?;
+        for file in [
+            "mods/ViceHook.dll",
+            "mods/HuatweniMenu.asi",
+            "bin/ViceHook.dll",
+            "mods/HuatweniMenu/themes/huatweni.ini",
+        ] {
+            fs::copy(src.join(file), root.join(file))?;
+        }
+        prepare_menu(root, "light")?;
+        assert!(!root.join("bin/ViceHook.dll").exists());
+        assert!(dir.join("huatweni/launcher-logo.png").is_file());
+        let light = fs::read_to_string(dir.join("huatweni.ini"))?;
+        assert!(light.contains("Montserrat-SemiBold.ttf"));
+        fs::remove_file(root.join("mods/ViceHook.dll"))?;
+        prepare_menu(root, "")?;
+        assert_ne!(light, fs::read_to_string(dir.join("huatweni.ini"))?);
+        assert_eq!(
+            fs::read(root.join("bin/ViceHook.dll"))?,
+            fs::read(src.join("bin/ViceHook.dll"))?
+        );
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires a pinned VISE bundle"]
+    fn optional_menu_round_trip() -> Result<()> {
+        struct Bundle;
+        impl HttpClient for Bundle {
+            fn get_bytes(&self, _: &str, _: usize) -> Result<Vec<u8>> {
+                Ok(fs::read(
+                    std::env::var_os("VISE_ARCHIVE").context("VISE_ARCHIVE")?,
+                )?)
+            }
+        }
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        change(root, 0, Change::Install, &Bundle, |_| {})?;
+        let apply = |op| change(root, 0, op, &Bad, |_| {});
+        assert!(!vise_menu_present(root));
+        assert!(root.join("bin/plugins/vise-luau.asi").is_file());
+        apply(Change::ViseMenu(true))?;
+        let menu = root.join("bin").join(MENU);
+        let original = fs::read(&menu)?;
+        apply(Change::Disable)?;
+        apply(Change::Enable)?;
+        assert!(vise_menu_present(root));
+        fs::write(&menu, b"custom")?;
+        assert!(apply(Change::ViseMenu(false)).is_err());
+        assert!(apply(Change::ViseMenu(true)).is_err());
+        assert_eq!(fs::read(&menu)?, b"custom");
+        fs::write(&menu, &original)?;
+        apply(Change::ViseMenu(false))?;
+        assert!(!vise_menu_present(root));
+        assert_eq!(state(root, &CATALOG[0]), State::Enabled);
+        apply(Change::ViseMenu(true))?;
+        assert_eq!(fs::read(&menu)?, original);
+        apply(Change::Remove)?;
+        assert!(!vise_menu_present(root));
+        Ok(())
+    }
+
     struct Bad;
     impl HttpClient for Bad {
         fn get_bytes(&self, _: &str, _: usize) -> Result<Vec<u8>> {

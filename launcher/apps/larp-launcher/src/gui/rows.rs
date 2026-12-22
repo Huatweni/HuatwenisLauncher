@@ -184,6 +184,15 @@ pub(crate) const ROWS: &[Row] = &[
         set: |c, v| c.graphics.upscaler_mode = v.into(),
     },
     Row {
+        key: "rr_raw",
+        title: "Beer RR (crisp reflections)",
+        help: "Experimental. Sharper reflections from a separate engine. Turns on DLSS RR and Crisp ray tracing. The first start compiles its own shaders.",
+        section: Section::Core,
+        kind: Kind::Toggle,
+        get: |c| flag(c.graphics.beer_rr()),
+        set: |c, v| c.graphics.set_beer_rr(on(v)),
+    },
+    Row {
         key: "rr_mode",
         title: "Ray Reconstruction quality",
         help: "Controls Ray Reconstruction detail. Balanced avoids shimmer and flicker on most GPUs.",

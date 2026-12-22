@@ -3,7 +3,7 @@
 ## Launcher 2.0 integrations
 
 - [VIrage](https://github.com/VIrage-bench/VIrage) by VIrage-bench provides repeatable benchmark routes and measurements.
-- [VISE](https://github.com/letilav0/VISE) by letilav0 and contributors provides the optional script loader, Luau runtime integration and menu.
+- [VISE](https://github.com/letilav0/VISE) by letilav0 and contributors provides the optional script loader, Luau runtime integration and a separately selectable menu. The local HuatweniMenu skin supports an existing Kerosene installation. The launcher does not distribute Kerosene or the standalone ViceHook binary.
 - [No Filter](https://github.com/keiranross/nofilter) and [Sorry Officer](https://github.com/keiranross/SorryOfficer) are optional VISE scripts by keiranross.
 
 The launcher retrieves these components on demand from their release pages. Their respective licenses apply.

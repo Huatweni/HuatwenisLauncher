@@ -41,6 +41,41 @@ impl SystemState {
         self.run_page = 0;
     }
 }
+/// Each hardware target with what this PC has in brackets; 0 means it wasn't detected.
+fn hardware_targets(avx: bool, threads: u32, ram_gb: u32, vram_mb: u32) -> [(String, Option<bool>); 4] {
+    let have = |n: u32, unit: &str| match n {
+        0 => "unknown".to_string(),
+        n => format!("you have {n}{unit}"),
+    };
+    let cpu = if avx { "your CPU has them" } else { "your CPU lacks them" };
+    [
+        (format!("AVX2, BMI2 and FMA ({cpu})"), Some(avx)),
+        (
+            format!("8 logical processors ({})", have(threads, "")),
+            (threads > 0).then_some(threads >= 8),
+        ),
+        (
+            format!("16 GB system memory ({})", have(ram_gb, " GB")),
+            (ram_gb > 0).then_some(ram_gb >= 16),
+        ),
+        (
+            format!("8 GB dedicated graphics memory ({})", have((vram_mb + 512) / 1024, " GB")),
+            (vram_mb > 0).then_some(vram_mb >= 8000),
+        ),
+    ]
+}
+
+#[test]
+fn hardware_targets_name_what_this_pc_has() {
+    let owner = hardware_targets(true, 28, 32, 10053);
+    assert_eq!(owner[1].0, "8 logical processors (you have 28)");
+    assert_eq!(owner[2].0, "16 GB system memory (you have 32 GB)");
+    assert_eq!(owner[3].0, "8 GB dedicated graphics memory (you have 10 GB)");
+    assert!(owner.iter().all(|t| t.1 == Some(true)));
+    let none = hardware_targets(false, 0, 0, 0);
+    assert!(none[1..].iter().all(|t| t.0.ends_with("(unknown)") && t.1.is_none()));
+}
+
 impl AppState {
     pub(crate) fn system_page(&mut self, p: &mut Painter, sub: usize, area: Rect) {
         if self.system.last != Some(sub) {
@@ -106,19 +141,12 @@ impl AppState {
             && std::is_x86_feature_detected!("fma");
         #[cfg(not(target_arch = "x86_64"))]
         let avx = false;
-        for (i, (label, ok)) in [
-            ("AVX2, BMI2 and FMA", Some(avx)),
-            ("8 logical processors", Some(s.threads >= 8)),
-            ("16 GB system memory", Some(s.ram_gb >= 16)),
-            (
-                "8 GB dedicated graphics memory",
-                (s.vram_mb > 0).then_some(s.vram_mb >= 8000),
-            ),
-        ]
-        .into_iter()
-        .enumerate()
+        for (i, (label, ok)) in hardware_targets(avx, s.threads, s.ram_gb, s.vram_mb)
+            .into_iter()
+            .enumerate()
         {
-            self.check_line(p, x, y + 382. + i as f32 * 55., label, ok);
+            let label = kit::clip_text(p, &label, w - 78., kit::tok(Size::Body));
+            self.check_line(p, x, y + 382. + i as f32 * 55., &label, ok);
         }
         let x = right + 24.;
         self.heading(p, x, y + 39., "Plugins");
@@ -197,7 +225,7 @@ impl AppState {
             Tone::Secondary,
         );
         for i in 0..self.system.rows.len() {
-            let y = a.y + 64. + i as f32 * 85.;
+            let y = a.y + 58. + i as f32 * 78.;
             let r = &self.system.rows[i];
             let (name, ok, detail) = (r.name, r.ok, r.detail);
             self.card(p, Rect::new(a.x, y, a.w, 66.), false);
@@ -221,7 +249,7 @@ impl AppState {
                 );
             }
         }
-        self.text(p,"Visual C++ comes from Microsoft. For bundled DLLs, download Setup and choose the current install folder.",a.x,a.bottom()-43.,Size::Small,Ink::Dim);
+        self.text(p,"Visual C++ comes from Microsoft. For bundled DLLs, download Setup and choose the current install folder.",a.x,a.bottom()-34.,Size::Small,Ink::Dim);
     }
     fn logs_page(&mut self, p: &mut Painter, a: Rect) {
         self.heading(p, a.x, a.y + 31., "Play sessions");

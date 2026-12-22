@@ -17,14 +17,16 @@ pub(crate) const GRAD: [Rgba; 3] = [
     Rgba::hex(0xff6f8e),
     Rgba::hex(0xd65cff),
 ];
-/// The canvas: 1280 wide, 880 tall (top bars, a 1280 x 686 page area, the bottom bar).
-pub(crate) const CANVAS_H: f32 = 880.;
+/// The canvas: a 176 wide sidebar, 1184 wide pages with 24 px around them, and under it all the
+/// bottom bar.
+pub(crate) const CANVAS_W: f32 = 1408.;
+pub(crate) const CANVAS_H: f32 = 814.;
 pub(crate) const LIST_TOP: f32 = 176.;
 /// List-style pages are painted at y = -PAGE_LIFT, so LIST_TOP lands under the sub tabs.
-const PAGE_LIFT: f32 = 30.;
+const PAGE_LIFT: f32 = 96.;
 /// Pages laid out for the full 800-tall canvas start this far down (their titles go under
 /// the sub tabs, which name the page now).
-const OLD_TOP: f32 = 32.;
+const OLD_TOP: f32 = -34.;
 /// The settings lists end 16 px above the bottom bar.
 pub(crate) const LIST_BOTTOM: f32 = super::shell::BOTTOM_TOP - 16. + PAGE_LIFT;
 const LIST_X: f32 = 48.;
@@ -37,7 +39,8 @@ const SIDE_X: f32 = 844.;
 const SIDE_W: f32 = 388.;
 
 pub(super) fn ty(size: f32) -> TypeToken {
-    let size = size.max(16.5);
+    // Montserrat runs wider than the face these pages were laid out for.
+    let size = size.max(16.5) * 0.92;
     TypeToken {
         size,
         line: size * 1.43,
@@ -62,10 +65,11 @@ pub(crate) fn boxy(p: &mut Painter, r: Rect, c: Rgba) {
     p.border(r, LINE, 1., 10., None);
 }
 /// Scale and the pages' origin for a window: `(s, content_x, content_y)` in canvas units.
-/// The 1280-wide layout is centred; the bars run the full width.
+/// Pages paint at `content_x + 48`, 1184 wide, centred in the room right of the sidebar.
 pub(crate) fn canvas(w: u32, h: u32) -> (f32, f32, f32) {
-    let s = (w as f32 / 1280.).min(h as f32 / CANVAS_H).max(0.05);
-    (s, ((w as f32 / s - 1280.) / 2.).max(0.), 0.)
+    let s = (w as f32 / CANVAS_W).min(h as f32 / CANVAS_H).max(0.05);
+    let spare = ((w as f32 / s - CANVAS_W) / 2.).max(0.);
+    (s, super::shell::SIDEBAR_W - 24. + spare, 0.)
 }
 fn readable_mib(mib: usize) -> String {
     format!("{:.0} GB", mib as f64 / 1024.)
@@ -210,6 +214,10 @@ impl AppState {
         self.animate = false;
         let mut packet = std::mem::take(&mut self.packet);
         let mut text = self.text.take().unwrap();
+        if text.overflowed() {
+            // The glyph atlas filled up last frame: start a fresh one.
+            text.start_generation();
+        }
         text.set_scale(s);
         packet.reset(spec, self.seq);
         let mut p = Painter::new(&mut packet, &mut text);
@@ -246,7 +254,10 @@ impl AppState {
                     Page::Hotkeys => self.hotkeys(&mut p, x, old),
                     Page::Changelog => self.changelog(&mut p, x, old),
                     Page::Shader => self.shader(&mut p, x, old),
-                    Page::Saves => self.saves(&mut p, x, old),
+                    Page::Saves => {
+                        let a = super::shell::content(x);
+                        self.saves(&mut p, Rect::new(a.x, a.y + slide, a.w, a.h))
+                    }
                     Page::Snapshots => self.history(&mut p, x, old),
                     Page::Performance => self.performance(&mut p, x, old),
                     Page::Mods => {
@@ -265,6 +276,7 @@ impl AppState {
                 }
                 p.pop_clip();
                 self.top_bar(&mut p, x, fw);
+                self.sidebar(&mut p, fh);
                 self.bottom_bar(&mut p, x, fw, fh);
                 if self.page.tab() == Some(1) {
                     self.search_results(&mut p, x);
@@ -311,6 +323,7 @@ impl AppState {
             }
         }
         let err = p.error();
+        self.animate |= text.overflowed();
         packet.finish();
         theme_picker::apply(&mut packet, &self.cfg.ui.ui_theme);
         packet.require_atlas(text.atlas());
@@ -743,7 +756,7 @@ impl AppState {
                 );
             }
             _ => {
-                label(p, "Ready to play", left, y + 210., 40., WHITE);
+                label(p, "Ready to explore Leonida", left, y + 210., 40., WHITE);
                 let sub = fit(p, &self.subtitle(), 1000., 18.);
                 label(p, &sub, left, y + 256., 18., SUB);
                 if !self.steam.is_empty() && !self.installed {
@@ -1097,8 +1110,10 @@ impl AppState {
         let t = fit(p, title, tw, 19.);
         label(p, &t, r.x + 20., r.y + 40., 19., WHITE);
         if id != PRESENCE {
-            let s = fit(p, sub, sw, 13.);
-            p.text(&s, r.x + 20., r.y + 70., ty(13.), SUB, false);
+            let small = super::kit::tok(super::kit::Size::Body);
+            let small = TypeToken { size: 13., ..small };
+            let s = super::kit::clip_text(p, sub, sw, small);
+            p.text(&s, r.x + 20., r.y + 68., small, SUB, false);
         }
         p.hit(id, Part::Button, r);
         self.mark(p, id, r);
@@ -1143,13 +1158,8 @@ impl AppState {
             (true, false) => "On · Offer TEST builds for manual update".to_string(),
             (false, false) => "Off · stable updates only".to_string(),
         };
-        let tiles: [(u32, &str, String); 16] = [
+        let tiles: [(u32, &str, String); 15] = [
             (SHADERS, "Shader cache", cache),
-            (
-                SAVES,
-                "Save manager",
-                "Import, back up and restore saves".into(),
-            ),
             (HISTORY, "Snapshots", "Restore earlier settings".into()),
             (
                 GAME,
@@ -1311,75 +1321,48 @@ impl AppState {
             );
         }
     }
-    fn saves(&mut self, p: &mut Painter, x: f32, y: f32) {
-        self.back(p, x, y, "Save manager");
-        label(p, "Found save folders", x + 48., y + 190., 17., PINK);
-        let sources = self.save_sources.clone();
-        if sources.is_empty() {
-            label(
-                p,
-                "No other saves found. Use Import from folder…",
-                x + 48.,
-                y + 230.,
-                16.,
-                SUB,
-            );
-        }
-        for (i, src) in sources.iter().take(4).enumerate() {
-            let r = Rect::new(x + 48., y + 204. + i as f32 * 60., 1184., 52.);
-            boxy(p, r, PANEL.with_alpha(235));
-            let line = format!(
-                "{} · {} saves · {}",
-                src.label,
-                src.slot_count,
-                legacy_cache::readable(src.total_bytes)
-            );
-            let t = fit(p, &line, 980., 16.);
-            label(p, &t, r.x + 18., r.y + 32., 16., WHITE);
-            self.button(
-                p,
-                SAVE_SOURCE + i as u32,
-                Rect::new(r.right() - 150., r.y + 7., 140., 38.),
-                "Import",
-                false,
-            );
-        }
-        let mid = y + 204. + sources.len().clamp(1, 4) as f32 * 60. + 16.;
-        self.button(
-            p,
-            SAVE_BACKUP,
-            Rect::new(x + 48., mid, 236., 48.),
-            "Back up now",
-            false,
-        );
-        self.button(
-            p,
-            SAVE_PICK,
-            Rect::new(x + 296., mid, 260., 48.),
-            "Import from folder…",
-            false,
-        );
-        label(p, "Backups", x + 48., mid + 90., 17., PINK);
-        let backups = self.backups.clone();
-        if backups.is_empty() {
-            label(p, "No backups yet", x + 48., mid + 124., 16., SUB);
-        }
-        for (i, dir) in backups.iter().take(4).enumerate() {
-            let r = Rect::new(x + 48., mid + 104. + i as f32 * 56., 1184., 48.);
-            boxy(p, r, PANEL.with_alpha(235));
-            let name = dir
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let t = fit(p, &name, 980., 15.);
-            label(p, &t, r.x + 18., r.y + 30., 15., WHITE);
-            self.button(
-                p,
-                BACKUP + i as u32,
-                Rect::new(r.right() - 150., r.y + 6., 140., 36.),
-                "Restore",
-                false,
-            );
+    /// SAVES: save folders found on this PC, and the backups made here.
+    fn saves(&mut self, p: &mut Painter, a: Rect) {
+        use super::kit::{Ink, Size, Tone, clip_text, tok};
+        self.heading(p, a.x, a.y + 38., "Save manager");
+        self.text(p, "Import, back up and restore your saves.", a.x, a.y + 62., Size::Body, Ink::Dim);
+        self.btn(p, SAVE_PICK, Rect::new(a.right() - 454., a.y + 16., 236., 46.), "Import from folder…", Tone::Secondary);
+        self.btn(p, SAVE_BACKUP, Rect::new(a.right() - 206., a.y + 16., 206., 46.), "Back up now", Tone::Primary);
+
+        let sources: Vec<String> = self
+            .save_sources
+            .iter()
+            .take(4)
+            .map(|s| format!("{}|{} saves · {}", s.label, s.slot_count, legacy_cache::readable(s.total_bytes)))
+            .collect();
+        let backups: Vec<String> = self
+            .backups
+            .iter()
+            .take(4)
+            .map(|d| format!("{}|", d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()))
+            .collect();
+        let mut top = a.y + 90.;
+        for (title, empty, rows, base, action) in [
+            ("Found save folders", "No other saves found. Use Import from folder…", sources, SAVE_SOURCE, "Import"),
+            ("Backups", "No backups yet. Back up now makes the first one.", backups, BACKUP, "Restore"),
+        ] {
+            let h = 56. + rows.len().max(1) as f32 * 54.;
+            let card = Rect::new(a.x, top, a.w, h);
+            self.card(p, card, false);
+            self.text(p, title, card.x + 22., card.y + 34., Size::H, Ink::Main);
+            if rows.is_empty() {
+                self.text(p, empty, card.x + 22., card.y + 76., Size::Body, Ink::Dim);
+            }
+            for (i, row) in rows.iter().enumerate() {
+                let y = card.y + 50. + i as f32 * 54.;
+                p.rect(Rect::new(card.x + 22., y, card.w - 44., 1.), LINE, 0.);
+                let (name, detail) = row.split_once('|').unwrap_or((row, ""));
+                let name = clip_text(p, name, card.w - 240., tok(Size::Body));
+                self.text(p, &name, card.x + 22., y + if detail.is_empty() { 33. } else { 24. }, Size::Body, Ink::Main);
+                self.text(p, detail, card.x + 22., y + 43., Size::Small, Ink::Dim);
+                self.btn(p, base + i as u32, Rect::new(card.right() - 152., y + 9., 130., 37.), action, Tone::Secondary);
+            }
+            top += h + 16.;
         }
     }
     fn history(&mut self, p: &mut Painter, x: f32, y: f32) {

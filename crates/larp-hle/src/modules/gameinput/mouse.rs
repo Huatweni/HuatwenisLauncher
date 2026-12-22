@@ -3921,6 +3921,39 @@ fn mouse_button_message(message: u32) -> bool {
     )
 }
 
+#[cfg(windows)]
+fn queued_before_release(release: u64, now: u64, posted: u32) -> bool {
+    // Message timestamps wrap every 49 days. Only check shortly after boot.
+    release != 0 && now.saturating_sub(release) < 60_000
+        && (release as u32).wrapping_sub(posted) as i32 >= 0
+}
+
+#[cfg(windows)]
+fn warmup_window_blocked() -> bool {
+    use windows_sys::Win32::{System::SystemInformation::GetTickCount64, UI::WindowsAndMessaging::GetMessageTime};
+    if super::warmup_blocks_input() {
+        return true;
+    }
+    let release = larp_gpu::overlay::ingame::boot_release_ms();
+    let now = unsafe { GetTickCount64() };
+    release != 0 && now.saturating_sub(release) < 60_000
+        && queued_before_release(release, now, unsafe { GetMessageTime() as u32 })
+}
+
+// A held key can generate repeat and text messages long after its original
+// press. Match by scan code because WM_CHAR carries a character, not a VK.
+#[cfg(windows)]
+fn mask_warmup_key(message: u32, lparam: isize, blocked: bool, held: &AtomicBool) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    if message == wm::WM_KEYUP {
+        return held.swap(false, Ordering::Relaxed) || blocked;
+    }
+    if message == wm::WM_KEYDOWN && (blocked || lparam & (1 << 30) == 0) {
+        held.store(blocked, Ordering::Relaxed);
+    }
+    blocked || held.load(Ordering::Relaxed)
+}
+
 // The title can receive clicks directly through its window procedure,
 // bypassing the neutral pad and keyboard readings during shader warmup.
 #[cfg(windows)]
@@ -4033,6 +4066,7 @@ pub fn handle_window_message(
     wparam: usize,
     lparam: isize,
 ) -> bool {
+    super::warmup_mouse::start();
     window_message(hwnd, message, wparam, lparam, larp_gpu::overlay::ingame::is_open, mnk_enabled)
 }
 
@@ -4087,7 +4121,33 @@ fn window_message(
         sync_cursor_at_pointer(hwnd, arrow_may_hide_now());
     }
 
-    if swallow_warmup_button(message, larp_gpu::pipeline::holding_input, &MOUSE_BUTTONS) {
+    static LEFT_HELD: AtomicBool = AtomicBool::new(false);
+    if message == wm::WM_LBUTTONUP && LEFT_HELD.swap(false, Ordering::Relaxed) {
+        return true;
+    }
+    if swallow_warmup_button(message, warmup_window_blocked, &MOUSE_BUTTONS) {
+        if matches!(message, wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK) {
+            LEFT_HELD.store(true, Ordering::Relaxed);
+        }
+        return true;
+    }
+    if matches!(message, wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK) {
+        LEFT_HELD.store(false, Ordering::Relaxed);
+    }
+    // Raw packets and ordinary key messages also reach the title WNDPROC.
+    // Leave system shortcuts, Escape and window-close messages available.
+    if matches!(message, wm::WM_KEYDOWN | wm::WM_KEYUP | wm::WM_CHAR) && wparam != 27 {
+        static KEYS: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
+        let scan = (lparam as usize >> 16) & 255;
+        if mask_warmup_key(message, lparam, warmup_window_blocked(), &KEYS[scan]) {
+            return true;
+        }
+    }
+    if matches!(message, wm::WM_INPUT | wm::WM_MOUSEWHEEL | wm::WM_MOUSEHWHEEL) && warmup_window_blocked() {
+        if message == wm::WM_INPUT && (wparam & 0xFF) == 0 {
+            // Foreground raw input requires DefWindowProc cleanup.
+            unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) };
+        }
         return true;
     }
 
@@ -5745,6 +5805,27 @@ mod tests {
     fn ads_sensitivity_scales_only_while_aiming_armed() {
         assert!((effective_look_sensitivity(0.8, 0.5, false) - 0.8).abs() < 1e-6);
         assert!((effective_look_sensitivity(0.8, 0.5, true) - 0.4).abs() < 1e-6);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn warmup_key_repeat_waits_for_a_new_press() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        let held = AtomicBool::new(false);
+        assert!(mask_warmup_key(wm::WM_KEYDOWN, 0, true, &held));
+        assert!(mask_warmup_key(wm::WM_KEYDOWN, 1 << 30, false, &held));
+        assert!(mask_warmup_key(wm::WM_CHAR, 1 << 30, false, &held));
+        assert!(mask_warmup_key(wm::WM_KEYUP, 0, false, &held));
+        assert!(!mask_warmup_key(wm::WM_KEYDOWN, 0, false, &held));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn warmup_discard_queued_clicks_even_across_tick_wrap() {
+        assert!(!queued_before_release(0, 100, 50));
+        assert!(queued_before_release(100, 120, 99));
+        assert!(!queued_before_release(100, 120, 101));
+        assert!(queued_before_release(1 << 32, (1 << 32) + 10, u32::MAX));
     }
 
     #[cfg(windows)]

@@ -132,6 +132,36 @@ pub fn palette(id: &str) -> &'static Palette {
         .unwrap_or(&THEMES[0])
 }
 
+/// Register every `*.theme.ini` in `dir`; returns one message per file that could not be read.
+/// Each process that resolves a user theme (the window, and `--play`) has to do this once.
+pub fn load_dir(dir: &std::path::Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<_> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().to_ascii_lowercase().ends_with(FILE_EXT))
+        .collect();
+    files.sort();
+    let mut errors = Vec::new();
+    for f in files.into_iter().take(40) {
+        match std::fs::read_to_string(&f)
+            .map_err(|e| e.to_string())
+            .and_then(|t| parse_theme_file(&t, &THEMES[0]))
+        {
+            Ok(p) => {
+                register(p);
+            }
+            Err(e) => errors.push(format!("Theme {}: {e}", f.display())),
+        }
+    }
+    errors
+}
+
+/// User themes are `*.theme.ini` files (the `.ini` lets the file picker show them).
+pub const FILE_EXT: &str = ".theme.ini";
+
 fn leak(s: &str) -> &'static str {
     Box::leak(s.to_string().into_boxed_str())
 }
@@ -231,6 +261,18 @@ mod tests {
         }
         assert_eq!(CHOICES.len(), THEMES.len());
         assert_eq!(palette("nope").id, "graphite");
+    }
+
+    #[test]
+    fn user_themes_load_from_a_folder() {
+        let dir = std::env::temp_dir().join(format!("larp-themes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.theme.ini"), "id = from-folder\naccent = #123456\n").unwrap();
+        std::fs::write(dir.join("b.theme.ini"), "not a theme").unwrap();
+        let errors = load_dir(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(palette("from-folder").accent, 0x123456);
     }
 
     #[test]

@@ -887,14 +887,17 @@ impl AppState {
         } else {
             "Click a key to see everything on it. Highlighted keys hold an action from this list.".into()
         };
-        let t = fit(p, &info, 1040., 15.);
-        p.text(&t, info_r.x + 18., info_r.y + 24., small(15.), WHITE, false);
-        if selected.is_some() || self.hk.info.is_some() {
-            self.button(p, HK_CLEAR, Rect::new(info_r.right() - 96., info_r.y + 3., 90., 30.), "Clear", false);
-        }
-        // The actions: three columns of seven.
+        // The action list's page arrows sit at the right end of this line: the tab row above
+        // is full, and they used to land on top of "Controller & options".
         let pages = acts.len().div_ceil(PER_PAGE).max(1);
         let page = self.hk.page.min(pages - 1);
+        let pager = if pages > 1 { 150. } else { 0. };
+        let t = fit(p, &info, 1040. - pager, 15.);
+        p.text(&t, info_r.x + 18., info_r.y + 24., small(15.), WHITE, false);
+        if selected.is_some() || self.hk.info.is_some() {
+            self.button(p, HK_CLEAR, Rect::new(info_r.right() - 96. - pager, info_r.y + 3., 90., 30.), "Clear", false);
+        }
+        // The actions: three columns of seven.
         let (gx, gy, cw, rh) = (x + 48., y + 510., 392., 32.);
         for (slot, (i, a)) in acts.iter().enumerate().skip(page * PER_PAGE).take(PER_PAGE).enumerate() {
             let col = (slot / PER_COLUMN) as f32;
@@ -928,11 +931,11 @@ impl AppState {
             self.mark(p, id, r);
         }
         if pages > 1 {
-            let by = y + 100.;
-            let bx = x + 48. + 4. * 140. + 6.;
-            self.button(p, HK_PREV, Rect::new(bx, by, 40., 34.), "‹", false);
-            p.text_center(&format!("{} / {}", page + 1, pages), bx + 74., by + 23., small(15.), SUB);
-            self.button(p, HK_NEXT, Rect::new(bx + 108., by, 40., 34.), "›", false);
+            let by = info_r.y + 3.;
+            let bx = info_r.right() - 144.;
+            self.button(p, HK_PREV, Rect::new(bx, by, 36., 30.), "‹", false);
+            p.text_center(&format!("{} / {}", page + 1, pages), bx + 69., by + 20., small(14.), SUB);
+            self.button(p, HK_NEXT, Rect::new(bx + 102., by, 36., 30.), "›", false);
         }
     }
 }
@@ -1083,4 +1086,65 @@ mod tests {
         };
         assert_eq!(flat(native(&out)), flat(binds));
     }
+}
+
+/// Every group and page of the keyboard: no control may land on another.
+#[cfg(test)]
+#[test]
+fn keyboard_controls_never_overlap() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut app = super::smoke::fixture(root, None, root.join("art"))?;
+    app.save_now("Setup complete", |cfg| {
+        cfg.meta.setup_done = true;
+        Ok(())
+    })?;
+    let game = root.join("game");
+    std::fs::create_dir_all(&game)?;
+    let words: Vec<&str> = CURATED.iter().flat_map(|(_, _, t)| t.iter().copied()).collect();
+    std::fs::write(
+        game.join(FILE),
+        format!("[native]\nJ = {}\n\n[mouse]\nsensitivity = 1.00\n", words.join(" ")),
+    )?;
+    app.game = Some(game.join("game.exe"));
+    app.goto(Page::Hotkeys);
+    app.hk_load();
+    app.until = 0.;
+    for group in 0..GROUPS.len() {
+        for invert in [false, true] {
+            app.hk.group = group;
+            app.hk.page = 0;
+            app.hk.selected = Some(0);
+            let pages = app.hk_actions().1.len().div_ceil(PER_PAGE).max(1);
+            for page in 0..pages {
+                app.hk.page = page;
+                if invert != (page == 0) {
+                    app.hk_activate(HK_INVERT)?;
+                }
+                super::smoke::frame(&mut app)?;
+                let buttons: Vec<(u32, Rect)> = app
+                    .hits
+                    .iter()
+                    .filter(|h| h.part == Part::Button)
+                    .map(|h| (h.node, h.rect))
+                    .collect();
+                ensure!(buttons.iter().any(|b| b.0 == HK_MORE), "Controller button missing");
+                ensure!((pages > 1) == buttons.iter().any(|b| b.0 == HK_NEXT), "Page arrows");
+                for (i, (a, r)) in buttons.iter().enumerate() {
+                    for (b, q) in &buttons[i + 1..] {
+                        let w = r.right().min(q.right()) - r.x.max(q.x);
+                        let h = r.bottom().min(q.bottom()) - r.y.max(q.y);
+                        ensure!(a == b || w <= 0.5 || h <= 0.5, "Controls {a} and {b} overlap on group {group}");
+                    }
+                }
+                if let Some(out) = std::env::var_os("HOTKEYS_SCREENSHOTS") {
+                    larp_ui::soft::write_png(
+                        &app.software(),
+                        &Path::new(&out).join(format!("keys-{group}-{page}-{}.png", u8::from(invert))),
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
 }

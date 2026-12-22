@@ -1462,6 +1462,23 @@ pub fn move_cache(src: &Path, dst: &Path) -> Result<u64> {
 // v0.7.0 Launch Environment Builder (Zero Two-Masters)
 // ---------------------------------------------------------------------------
 
+/// Whether PLAY starts the Beer RR engine: wanted, an RTX card, and the engine is installed.
+pub fn beer_rr(root: &Path, cfg: &LmbConfig, gpu: &discover::Hardware) -> bool {
+    cfg.graphics.beer_rr() && gpu.is_rtx() && root.join(discover::BEER_RR).is_file()
+}
+
+/// Variables only the Beer RR engine gets. It translates shaders differently from the normal
+/// engine, so it keeps its cache in a folder of its own inside the chosen one, where clearing
+/// and moving the shader cache still reach it.
+pub fn beer_rr_env(vars: &mut Map<String>) {
+    for (key, value) in [("LARP_RR_RAW", "1"), ("LARP_RR_RAW_TITLE", "beer")] {
+        vars.entry(key.into()).or_insert_with(|| value.into());
+    }
+    if let Some(dir) = vars.get_mut("LARP_CACHE_DIR") {
+        *dir = Path::new(dir.as_str()).join("beer-rr").to_string_lossy().into_owned();
+    }
+}
+
 /// Build the minimal process bootstrap + explicit `[overrides]` environment for v0.7.0 `lmb.toml`
 /// launches.
 ///

@@ -5,7 +5,7 @@ use std::{env, fs, path::PathBuf, process::Command};
 
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <assemblyIdentity version="2.0.0.0" processorArchitecture="amd64" name="Huatweni.Launcher.Setup" type="win32"/>
+  <assemblyIdentity version="2.1.1.0" processorArchitecture="amd64" name="Huatweni.Launcher.Setup" type="win32"/>
   <description>Huatweni's Launcher Setup</description>
   <dependency><dependentAssembly>
     <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>

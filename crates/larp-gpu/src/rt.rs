@@ -4974,6 +4974,67 @@ fn traversal_flags_with(
     (flags & !FAST_BUILD) | FAST_TRACE
 }
 
+/// Below this budget the automatic mode asks the driver to build bottom levels small.
+const MINIMIZE_BELOW: u64 = 9 << 30;
+
+/// `LARP_RT_MINIMIZE`: `1`/`on`/`true` forces the hint, `0`/`off`/`false` never adds it,
+/// anything else adds it when the card budget is known and under 9 GiB (a backport of
+/// Vertex v3.2.0).
+fn minimize_choice(env: Option<&str>, budget: u64) -> bool {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true") => true,
+        Some("0" | "off" | "false") => false,
+        _ => budget != 0 && budget < MINIMIZE_BELOW,
+    }
+}
+
+/// Bottom levels only; flags the title asked for are kept.
+fn minimize_flags(top: bool, flags: u32, minimize: bool) -> u32 {
+    const MINIMIZE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY.0 as u32;
+    if !top && minimize { flags | MINIMIZE } else { flags }
+}
+
+/// Decided at the first bottom level and kept: a size query, its build and later refits
+/// must use the same flags.
+fn minimize_blas() -> bool {
+    static MINIMIZE: OnceLock<bool> = OnceLock::new();
+    *MINIMIZE.get_or_init(|| {
+        let env = std::env::var("LARP_RT_MINIMIZE").ok();
+        let budget = crate::cardmem::figures_readonly(false).map_or(0, |f| f.budget);
+        let on = minimize_choice(env.as_deref(), budget);
+        tracing::info!(on, budget_mib = budget >> 20, "ray tracing: BLAS memory minimization");
+        on
+    })
+}
+
+#[cfg(test)]
+mod minimize_tests {
+    use super::{MINIMIZE_BELOW, minimize_choice, minimize_flags};
+
+    #[test]
+    fn overrides_beat_the_budget_and_automatic_needs_a_known_small_budget() {
+        for on in ["1", "on", " TRUE "] {
+            assert!(minimize_choice(Some(on), 0));
+            assert!(minimize_choice(Some(on), 24 << 30));
+        }
+        for off in ["0", "off", "False"] {
+            assert!(!minimize_choice(Some(off), 1 << 30));
+        }
+        for auto in [None, Some(""), Some("auto")] {
+            assert!(!minimize_choice(auto, 0));
+            assert!(minimize_choice(auto, MINIMIZE_BELOW - 1));
+            assert!(!minimize_choice(auto, MINIMIZE_BELOW));
+        }
+    }
+
+    #[test]
+    fn only_bottom_levels_gain_the_hint_and_keep_their_flags() {
+        assert_eq!(minimize_flags(false, 0x3, true), 0x13);
+        assert_eq!(minimize_flags(false, 0x13, false), 0x13);
+        assert_eq!(minimize_flags(true, 0x8, true), 0x8);
+    }
+}
+
 fn prefer_static_trace() -> bool {
     static PREFER_STATIC: OnceLock<bool> = OnceLock::new();
     *PREFER_STATIC.get_or_init(|| {
@@ -5003,6 +5064,7 @@ fn traversal_flags(top: bool, flags: u32) -> u32 {
     let prefer_static = prefer_static_trace();
     let allow_data_access = !top && crate::shader_replace::triangle_positions();
     let selected = traversal_flags_with(top, flags, fast_build_tlas(), prefer_static, allow_data_access);
+    let selected = minimize_flags(top, selected, !top && minimize_blas());
     if !top && allow_data_access {
         static FIRST_DATA_ACCESS: std::sync::Once = std::sync::Once::new();
         FIRST_DATA_ACCESS.call_once(|| {

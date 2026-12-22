@@ -59,7 +59,6 @@ fn pixel(a: &AppState, x: f32, y: f32) -> [u8; 4] {
     [img.rgba[i], img.rgba[i + 1], img.rgba[i + 2], img.rgba[i + 3]]
 }
 
-/// A main tab is active when its slanted highlight (the theme's text colour) fills it.
 /// Open a SETTINGS sub tab the way a user does: SETTINGS first, then the sub tab.
 fn settings_tab(a: &mut AppState, sub: u32) -> Result<Action> {
     if a.page.tab() != Some(1) {
@@ -69,11 +68,12 @@ fn settings_tab(a: &mut AppState, sub: u32) -> Result<Action> {
     click(a, SUB_NAV + sub)
 }
 
+/// A main tab is active when its slanted highlight (the theme's text colour) fills it.
 fn tab_active(a: &AppState, i: usize) -> bool {
     let Some(r) = a.hits.iter().find(|h| h.node == NAV + i as u32).map(|h| h.rect) else {
         return false;
     };
-    let [red, green, blue, _] = pixel(a, r.x + r.w * 0.12, r.y + r.h * 0.5);
+    let [red, green, blue, _] = pixel(a, r.x + r.w * 0.12, r.y + r.h * 0.12);
     let fill = Rgba::hex(larp_settings::theme::palette(&a.cfg.ui.ui_theme).text);
     red.abs_diff(fill.r) <= 6 && green.abs_diff(fill.g) <= 6 && blue.abs_diff(fill.b) <= 6
 }
@@ -182,14 +182,23 @@ fn write_logs(root: &Path, name: &str, body: &str) -> Result<()> {
 }
 
 #[test]
-fn four_main_tabs_with_settings_highlight_on_every_sub_view() -> Result<()> {
+fn five_main_tabs_with_settings_highlight_on_every_sub_view() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
-    assert_eq!(MAIN_TABS.len(), 4);
-    for i in 0..4 {
+    assert_eq!(MAIN_TABS, ["HOME", "SETTINGS", "MODS", "SAVES", "SYSTEM"]);
+    for i in 0..5 {
         assert!(!parts(&a, NAV + i).is_empty(), "tab {i} missing");
     }
-    assert!(parts(&a, NAV + 4).is_empty());
+    assert!(parts(&a, NAV + 5).is_empty());
+    // The main tabs stack down the left side, the sub tabs run along the top.
+    let place = |a: &AppState, id| a.hits.iter().find(|h| h.node == id).map(|h| h.rect).unwrap();
+    for i in 1..5 {
+        assert_eq!(place(&a, NAV + i).x, place(&a, NAV).x);
+        assert!(place(&a, NAV + i).y >= place(&a, NAV + i - 1).bottom());
+    }
+    // PLAY and its menu button touch but never overlap.
+    let (play, caret) = (place(&a, PLAY), place(&a, PLAY_CARET));
+    assert!((caret.x - play.right()).abs() <= 1. && caret.y == play.y && caret.h == play.h);
     assert!(tab_active(&a, 0) && !tab_active(&a, 1));
     click(&mut a, NAV + 1)?;
     frame(&mut a)?;
@@ -202,8 +211,6 @@ fn four_main_tabs_with_settings_highlight_on_every_sub_view() -> Result<()> {
     for (id, page) in [
         (SUB_NAV + 5, Page::Tools),
         (SHADERS, Page::Shader),
-        (BACK, Page::Tools),
-        (SAVES, Page::Saves),
         (BACK, Page::Tools),
         (HISTORY, Page::Snapshots),
         (BACK, Page::Tools),
@@ -1674,5 +1681,56 @@ fn the_performance_page_reads_the_last_session_and_saves_a_report() -> Result<()
     // Opening the page again doesn't add the same session twice.
     a.perf_load();
     assert_eq!(larp_launcher::perf::history(&logs).len(), 2);
+    Ok(())
+}
+
+#[test]
+fn saves_tab_lists_backs_up_and_restores() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    click(&mut a, NAV + 3)?;
+    assert_eq!(a.page, Page::Saves);
+    a.backups = vec![d.path().join("backup-one"), d.path().join("backup-two")];
+    frame(&mut a)?;
+    for id in [SAVE_PICK, SAVE_BACKUP, BACKUP, BACKUP + 1] {
+        assert!(!parts(&a, id).is_empty(), "{id} missing on SAVES");
+    }
+    assert_eq!(click(&mut a, SAVE_PICK)?, Action::PickSave);
+    // No Back button: it is a main tab of its own now.
+    assert!(parts(&a, BACK).is_empty());
+    a.input(Input::Key(27))?;
+    assert_eq!(a.page, Page::Home);
+    Ok(())
+}
+
+#[test]
+fn test_releases_are_hidden_until_test_builds_is_on() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let entry = |version: &str| update_feed::FeedEntry {
+        version: version.into(),
+        url: String::new(),
+        sha256: String::new(),
+        notes: String::new(),
+    };
+    a.releases = Some(vec![(entry("9.9.9-TEST1"), true), (entry("1.6.3"), false), (entry("2.0.0"), false)]);
+    let mut heights = Vec::new();
+    for (test_builds, rows) in [(false, 2), (true, 3), (false, 2)] {
+        a.save_now("Test builds", |c| {
+            c.ui.test_builds = test_builds;
+            Ok(())
+        })?;
+        a.goto(Page::Home);
+        a.menu = Some(DOWNGRADE);
+        frame(&mut a)?;
+        for i in 0..3 {
+            assert_eq!(!parts(&a, DOWNGRADE + i).is_empty(), i < rows, "row {i}, test builds {test_builds}");
+        }
+        a.menu = None;
+        a.goto(Page::Changelog);
+        frame(&mut a)?;
+        heights.push(a.scroll_max);
+    }
+    assert!(heights[1] > heights[0] && heights[0] == heights[2]);
     Ok(())
 }

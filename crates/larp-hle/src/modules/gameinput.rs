@@ -41,6 +41,8 @@ mod sdl;
 mod stats;
 mod touchpad;
 mod pad_camera;
+#[cfg(windows)]
+mod warmup_mouse;
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
@@ -1002,6 +1004,65 @@ struct Slot {
     pressure: mouse::PadPressure,
 }
 
+fn warmup_blocks_input() -> bool {
+    larp_gpu::pipeline::holding_input() || larp_gpu::overlay::ingame::boot_compile_active()
+}
+
+// Mask only controls that were held through the last boot poll. Releasing a
+// button rearms it independently so a held modifier cannot block other keys.
+#[derive(Default)]
+struct WarmupInput {
+    keys: Vec<u8>,
+    pads: [u32; PADS],
+    triggers: [[bool; 2]; PADS],
+}
+
+impl WarmupInput {
+    fn filter(&mut self, warming: bool, pads: &mut [Option<PadState>; PADS], keys: &mut Vec<KeyState>) {
+        if warming {
+            self.keys.clear();
+            self.keys.extend(keys.iter().map(|k| k.virtual_key));
+        } else if !self.keys.is_empty() {
+            self.keys.retain(|vk| keys.iter().any(|k| k.virtual_key == *vk));
+            keys.retain(|k| !self.keys.contains(&k.virtual_key));
+        }
+        for (i, pad) in pads.iter_mut().enumerate() {
+            let Some(pad) = pad else {
+                self.pads[i] = 0;
+                self.triggers[i] = [false; 2];
+                continue;
+            };
+            self.pads[i] = if warming { pad.buttons } else { self.pads[i] & pad.buttons };
+            pad.buttons &= !self.pads[i];
+            for (held, value) in self.triggers[i].iter_mut().zip([&mut pad.left_trigger, &mut pad.right_trigger]) {
+                *held = (warming || *held) && *value > 0.1;
+                if *held {
+                    *value = 0.0;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn warmup_needs_fresh_accept_after_release_and_restart() {
+    let mut gate = WarmupInput::default();
+    for warming in [true, false, false, true, false] {
+        let mut keys = vec![KeyState { virtual_key: 13, ..Default::default() }];
+        let mut pads = [None; PADS];
+        pads[0] = Some(PadState { buttons: A, right_trigger: 1.0, ..Default::default() });
+        gate.filter(warming, &mut pads, &mut keys);
+        assert_eq!(pads[0], Some(PadState::default()));
+        assert!(warming || keys.is_empty());
+    }
+    gate.filter(false, &mut [None; PADS], &mut Vec::new());
+    let mut pads = [Some(PadState { buttons: A, ..Default::default() }); PADS];
+    let mut keys = vec![KeyState { virtual_key: 13, ..Default::default() }];
+    gate.filter(false, &mut pads, &mut keys);
+    assert_eq!(pads[0].unwrap().buttons, A);
+    assert_eq!(keys.len(), 1);
+}
+
 struct State {
     mapped: bool,
     taps: [taps::Taps; FALLBACK + 1],
@@ -1013,6 +1074,7 @@ struct State {
     running: Vec<(u64, ThreadId)>,
     /// Virtual key codes held on the previous poll (for fresh-press edge detection, #66).
     prev_vks: Vec<u8>,
+    warmup: WarmupInput,
 }
 
 pub struct Hub {
@@ -1067,7 +1129,8 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
-            prev_vks: Vec::new(),
+                prev_vks: Vec::new(),
+                warmup: WarmupInput::default(),
             }),
             returned: Condvar::new(),
         }));
@@ -1172,7 +1235,11 @@ impl Hub {
         let keys = hdr_shot_key(keys);
         let mut keys = bug_bundle_key(keys);
         let raw_pads = pads;
-        let blocked = overlay_input(&mut pads, &mut keys) || larp_gpu::pipeline::holding_input();
+        let warming = warmup_blocks_input();
+        let blocked = overlay_input(&mut pads, &mut keys) || warming;
+        if warming {
+            mouse::clear_latched_state();
+        }
         if touch_enabled {
             let touch = touchpad::contact(connections, fingers);
             if let Some(touch) = touch {
@@ -1205,7 +1272,9 @@ impl Hub {
         let menu_enter = isolated && larp_gpu::menu_accept_window() && host_menu_enter_pressed();
         let truekeys = !isolated && mouse::truekeys_active();
         let mnk_disabled = mouse::live_disabled_by_user();
-        let events = self.state().poll_with_mode(
+        let mut state = self.state();
+        state.warmup.filter(warming, &mut pads, &mut keys);
+        let events = state.poll_with_mode(
             &self.devices,
             pads,
             keys,
@@ -1215,6 +1284,7 @@ impl Hub {
             mnk_disabled,
             truekeys,
         );
+        drop(state);
         stats::polled();
         self.deliver(events);
     }
@@ -2698,6 +2768,7 @@ mod bench_lock_tests {
             pending: Vec::new(),
             running: Vec::new(),
             prev_vks: Vec::new(),
+            warmup: WarmupInput::default(),
         };
         let held_pad = PadState {
             buttons: A | RIGHT_SHOULDER,
@@ -2769,6 +2840,7 @@ mod bench_lock_tests {
             pending: Vec::new(),
             running: Vec::new(),
             prev_vks: Vec::new(),
+            warmup: WarmupInput::default(),
         };
         let _ = menu_state.poll_with_controls(
             &devices,
@@ -2803,6 +2875,7 @@ mod bench_lock_tests {
             pending: Vec::new(),
             running: Vec::new(),
             prev_vks: Vec::new(),
+            warmup: WarmupInput::default(),
         };
         let w_key = KeyState {
             scan_code: 0x11,
@@ -2930,6 +3003,7 @@ mod bench_lock_tests {
             pending: Vec::new(),
             running: Vec::new(),
             prev_vks: Vec::new(),
+            warmup: WarmupInput::default(),
         };
         let mk_key = |vk: u8| KeyState {
             scan_code: 0,
@@ -3026,6 +3100,7 @@ mod bench_lock_tests {
             pending: Vec::new(),
             running: Vec::new(),
             prev_vks: Vec::new(),
+            warmup: WarmupInput::default(),
         };
         let stick = PadState { left_x: 0.6, ..PadState::default() };
         let poll = |state: &mut State, blocked: bool, isolated: bool| -> (PadState, Vec<KeyState>) {
@@ -3165,6 +3240,7 @@ mod bench_lock_tests {
             pending: Vec::new(),
             running: Vec::new(),
             prev_vks: Vec::new(),
+            warmup: WarmupInput::default(),
         };
         let _ = stock.poll_with_mode(&devices, [None; PADS], held.clone(), false, false, false, false, false);
         assert_eq!(
@@ -3183,6 +3259,7 @@ mod bench_lock_tests {
             pending: Vec::new(),
             running: Vec::new(),
             prev_vks: Vec::new(),
+            warmup: WarmupInput::default(),
         };
         let _ = tk_on.poll_with_mode(&devices, [None; PADS], held.clone(), false, false, false, false, true);
         assert_eq!(
@@ -3201,6 +3278,7 @@ mod bench_lock_tests {
             pending: Vec::new(),
             running: Vec::new(),
             prev_vks: Vec::new(),
+            warmup: WarmupInput::default(),
         };
         let _ = tk_off.poll_with_mode(&devices, [None; PADS], held.clone(), false, false, false, true, true);
         assert_eq!(

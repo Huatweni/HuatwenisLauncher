@@ -10,9 +10,15 @@ use shared::Palette;
 use std::sync::LazyLock;
 
 pub(super) fn current() -> &'static Palette {
-    static ACTIVE: LazyLock<&Palette> =
-        LazyLock::new(|| shared::palette(&std::env::var("LARP_UI_THEME").unwrap_or_default()));
-    *ACTIVE
+    static ACTIVE: LazyLock<Palette> = LazyLock::new(|| {
+        let id = std::env::var("LARP_UI_THEME").unwrap_or_default();
+        let base = shared::palette(&id);
+        std::env::var("LARP_UI_PALETTE").ok()
+            .and_then(|text| shared::parse_theme_file(&text, base).ok())
+            .filter(|p| p.id.eq_ignore_ascii_case(&id))
+            .unwrap_or(*base)
+    });
+    &ACTIVE
 }
 
 pub(super) fn map(color: Rgba, p: &Palette, boot: bool) -> Rgba {

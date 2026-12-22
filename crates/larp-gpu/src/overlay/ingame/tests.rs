@@ -794,8 +794,8 @@ fn the_overlay_draws_prewarm_only_when_it_can_and_falls_back_after_repeated_miss
 }
 
 fn changed_outside_boot_band(rig: &Rig, shown: &Image) -> usize {
-    // Huatweni 1.6: the boot screen sits in the top quarter.
-    let (top, bottom) = (0, HEIGHT as usize * 25 / 100);
+    // The title, cats, bar and percentage occupy the center band.
+    let (top, bottom) = (HEIGHT as usize * 35 / 100, HEIGHT as usize * 60 / 100);
     shown
         .rgba
         .chunks_exact(4)
@@ -864,7 +864,7 @@ fn a_second_boot_prewarm_after_the_hold_draws_the_boot_screen_with_the_hud_off_a
     assert!(drew, "the boot screen was not recorded");
     assert!(WANTED.load(std::sync::atomic::Ordering::Acquire), "the prewarm screen keeps the overlay awake");
     assert!(rig.changed(&shown) > 1000, "the boot screen changed {} pixels", rig.changed(&shown));
-    assert_eq!(changed_outside_boot_band(&rig, &shown), 0, "the boot screen stays in its band at the top");
+    assert_eq!(changed_outside_boot_band(&rig, &shown), 0, "the boot screen stays centered");
     assert!(prewarm_presented() >= 1);
     let progress = std::fs::read_to_string(&file).expect("progress file");
     assert!(progress.contains("\"phase\":\"prewarm\"") && progress.contains("\"done\":12550"), "{progress}");
@@ -878,9 +878,16 @@ fn a_second_boot_prewarm_after_the_hold_draws_the_boot_screen_with_the_hud_off_a
         std::thread::sleep(Duration::from_millis(16));
     }
 
+    assert!(!super::completed_boot_frame(of));
+    report_prewarm(PrewarmReport::active(of, of, false, PrewarmLook::Boot));
+    assert!(!super::completed_boot_frame(of), "a report alone cannot start the timer");
+    let (drew, _) = present_faded_in(&mut rig);
+    assert!(drew && super::completed_boot_frame(of));
+    assert!(super::boot_compile_active());
     note_screen(GamePauseState::Playing);
     assert_eq!(crate::pipeline::make::prewarm_look(false, waiting, of, on_loading_screen(), false), None);
     end_prewarm();
+    assert!(!super::boot_compile_active() && !super::completed_boot_frame(of));
     let faded = present_until_idle(&mut rig);
     assert!(faded >= 1, "the boot screen vanished without a fade");
     assert!(!WANTED.load(std::sync::atomic::Ordering::Acquire), "the overlay sleeps once the fade is over");

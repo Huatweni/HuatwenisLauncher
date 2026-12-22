@@ -86,8 +86,7 @@ fn assert_lit_bar(px: &[(u32, u32)], name: &str) {
         x0 as f32 >= bar.x - LIGHT_REACH && x1 as f32 <= bar.right() + LIGHT_REACH,
         "{name}: drawn {x0}..{x1}, past the light's reach"
     );
-    // Huatweni 1.6: the boot screen sits in the top quarter.
-    assert!(y1 <= H * 25 / 100, "{name}: drawn rows {y0}..{y1}");
+    assert!(y0 > H * 35 / 100 && y1 < H * 60 / 100, "{name}: drawn rows {y0}..{y1}");
     // The heading is centred: the rows above the bar's light hold only it.
     let top: Vec<(u32, u32)> = px.iter().copied().filter(|&(_, y)| (y as f32) < bar.y - LIGHT_REACH * 0.55 - 2.0).collect();
     if !top.is_empty() {
@@ -101,16 +100,19 @@ fn assert_centered(px: &[(u32, u32)], name: &str) {
     let (x0, y0, x1, y1) = bounds(px);
     let mid_x = (x0 + x1) as i64 / 2 - W as i64 / 2;
     assert!(mid_x.abs() <= 2, "{name}: drawn {x0}..{x1}, off center by {mid_x}");
-    // Huatweni 1.6: the boot screen sits in the top quarter.
-    assert!(y1 <= H * 25 / 100, "{name}: drawn rows {y0}..{y1}");
+    assert!(y0 > H * 35 / 100 && y1 < H * 60 / 100, "{name}: drawn rows {y0}..{y1}");
     assert!(x1 - x0 <= 600, "{name}: {} px wide", x1 - x0);
 }
 
 #[test]
-fn the_boot_screen_sits_at_the_top_of_the_slate_boot_backdrop() {
+fn the_boot_screen_is_centered_on_the_slate_boot_backdrop() {
     let backdrop = solid(BOOT_SLATE);
     let bar = boot_bar(W as f32, H as f32);
     for (name, report) in [
+        ("walk_0.png", PrewarmReport::active(0, 100, false, PrewarmLook::Boot)),
+        ("walk_48.png", PrewarmReport::active(48, 100, false, PrewarmLook::Boot)),
+        ("walk_99.png", PrewarmReport::active(99, 100, false, PrewarmLook::Boot)),
+        ("sit_100.png", PrewarmReport::active(100, 100, false, PrewarmLook::Boot)),
         ("01_boot_compiling_97pct_1080p.png", PrewarmReport::active(58_565, 60_620, false, PrewarmLook::Boot)),
         ("02_boot_loading_42pct_1080p.png", PrewarmReport::active(25_460, 60_620, true, PrewarmLook::Boot)),
     ] {

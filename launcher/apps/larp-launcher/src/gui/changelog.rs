@@ -7,6 +7,34 @@ pub(crate) const CHANGELOG: u32 = 1070;
 /// (version, date, changes), newest first. The first entry is this build's version.
 pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
     (
+        "2.1.1",
+        "22 Dec 2026",
+        &[
+            "A hotfix for 2.1.0.",
+            "A left click no longer starts the game while shaders are still compiling.",
+            "Controls: the page arrows no longer sit on top of Controller & options, and the sensitivity − and + buttons show their signs.",
+            "SYSTEM: each hardware target shows what your PC has.",
+            "TEST versions are only listed when Test builds is on.",
+            "MODS: the VISE mod menu is now optional and off on new installs. If you already have it, your choice is kept.",
+        ],
+    ),
+    (
+        "2.1.0",
+        "22 Dec 2026",
+        &[
+            "The main tabs moved to the left side, with the sub tabs along the top.",
+            "The save manager has its own main tab: SAVES.",
+            "Everything is set in Montserrat, and the new logo replaces the old mark and icon.",
+            "PLAY and its menu button are one matching pair with a clear split.",
+            "Buttons are drawn as one clean shape, without the stray line at a corner.",
+            "Opening titles: no glowing line behind the name, a glare that runs over the letters only, and START glows when you point at it.",
+            "The F10 menu and the fps HUD use the launcher's font, logo and your chosen theme.",
+            "The mod menu loads again next to VISE and follows your theme.",
+            "SETTINGS: Beer RR (crisp reflections), an experimental switch for NVIDIA RTX cards. It shows up when its engine is installed.",
+            "Shader compiling screen: two cats walk to 100% and touch noses. The full bar stays for 2 seconds, and a click no longer skips it.",
+        ],
+    ),
+    (
         "2.0.0",
         "22 Dec 2026",
         &[
@@ -260,6 +288,24 @@ pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
 /// This build's version, as the sidebar and the changelog show it.
 pub(crate) const VERSION: &str = CHANGES[0].0;
 
+/// The versions the changelog lists: TEST ones only with Test builds on.
+fn listed(test_builds: bool) -> Vec<&'static (&'static str, &'static str, &'static [&'static str])> {
+    CHANGES
+        .iter()
+        .filter(|(version, ..)| test_builds || !version.contains("-TEST"))
+        .collect()
+}
+
+#[test]
+fn test_versions_need_test_builds() {
+    assert_eq!(listed(true).len(), CHANGES.len());
+    let stable = listed(false);
+    assert!(stable.len() < CHANGES.len());
+    assert!(stable.iter().all(|c| !c.0.contains("TEST")));
+    assert_eq!(stable[0].0, VERSION);
+    assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
+}
+
 impl AppState {
     pub(crate) fn changelog(&mut self, p: &mut Painter, x: f32, y: f32) {
         let body = TypeToken {
@@ -279,7 +325,8 @@ impl AppState {
         // Two columns, newest top left; each row as tall as its taller card.
         let (gap, first) = (14., y + 110.);
         let w = (1184. - gap) / 2.;
-        let heights: Vec<f32> = CHANGES
+        let changes = listed(self.cfg.ui.test_builds);
+        let heights: Vec<f32> = changes
             .iter()
             .map(|(_, _, items)| {
                 102. + items.iter().map(|it| p.wrapped_height(it, w - 58., body) + 10.).sum::<f32>()
@@ -292,7 +339,7 @@ impl AppState {
         self.scroll_max = (first + total - bottom).max(0.);
         self.scroll = self.scroll.clamp(0., self.scroll_max);
         p.push_clip(Rect::new(x, first - 4., 1300., bottom - first + 4.));
-        for (i, (version, date, items)) in CHANGES.iter().enumerate() {
+        for (i, (version, date, items)) in changes.iter().copied().enumerate() {
             let cx = x + 48. + (i % 2) as f32 * (w + gap);
             let top = first - self.scroll + row_h[..i / 2].iter().map(|h| h + gap).sum::<f32>();
             let latest = i == 0;

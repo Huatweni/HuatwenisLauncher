@@ -1,17 +1,21 @@
-# Huatweni's Launcher 2.0.0
+# Huatweni's Launcher 2.1.1
 
 Huatweni's Launcher combines **LMB (larp-more-better)** and **VODKA** in one Windows port. Pick a quality preset, check your system and launch from one window. The installer includes the launcher, engines and runtime support files. Bring your own legally obtained Xbox Series GDK game files.
 
-[Download the Windows installer](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v2.0.0) | [Release history](https://github.com/Huatweni/HuatwenisLauncher/releases) | [Credits](CREDITS.md)
+[Download the Windows installer](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v2.1.1) | [Release history](https://github.com/Huatweni/HuatwenisLauncher/releases) | [Credits](CREDITS.md)
+
+## Updating from 2.1.0
+
+This hotfix uses version **2.1.1** so the 2.1.0 launcher can detect it. Close the game, open the version menu at the bottom left and choose **Check for updates**. If your update feed is disabled, run the installer over your existing folder. Back up your settings and mods first.
 
 ## Install and play
 
-1. On 64-bit Windows with a DirectX 12 GPU, download **Huatweni-Launcher-Setup-2.0.0.exe** and **SHA256SUMS**. Run the command below in PowerShell in your download folder. Check that the hash matches the installer entry before opening it.
+1. On 64-bit Windows with a DirectX 12 GPU, download **Huatweni-Launcher-Setup-2.1.1.exe** and **SHA256SUMS**. Run the command below in PowerShell in your download folder. Check that the hash matches the installer entry before opening it.
 2. Run setup. Choose a writable folder separate from your game files. If setup misses your game, browse to the folder containing `MicrosoftGame.config`.
-3. Open **Huatweni's Launcher** and click **Play**. To compile shaders first, use the arrow beside Play. A running cat marks progress on the centered bar. The first run can take longer while caches fill.
+3. Open **Huatweni's Launcher** and click **Play**. To compile shaders first, use the arrow beside Play. Two cats mark progress on the centered bar. The first run can take longer while caches fill.
 
 ~~~powershell
-Get-FileHash .\Huatweni-Launcher-Setup-2.0.0.exe -Algorithm SHA256
+Get-FileHash .\Huatweni-Launcher-Setup-2.1.1.exe -Algorithm SHA256
 ~~~
 
 For an upgrade, close the game and launcher, back up your installation and select the existing launcher folder in setup. Setup keeps your configuration and creates a backup under **settings-backup**. Click the version at the bottom left for updates, release notes and older versions. Keep your backup if you plan to downgrade.
@@ -45,7 +49,7 @@ Check **System > Runtimes** and **Overview**, then restart the game after changi
 
 ## Mods
 
-**Catalog** offers VISE and two Luau scripts, No Filter and Sorry Officer. Install VISE first. Install only software you trust. Mods run with your account's permissions when you play.
+**Catalog** offers VISE and two Luau scripts, No Filter and Sorry Officer. Install VISE first. The separate VISE menu is optional and defaults to off for new installations. Install only software you trust. Mods run with your account's permissions when you play.
 
 Downloads use HTTPS and a pinned SHA-256 digest. The launcher stages each file in quarantine and checks it before installation. This verifies the release bytes. It cannot guarantee that third-party code is safe or compatible with your build.
 

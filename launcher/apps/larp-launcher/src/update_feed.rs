@@ -503,6 +503,17 @@ mod tests {
     }
 
     #[test]
+    fn stable_hotfix_requires_a_higher_patch_and_stops_after_upgrade() {
+        let review = feed(Some("2.1.0"), None);
+        assert!(choose(&review, Channel::Stable, "2.1.0").is_none());
+        let hotfix = feed(Some("2.1.1"), None);
+        for current in ["2.0.0", "2.1.0"] {
+            assert_eq!(choose(&hotfix, Channel::Stable, current).unwrap().version, "2.1.1");
+        }
+        assert!(choose(&hotfix, Channel::Stable, "2.1.1").is_none());
+    }
+
+    #[test]
     fn stable_channel_ignores_test() {
         let f = feed(Some("1.6.3"), Some("1.6.5-TEST6"));
         assert!(choose(&f, Channel::Stable, "1.6.3").is_none());

@@ -16,6 +16,7 @@ pub(crate) struct ModsState {
     progress: Arc<AtomicU8>,
     active: usize,
     states: Vec<State>,
+    vise_menu: bool,
     files: Vec<String>,
     page: usize,
     confirm: Option<usize>,
@@ -26,6 +27,7 @@ impl ModsState {
     }
     fn refresh(&mut self, root: &Path) {
         self.states = CATALOG.iter().map(|m| catalog::state(root, m)).collect();
+        self.vise_menu = catalog::vise_menu_present(root);
         self.files = catalog::local(root);
         self.page = 0;
         self.confirm = None;
@@ -100,7 +102,20 @@ impl AppState {
                 continue;
             };
             self.text(p, item.name, x + 24.0, y + 43.0, Size::H, Ink::Main);
-            self.text(p, item.detail, x + 24.0, y + 74.0, Size::Body, Ink::Dim);
+            if i == 0 && !active && matches!(self.mods.states[i], State::Enabled | State::Disabled)
+            {
+                self.text(
+                    p,
+                    "VISE menu  (F4)",
+                    x + 24.0,
+                    y + 78.0,
+                    Size::Body,
+                    Ink::Dim,
+                );
+                self.switch(p, BASE + 3, x + 202.0, y + 59.0, self.mods.vise_menu);
+            } else {
+                self.text(p, item.detail, x + 24.0, y + 74.0, Size::Body, Ink::Dim);
+            }
             let id = BASE + 4 * i as u32;
             let action = Rect::new(right - 174.0, y + 32.0, 150.0, 42.0);
             if active {
@@ -219,6 +234,7 @@ impl AppState {
                     return Ok(Action::None);
                 };
                 let op = match (id - BASE) % 4 {
+                    3 if i == 0 => Change::ViseMenu(!self.mods.vise_menu),
                     0 => Change::Install,
                     1 if state == State::Enabled => Change::Disable,
                     1 => Change::Enable,
@@ -246,6 +262,8 @@ impl AppState {
                             Change::Enable => "enabled",
                             Change::Disable => "disabled",
                             Change::Remove => "removed",
+                            Change::ViseMenu(true) => "menu enabled",
+                            Change::ViseMenu(false) => "menu disabled",
                         }
                     ))
                 }));
@@ -304,5 +322,14 @@ fn catalog_and_local_pages_render() -> Result<()> {
     smoke::frame(&mut app)?;
     ensure!(app.hits.iter().any(|h| h.node == PREV));
     ensure!(!app.hits.iter().any(|h| h.node == NEXT));
+    app.sub = 0;
+    app.mods.states[0] = State::Enabled;
+    for enabled in [false, true] {
+        app.mods.vise_menu = enabled;
+        smoke::frame(&mut app)?;
+        for control in [BASE + 1, BASE + 2, BASE + 3] {
+            ensure!(app.hits.iter().any(|h| h.node == control));
+        }
+    }
     Ok(())
 }

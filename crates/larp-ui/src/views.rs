@@ -2,6 +2,7 @@ use bytemuck::Zeroable;
 
 use crate::blur::{DESIGN_HEIGHT, DESIGN_WIDTH, ui_scale};
 use crate::hits::Part;
+use crate::logo::Mask;
 use crate::motion::Spring;
 use crate::primitives::{
     FramePacket, Kind, OutputSpec, PacketError, QuadInstance, Rect, SLOT_CORNER, SLOT_MIDDLE,
@@ -324,6 +325,129 @@ impl<'a> Painter<'a> {
         );
         quad.stroke = width * self.s;
         self.push(quad);
+    }
+
+    fn mask(&mut self, mask: Mask, x: f32, y: f32, color: Rgba) {
+        let (w, h) = mask.size();
+        if let Some(uv) = self.text.mask(mask) {
+            let mut quad = q(Kind::Glyph, [x, y, x + w as f32, y + h as f32], color);
+            quad.uv = uv;
+            self.push(quad);
+        }
+    }
+
+    /// The launcher's logo, fitted into `r` and centred.
+    pub fn logo(&mut self, r: Rect, alpha: f32) {
+        let aspect = crate::logo::logo_aspect();
+        let w = r.w.min(r.h * aspect);
+        let h = w / aspect;
+        let b = self.px(Rect::new(r.x + (r.w - w) * 0.5, r.y + (r.h - h) * 0.5, w, h));
+        let (w, h) = (b.w.max(1.) as u32, b.h.max(1.) as u32);
+        for (i, c) in crate::logo::LAYERS.iter().enumerate() {
+            // Fading each layer alone would let the lower ones shine through, so it only
+            // approximates a fade; it is exact at 1.
+            self.mask(Mask::Logo { layer: i as u8, w, h }, b.x, b.y, c.alpha(alpha));
+        }
+    }
+
+    /// How far a slanted edge of a `r.h` tall button leans, in whole pixels.
+    fn lean(&self, b: Rect, lean: f32) -> u32 {
+        ((lean * self.s).round().max(0.) as u32).min((b.w * 0.5) as u32)
+    }
+
+    /// A solid "/" parallelogram inside `r`, its edges leaning by `lean`.
+    pub fn slant(&mut self, r: Rect, lean: f32, color: Rgba) {
+        self.slant_shaded(r, lean, color, color);
+    }
+
+    /// A parallelogram shaded from `top` to `bottom`.
+    pub fn slant_shaded(&mut self, r: Rect, lean: f32, top: Rgba, bottom: Rgba) {
+        let b = self.px(r);
+        if b.w < 1. || b.h < 1. {
+            return;
+        }
+        let (w, h) = (b.w as u32, b.h as u32);
+        let k = self.lean(b, lean);
+        let Some(uv) = self.text.mask(Mask::Slant { w, h, k }) else {
+            return;
+        };
+        let step = if top == bottom { h } else { ((2. * self.s).round() as u32).max(2) };
+        let mut y = 0;
+        while y < h {
+            let n = step.min(h - y);
+            let t = (y as f32 + n as f32 * 0.5) / h as f32;
+            let color = if top == bottom { top } else { top.mix_srgb(bottom, t) };
+            let y0 = b.y + y as f32;
+            let mut quad = q(Kind::Glyph, [b.x, y0, b.right(), y0 + n as f32], color);
+            quad.uv = [uv[0], uv[1] + y as u16, uv[2], uv[1] + (y + n) as u16];
+            self.push(quad);
+            y += n;
+        }
+    }
+
+    /// The outline of a parallelogram, `stroke` thick, inside `r`.
+    pub fn slant_frame(&mut self, r: Rect, lean: f32, stroke: f32, color: Rgba) {
+        let b = self.px(r);
+        let t = ((stroke * self.s).max(1.) * 4.).round() as u32;
+        let k = self.lean(b, lean);
+        self.mask(Mask::Frame { w: b.w.max(1.) as u32, h: b.h.max(1.) as u32, k, t }, b.x, b.y, color);
+    }
+
+    /// A soft glow reaching `reach` out of a parallelogram. Draw it before the shape.
+    pub fn slant_glow(&mut self, r: Rect, lean: f32, reach: f32, color: Rgba) {
+        let b = self.px(r);
+        let k = self.lean(b, lean);
+        let pad = (reach * self.s).round().max(1.) as u32;
+        let mask = Mask::Glow { w: b.w.max(1.) as u32, h: b.h.max(1.) as u32, k, pad };
+        self.mask(mask, b.x - pad as f32, b.y - pad as f32, color);
+    }
+
+    /// A glare on text already drawn at the same place: a slanted band of light centred on `at`,
+    /// `half` wide to each side, that only touches the letters themselves.
+    #[expect(clippy::too_many_arguments)]
+    pub fn text_glare(
+        &mut self,
+        s: &str,
+        x: f32,
+        baseline: f32,
+        token: TypeToken,
+        at: f32,
+        half: f32,
+        color: Rgba,
+    ) {
+        let px = self.text_px(token);
+        let (ox, oy) = (self.tx(x).round(), self.ty(baseline).round());
+        let (at, half) = (self.tx(at), (half * self.s).max(1.));
+        let (cw, ch) = ((self.s * 1.5).round().max(1.), (self.s * 2.).round().max(2.));
+        let mut cells: Vec<QuadInstance> = Vec::new();
+        self.text.layout(s, weight(token, self.display), px, false, ox, oy, |g| {
+            let (w, h) = ((g.uv[2] - g.uv[0]) as f32, (g.uv[3] - g.uv[1]) as f32);
+            let mut y = 0.;
+            while y < h {
+                let n = ch.min(h - y);
+                // The band leans like the buttons do.
+                let mid = at + (oy - (g.y as f32 + y)) * 0.35;
+                let mut x = (((mid - half - g.x as f32) / cw).floor() * cw).max(0.);
+                while x < w && g.x as f32 + x < mid + half {
+                    let m = cw.min(w - x);
+                    let u = ((g.x as f32 + x + m * 0.5 - mid) / half).abs().min(1.);
+                    let t = (1. - u * u).powi(2);
+                    let c = color.with_alpha((color.a as f32 * t).round() as u8);
+                    if c.a > 2 {
+                        let (x0, y0) = (g.x as f32 + x, g.y as f32 + y);
+                        let mut quad = q(Kind::Glyph, [x0, y0, x0 + m, y0 + n], c);
+                        let (u0, v0) = (g.uv[0] + x as u16, g.uv[1] + y as u16);
+                        quad.uv = [u0, v0, u0 + m as u16, v0 + n as u16];
+                        cells.push(quad);
+                    }
+                    x += m;
+                }
+                y += n;
+            }
+        });
+        for quad in cells {
+            self.push(quad);
+        }
     }
 
     pub fn text_px(&self, token: TypeToken) -> f32 {

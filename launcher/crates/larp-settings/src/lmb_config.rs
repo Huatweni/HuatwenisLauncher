@@ -190,6 +190,8 @@ pub struct GraphicsConfig {
     pub tree_tessellation_enabled: bool,
     pub hair_tile_shadows: bool,
     pub rr_rt_blend: String,
+    /// Beer RR is wanted. See [`GraphicsConfig::beer_rr`] for when it can work.
+    pub rr_raw: bool,
     pub aniso_16: bool,
     pub weather_fix: bool,
     pub ui_half: String,
@@ -200,6 +202,28 @@ pub struct GraphicsConfig {
     pub stream_budget: u32,
     pub card_budget: u32,
     pub game: Map<String>,
+}
+
+impl GraphicsConfig {
+    /// Beer RR is wanted and every setting it needs is in place.
+    pub fn beer_rr(&self) -> bool {
+        self.rr_raw
+            && self.upscaler == "dlss-rr"
+            && self.rt_ultra != "off"
+            && self.rr_rt_blend == "off"
+    }
+
+    /// Turn Beer RR on together with the settings it needs, or off on its own.
+    pub fn set_beer_rr(&mut self, on: bool) {
+        self.rr_raw = on;
+        if on {
+            self.upscaler = "dlss-rr".into();
+            if self.rt_ultra == "off" {
+                self.rt_ultra = "crisp".into();
+            }
+            self.rr_rt_blend = "off".into();
+        }
+    }
 }
 
 impl Default for GraphicsConfig {
@@ -236,6 +260,7 @@ impl Default for GraphicsConfig {
             tree_tessellation_enabled: false,
             hair_tile_shadows: true,
             rr_rt_blend: "off".into(),
+            rr_raw: false,
             aniso_16: true,
             weather_fix: true,
             ui_half: "default".into(),
@@ -587,6 +612,7 @@ impl LmbConfig {
             copy.graphics.hair_tile_shadows,
         );
         write_str(&mut out, "rr_rt_blend", &copy.graphics.rr_rt_blend);
+        write_bool(&mut out, "rr_raw", copy.graphics.rr_raw);
         write_bool(&mut out, "aniso_16", copy.graphics.aniso_16);
         write_bool(&mut out, "weather_fix", copy.graphics.weather_fix);
         write_str(&mut out, "ui_half", &copy.graphics.ui_half);
@@ -980,6 +1006,7 @@ impl LmbConfig {
         self.graphics.rt_gi_ultra = false;
         self.graphics.rr_mode = "default".into();
         self.graphics.rr_rt_blend = "off".into();
+        self.graphics.rr_raw = false;
         self.graphics.hair_tile_shadows = true;
         self.graphics.aniso_16 = true;
         self.graphics.weather_fix = true;
@@ -1420,6 +1447,11 @@ impl LmbConfig {
                     }
                 }
                 "rr_rt_blend" => self.graphics.rr_rt_blend = as_string(&val).to_ascii_lowercase(),
+                "rr_raw" => {
+                    if let Some(b) = as_bool(&val) {
+                        self.graphics.rr_raw = b;
+                    }
+                }
                 "aniso_16" => {
                     if let Some(b) = as_bool(&val) {
                         self.graphics.aniso_16 = b;
@@ -2499,6 +2531,40 @@ future_ui_flag = \"keep\"\n";
         cfg.apply_profile("series-s").unwrap();
         assert!(!cfg.overrides.contains_key("LARP_FRAME_CAP"));
         assert!(!cfg.display.no_tearing);
+    }
+
+    #[test]
+    fn beer_rr_sets_what_it_needs_and_stops_when_that_changes() {
+        let mut cfg = LmbConfig::default();
+        assert!(!cfg.graphics.beer_rr());
+        cfg.graphics.upscaler = "fsr".into();
+        cfg.graphics.rr_rt_blend = "on".into();
+        cfg.graphics.set_beer_rr(true);
+        assert!(cfg.graphics.beer_rr());
+        assert_eq!(cfg.graphics.upscaler, "dlss-rr");
+        assert_eq!(cfg.graphics.rt_ultra, "crisp");
+        assert_eq!(LmbConfig::parse(&cfg.serialize()).unwrap(), cfg);
+
+        // A stronger ray tracing choice is kept.
+        cfg.graphics.rt_ultra = "max".into();
+        cfg.graphics.set_beer_rr(true);
+        assert_eq!(cfg.graphics.rt_ultra, "max");
+
+        for change in [
+            (|g| g.upscaler = "dlss".into()) as fn(&mut GraphicsConfig),
+            |g| g.rt_ultra = "off".into(),
+            |g| g.rr_rt_blend = "on".into(),
+            |g| g.set_beer_rr(false),
+        ] {
+            let mut g = cfg.graphics.clone();
+            change(&mut g);
+            assert!(!g.beer_rr());
+        }
+        for preset in PRESET_NAMES {
+            let mut c = cfg.clone();
+            c.apply_profile(preset).unwrap();
+            assert!(!c.graphics.rr_raw, "{preset}");
+        }
     }
 
     #[test]

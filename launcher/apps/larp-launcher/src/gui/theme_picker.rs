@@ -6,7 +6,7 @@ use super::*;
 use larp_settings::theme::{self as themes, Palette, palette};
 
 /// User themes are `*.theme.ini` files here (the `.ini` lets the file picker show them).
-pub(crate) const THEME_EXT: &str = ".theme.ini";
+pub(crate) const THEME_EXT: &str = themes::FILE_EXT;
 const COLS: usize = 4;
 const CARD_H: f32 = 156.;
 const GAP: f32 = 12.;
@@ -84,25 +84,8 @@ impl AppState {
     /// Read `themes\*.theme.ini` and register them.
     pub(crate) fn load_user_themes(&mut self) {
         themes::clear_user();
-        let Ok(dir) = fs::read_dir(self.themes_dir()) else {
-            return;
-        };
-        let mut files: Vec<PathBuf> = dir
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.to_string_lossy().to_ascii_lowercase().ends_with(THEME_EXT))
-            .collect();
-        files.sort();
-        for f in files.into_iter().take(40) {
-            match fs::read_to_string(&f)
-                .map_err(|e| e.to_string())
-                .and_then(|t| themes::parse_theme_file(&t, &themes::THEMES[0]))
-            {
-                Ok(p) => {
-                    themes::register(p);
-                }
-                Err(e) => self.log(&format!("Theme {}: {e}", f.display())),
-            }
+        for error in themes::load_dir(&self.themes_dir()) {
+            self.log(&error);
         }
     }
     pub(crate) fn import_theme(&mut self, src: &Path) -> Result<()> {

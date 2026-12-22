@@ -6,6 +6,8 @@ param(
     [string]$OutputRoot = "$HOME\Huatweni-Releases",
     # Optional: installer built by tools/installer (Setup.exe). Copied as Huatweni-Launcher-Setup-<Version>.exe.
     [string]$SetupExe,
+    # Only include a separately built experimental engine when its build digest is supplied.
+    [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$BeerRRSha256,
     # Assemble Setup from the exact full archive before writing SHA256SUMS.
     [switch]$BuildSetup,
     # Public Discord Application ID for the shipped presence ini (not a secret). Default: read from the
@@ -18,11 +20,18 @@ if ($BuildSetup -and $SetupExe) { throw 'Use -BuildSetup or -SetupExe individual
 $Version = $Version.ToUpperInvariant()
 $root = (Get-Item -LiteralPath $InstallDir).FullName
 $entries = 'huatweni-launcher.exe','bin/larp.exe','bin/larp-alderlake.exe','bin/version.json'
+if ($BeerRRSha256) {
+    $beer = 'bin/larp-beer-rr.exe'
+    $entries += $beer
+}
 foreach ($name in $entries) {
     $file = Get-Item -LiteralPath (Join-Path $root $name)
     if ($file.PSIsContainer -or !$file.Length -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw "Expected a nonempty regular file for $name"
     }
+}
+if ($BeerRRSha256 -and (Get-FileHash -LiteralPath (Join-Path $root $beer) -Algorithm SHA256).Hash -ne $BeerRRSha256) {
+    throw 'Experimental Beer RR engine hash mismatch'
 }
 # Runtime support files bundled into the FULL zip so a first-time user needs no separate upstream download.
 # Explicit allow-list (no wildcards over logs/settings). Licence notices in bin/legal and bin/streamline ship with the DLLs.
@@ -36,6 +45,19 @@ $runtimeFiles = @(
     'bin/streamline/nvngx_dlssg.dll','bin/streamline/reflex.license.txt','bin/streamline/sl.common.dll','bin/streamline/sl.dlss.dll',
     'bin/streamline/sl.dlss_g.dll','bin/streamline/sl.interposer.dll','bin/streamline/sl.pcl.dll','bin/streamline/sl.reflex.dll'
 )
+# Stage the unmodified Intel XeSS SDK 3.0.2 binaries and notice under bin/xess.
+# https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip
+$xessHashes = [ordered]@{
+    'bin/xess/libxess.dll' = '251659DD84A3E84DE67C886A4186E01F3ECA49B00641906FE38BB6B807E5D5B7'
+    'bin/xess/libxess_fg.dll' = 'EC5E0C65E075570C6EDE72618BB666D0BE0C2E10B2EA9762C0FE8CB8E375AB27'
+    'bin/xess/libxell.dll' = 'D2030DCD694FDA8F2EC7E044B13E6DB8F0B56D4BA9113A5EFAD334E3F3DED8C7'
+    'bin/xess/LICENSE.txt' = '784BE42C39A4A4D03CF85D88E15E59D75828FCA773CE45B8DBFFFBD7EAF208DF'
+}
+foreach ($name in $xessHashes.Keys) {
+    $hash = (Get-FileHash -LiteralPath (Join-Path $root $name) -Algorithm SHA256).Hash
+    if ($hash -ne $xessHashes[$name]) { throw "Intel XeSS SDK 3.0.2 hash mismatch for $name" }
+    $runtimeFiles += $name
+}
 # Hard exclusions: never ship user data, game files, logs, settings or private config.
 $forbidden = '(^|/)(data|game|logs|personal-presets|settings-backup|saves|screenshots|bug_pictures|research|keybinds)/|\.log$|\.lock$|(^|/)lmb\.toml$|\.(pak|rpf|xvd|xcrd)$|HANDOFF'
 foreach ($name in $runtimeFiles) {
@@ -117,6 +139,7 @@ if ($hasPlugin) {
             'Each release also attaches its source ZIP.'
             ''
             'Bundled third-party files keep their makers'' licences; see bin\legal\THIRD-PARTY.txt and bin\streamline\*license*.txt.'
+            'Intel XeSS SDK 3.0.2 binaries and Intel Simplified Software License are in bin\xess (LICENSE.txt).'
             'CORRECTION to THIRD-PARTY.txt: the AMD FidelityFX DLLs in bin\fsr are signed binaries under the AMD FidelityFX binary terms, not plain MIT:'
             'https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/main/docs/license.md'
             ''
@@ -177,6 +200,27 @@ if ($hasPlugin) {
     ""
     "$channel."
     ""
+    if ($Version -eq '2.1.1') {
+        "## What's new"
+        ""
+        "The 2.1.0 hotfix uses version 2.1.1 so existing installations can detect it. Close the game and choose Check for updates in the version menu."
+        ""
+        "- Controls fit the input selector, System compares detected hardware with targets, and TEST changelogs follow the Test builds switch."
+        "- VISE's menu is optional and off on fresh installs. Huatweni's Mod Menu follows the launcher theme."
+        "- Mouse input is blocked during shader loading. Check mouse release, F4, menu appearance and frame generation in game. These changes have not been play-tested."
+        "- Beer RR is experimental. Previous GPU tests included failures and a DLSS shutdown crash. Performance gains have not been measured."
+        "- Find SAVES in the left sidebar, switch sections across the top and use the arrow beside PLAY for launch options."
+        "- Montserrat, new artwork and theme colors carry through to the launcher and in-game overlays."
+        "- Shader loading shows two cats and holds the completed bar for two seconds. Release held keys and buttons before continuing."
+        "- The launcher handles duplicate ViceHook installations and checks optional Intel XeSS files in the full package."
+        "- Ray tracing can request lower memory use below a 9 GiB effective budget. Set LARP_RT_MINIMIZE to 0 and restart to disable the extra hint."
+        if ($BeerRRSha256) {
+            "- Beer RR uses a separate experimental RTX engine. Leave it off to use the standard engine. Gameplay performance and frame generation compatibility still need testing."
+        }
+        ""
+        "## Installation"
+        ""
+    }
     if ($Version -eq '2.0.0') {
         "## What's new"
         ""
