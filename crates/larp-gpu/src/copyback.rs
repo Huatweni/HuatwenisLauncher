@@ -52,6 +52,7 @@ use crate::host::{Host, HostList};
 use crate::resource::HostTexture;
 
 pub mod buffers;
+pub(crate) mod exposure;
 pub(crate) mod readbacks;
 
 macro_rules! once {
@@ -68,9 +69,25 @@ pub(crate) fn writes(state: u32) -> bool {
     state & WRITE_STATES != 0
 }
 
-/// A copy into a texture's readback buffer recorded behind a submission,
-/// sent in that frame: counted once the submission has run ([`ran`]).
-pub(crate) struct Back(Arc<buffers::Kept>, u64);
+/// A copy into a texture's readback buffer recorded behind a submission:
+/// the buffer, the host texture the copy reads, the frame it was sent in,
+/// and an optional exposure-meter slot ticket. Counted once the submission
+/// has run ([`ran`]). Holds the texture until then so a texture released
+/// while its first copy waits stays alive until the GPU finishes the copy.
+pub(crate) struct Back(
+    Arc<buffers::Kept>,
+    #[allow(dead_code)] Arc<HostTexture>,
+    u64,
+    Option<exposure::Ticket>,
+);
+
+/// A copy that never runs (its list dropped or reset unrun) gives its
+/// exposure slot back, unpublished, so no slot is lost for good.
+impl Drop for Back {
+    fn drop(&mut self) {
+        self.0.finish_meter(self.3.take(), false);
+    }
+}
 
 // ----- Counts -----
 
@@ -254,6 +271,7 @@ pub(crate) fn behind(
         to.extend(there);
         from.extend(back);
     }
+    let mut backs = Vec::with_capacity(kept.len());
     let list = last.record_behind(|list| {
         // Fuse pre-copy texture + buffer barriers into one Barrier call (and
         // post-copy barriers into one) on `ID3D12GraphicsCommandList7`.
@@ -264,12 +282,12 @@ pub(crate) fn behind(
             let buf_before = readbacks::before_barriers(&buffer_copies);
             let buf_after = readbacks::after_barriers(&buffer_copies);
             crate::barriers::record_buffers_and_textures(&list7, &buf_before, &to);
-            buffers::record(list, &kept);
+            buffers::record(list, &kept, frame, &mut backs);
             readbacks::record_copies_only(list, &buffer_copies);
             crate::barriers::record_buffers_and_textures(&list7, &buf_after, &from);
         } else {
             crate::barriers::record_textures(list, &to);
-            buffers::record(list, &kept);
+            buffers::record(list, &kept, frame, &mut backs);
             crate::barriers::record_textures(list, &from);
             readbacks::record(list, &buffer_copies);
         }
@@ -280,18 +298,20 @@ pub(crate) fn behind(
         return None;
     };
     readbacks::recorded(last, buffer_copies, frame);
-    buffers::sent(&kept, frame);
-    if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+    if !backs.is_empty() {
+        buffers::sent(&backs, frame);
+        last.defer_texture_backs(backs);
     }
     Some(list)
 }
 
 /// The copies into textures' readback buffers of a submission that has
-/// run: counted (`buffers::ran`); nothing else is done with them.
+/// run: only now is a new exposure sample available to a read Map; counted
+/// (`buffers::ran`), and the textures they read let go.
 pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, sent) in backs {
-        buffers::ran(&k, sent);
+    for mut back in backs {
+        back.0.finish_meter(back.3.take(), true);
+        buffers::ran(&back.0, back.2);
     }
 }
 

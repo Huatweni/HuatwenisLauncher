@@ -1750,6 +1750,36 @@ impl<'a> Lanes<'a> {
         })
     }
 
+    /// Whether scalar operand `op` is a join that a loaded or computed number reaches. The
+    /// other edges may bring a stale lane mask: a register reused for the number in a block
+    /// that a wave with no lane there skips.
+    fn may_hold_number(&self, inst: &Inst, op: &Operand) -> bool {
+        let Operand::Scalar { code, .. } = *op else {
+            return false;
+        };
+        let mut todo: Vec<Value> = inst.read(Reg::S(code)).into_iter().collect();
+        let mut seen: Set<Value> = Set::default();
+        while let Some(v) = todo.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            if let Some(&(b, i)) = self.phis.get(&v) {
+                todo.extend(self.p.blocks[b].phis[i].args.iter().copied());
+            } else if let Some(&(b, i)) = self.defs.get(&v) {
+                let def = &self.p.blocks[b].insts[i];
+                let name = def.name();
+                if matches!(def.fields, Fields::Smem { .. })
+                    || ["s_bfe_", "s_lshl_", "s_lshr_", "s_add_", "s_sub_", "s_mul_"]
+                        .iter()
+                        .any(|n| name.starts_with(n))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Lane-mask meaning of a lane-width scalar operation.
     fn sop(&mut self, inst: &Inst) -> Option<SopMasks> {
         let Fields::Sop { dst, src, .. } = &inst.fields else {
@@ -1933,7 +1963,8 @@ impl<'a> Lanes<'a> {
                         }
                     }
                 }
-                // `s_cmp_eq/lg` of a mask: "no lane differs" per lane.
+                // `s_cmp_eq/lg` of a mask: "no lane differs" per lane. Of a register that may hold
+                // a number instead ([`Self::may_hold_number`]) it is one compare for the wave.
                 let width = if self.p.wave64 { "64" } else { "32" };
                 if takes_mask
                     && let (Some(rest), Some(scc)) =
@@ -1942,6 +1973,7 @@ impl<'a> Lanes<'a> {
                         .strip_suffix(width)
                         .is_some_and(|r| r == "eq_u" || r == "lg_u")
                     && let [a, c] = &src[..]
+                    && !src.iter().any(|s| self.may_hold_number(inst, s))
                     && let (Some((a, _)), Some((c, _))) =
                         (self.operand(inst, a), self.operand(inst, c))
                 {
@@ -2370,5 +2402,69 @@ mod live_quads_tls_tests {
         }));
         assert!(r.is_err());
         assert!(LIVE_QUADS.get());
+    }
+}
+
+#[cfg(test)]
+mod may_hold_number_tests {
+    use super::{Atom, LaneExit, structure};
+    use crate::ir;
+
+    #[test]
+    fn scalar_cmp_on_phi_joining_mask_and_bfe_number_stays_uniform() {
+        // Wave32 program: s20 starts as a lane mask, gets reused for an `s_bfe_u32`
+        // scalar number inside a skipped block, then joins and is compared to 0.
+        // v_cmp_gt_u32 vcc_lo, 0, v0 (VOPC: 0x7C00_0000 | (0xC4 << 17) | (0 << 9) | 128)
+        let v_cmp_gt_vcc = 0x7C00_0000u32 | (0xC4 << 17) | (0 << 9) | 128;
+        // s_mov_b32 s20, vcc_lo (SOP1: 0xBE80_0000 | (20 << 16) | (0x03 << 8) | 106)
+        let s_mov_s20_vcc = 0xBE80_0000u32 | (20 << 16) | (0x03 << 8) | 106;
+        // s_and_saveexec_b32 s21, s20 (SOP1: 0xBE80_0000 | (21 << 16) | (0x3C << 8) | 20)
+        let s_and_saveexec = 0xBE80_0000u32 | (21 << 16) | (0x3C << 8) | 20;
+        // s_cbranch_execz +2 dwords (skips 2-dword s_bfe_u32 with literal)
+        let s_cbranch_execz = 0xBF80_0000u32 | (0x08 << 16) | 2;
+        // s_bfe_u32 s20, s0, literal(0x0008_0000) (SOP2 op 0x29: 0x8000_0000 | (0x29 << 23) | (20 << 16) | (255 << 8) | 0)
+        let s_bfe = 0x8000_0000u32 | (0x29 << 23) | (20 << 16) | (255 << 8) | 0;
+        let s_bfe_lit = 0x0008_0000u32;
+        // s_mov_b32 exec_lo, s21
+        let s_restore_exec = 0xBE80_0000u32 | (126 << 16) | (0x03 << 8) | 21;
+        // s_cmp_eq_u32 s20, 0 (SOPC op 0x06: 0xBF00_0000 | (0x06 << 16) | (128 << 8) | 20)
+        let s_cmp_eq = 0xBF00_0000u32 | (0x06 << 16) | (128 << 8) | 20;
+        // s_cbranch_scc1 +1
+        let s_cbranch_scc1 = 0xBF80_0000u32 | (0x05 << 16) | 1;
+        let s_nop = 0xBF80_0000u32;
+        let s_endpgm = 0xBF81_0000u32;
+
+        let code: Vec<u8> = [
+            v_cmp_gt_vcc,
+            s_mov_s20_vcc,
+            s_and_saveexec,
+            s_cbranch_execz,
+            s_bfe,
+            s_bfe_lit,
+            s_restore_exec,
+            s_cmp_eq,
+            s_cbranch_scc1,
+            s_nop,
+            s_endpgm,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+
+        let p = ir::build(&code, false, 4).expect("ir::build");
+        let st = structure(&p).expect("structure");
+        let cmp_block = p
+            .blocks
+            .iter()
+            .position(|b| b.insts.iter().any(|i| i.name() == "s_cmp_eq_u32"))
+            .expect("cmp block");
+        let LaneExit::Branch { when, .. } = st.exits[cmp_block] else {
+            panic!("expected branch exit on cmp block");
+        };
+        let support = st.bools.support(when);
+        assert!(
+            !support.is_empty() && support.iter().all(|a| matches!(a, Atom::Uniform(_))),
+            "expected uniform branch for s_cmp_eq_u32 on phi(mask, s_bfe_u32), got {support:?}"
+        );
     }
 }

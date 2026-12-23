@@ -109,7 +109,7 @@ mod partial_wave_tests;
 mod user_zero_rows_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{RR_RAW, RrRaw, rr_raw, rr_raw as rr_raw_for};
-pub use by_hash::{RrRtBlend, RrStrip, code_key, parse_rr_rt_blend, rr_rt_blend, rr_strip, rules_for, shadow_atlas_layout_hashes, submerged_volume_columns_hash};
+pub use by_hash::{RrRtBlend, RrStrip, code_key, distant_windows, parse_rr_rt_blend, rr_rt_blend, rr_strip, rules_for, shadow_atlas_layout_hashes, submerged_volume_columns_hash};
 
 static HOST_NVIDIA_WINDOWS_STATE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -170,7 +170,7 @@ pub use shader::{
     FLAT_TABLE_MAX_ENTRIES, FLAT_TABLE_SPACE, MAX_FLAT_TABLES_COMPUTE, MAX_FLAT_TABLES_GRAPHICS,
     MAX_STATIC_SRVS, MAX_STATIC_SRVS_CS, MAX_STATIC_SRVS_MAX, MAX_STATIC_SRVS_PS, MAX_STATIC_UAVS,
     PROMO_CBV_MAX_BYTES, PROMO_CBV_SPACE, PromoCbv, STATIC_VIEW_SPACE, StaticView,
-    TABLE_SLOT_MASK, USER_PROMO_DELTAS, USER_PROMO_DELTAS_WIDE, stage_max_promo,
+    TABLE_SLOT_MASK, USER_CABLE_AA_DITHER, USER_CABLE_AA_SCALE, USER_PROMO_DELTAS, USER_PROMO_DELTAS_WIDE, stage_max_promo,
     stage_max_static_srvs,
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,

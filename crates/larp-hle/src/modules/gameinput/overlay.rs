@@ -328,6 +328,8 @@ pub(super) fn frame(
     });
     let pause = crate::mousehook::pause_state();
     ingame::note_screen(pause);
+    #[cfg(windows)]
+    crate::modules::audio::loading_song::note_screen(pause);
     let mut held = super::lock(&BRIDGE);
     if !live(ingame::usable(), crate::settings::legacy_open()) {
         if held.take().is_some() {

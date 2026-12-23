@@ -143,6 +143,7 @@ fn sleep_unfocused(dur: Duration) {
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
 mod framepace;
+pub(crate) mod present_gate;
 
 pub fn frame_pacing() -> bool {
     framepace::enabled()
@@ -790,12 +791,17 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// The next tick after now and after the last one a wait for `kind` ended
 /// on (an event happens once per tick: a wait woken a little early must not
 /// let the next one end on the same tick), the wait, and the interval used for both.
+#[cfg(test)]
 fn next_tick(kind: u32) -> Tick {
+    timed_tick(kind).1
+}
+
+fn timed_tick(kind: u32) -> (Instant, Tick) {
     ensure_inputs_initialized();
     let mut guard = clock();
     let now = Instant::now();
     let c = guard.get_or_insert_with(|| Clock::new(now, fallback_title(), 0, 1));
-    c.next(now, schedule_for(c.interval), last(kind).load(Ordering::Relaxed))
+    (now, c.next(now, schedule_for(c.interval), last(kind).load(Ordering::Relaxed)))
 }
 
 fn publish(kind: u32, tick: &Tick) -> bool {
@@ -882,7 +888,7 @@ fn adaptive_allowed(mode: PacingMode, generating: bool, driver_cap: bool, vsync_
 
 fn wait_for(kind: u32, timeout_ms: u32, flags: u32, begin: impl FnOnce(u64)) -> HRESULT {
     let origin = kind == ORIGIN;
-    let mut next = next_tick(kind);
+    let (start, mut next) = timed_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     let is_blocking_wait = limit >= next.interval;
     // A poll: its time is up before the clock's next tick can come.
@@ -915,13 +921,16 @@ fn wait_for(kind: u32, timeout_ms: u32, flags: u32, begin: impl FnOnce(u64)) -> 
     // Only learn from blocking flips. Skip concurrent waits instead of
     // serializing them. Keep the extra hold out of native cap accounting.
     let native_wait = next.wait;
-    let mut sample = if kind == FLIP && is_blocking_wait && next.wait <= limit {
-        let enabled = frame_pacing() && !unfocused_throttled() && adaptive_allowed(
+    let blocking_flip = kind == FLIP && is_blocking_wait && next.wait <= limit;
+    let mut direct = false;
+    let mut sample = if blocking_flip {
+        direct = !unfocused_throttled() && adaptive_allowed(
             mode,
             crate::dlssfg::asked_count() != 0 || crate::xefg::presents() || crate::framewarp::wanted(),
             crate::reflex::active_reflex_cap_pacing(),
             VBLANK_HOLD_NS.load(Ordering::Acquire) != 0,
         );
+        let enabled = frame_pacing() && direct;
         ADAPTIVE.try_lock().ok().filter(|slot| enabled || slot.is_some()).and_then(|mut slot| {
             slot.get_or_insert_with(AdaptiveFlip::default).plan(&mut next, Instant::now(), limit, enabled);
             enabled.then_some(slot)
@@ -936,11 +945,20 @@ fn wait_for(kind: u32, timeout_ms: u32, flags: u32, begin: impl FnOnce(u64)) -> 
         sleep_for(limit, unfocused);
         TIMEOUT
     } else {
-        sleep_for(next.wait, unfocused);
+        // Leave adaptive extensions and all generated frames with their
+        // existing pacers. A poll must never consume the last flip's gate.
+        let gate = if blocking_flip {
+            present_gate::plan(next, start, direct && !unfocused && next.wait == native_wait)
+        } else {
+            None
+        };
+        sleep_for(gate.map_or(next.wait, |g| g.first_wait()), unfocused);
         if let Some(state) = sample.as_deref_mut().and_then(Option::as_mut) {
             state.controller.released(Instant::now());
         }
-        publish(kind, &next);
+        if publish(kind, &next) && let Some(gate) = gate {
+            gate.arm();
+        }
         S_OK
     };
     #[cfg(feature = "diagnostics")]

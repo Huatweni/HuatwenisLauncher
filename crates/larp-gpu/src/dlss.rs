@@ -1487,6 +1487,22 @@ pub fn effective_sr_preset(preset: u32, quality: i32) -> u32 {
     sr_preset_hints(preset)[hint].1
 }
 
+/// Whether a Super Resolution preset takes no exposure texture and finds the exposure itself: L
+/// and M (after Pina Colada v2.PINA.35, GPL-3.0, from NVIDIA's Super Resolution guide 3.9). Ray
+/// Reconstruction keeps [`resolve_exposure_contract`] here.
+fn finds_exposure_itself(preset: u32) -> bool {
+    matches!(preset, PRESET_L | PRESET_M)
+}
+
+#[test]
+fn exposure_follows_the_model() {
+    assert!(finds_exposure_itself(PRESET_L) && finds_exposure_itself(PRESET_M));
+    assert!(!finds_exposure_itself(PRESET_K) && !finds_exposure_itself(PRESET_K - 1));
+    // Such a preset gets no exposure texture and is made with the flag.
+    assert_eq!(resolve_exposure_contract(false, false, true, finds_exposure_itself(PRESET_M)), (true, false));
+    assert_eq!(resolve_exposure_contract(false, false, true, finds_exposure_itself(PRESET_K)), (false, true));
+}
+
 /// Parses `LARP_DLSS_RR_PRESET` (`default`|`auto`|`0` -> 0, `d`|`4` -> 4, `e`|`5` -> 5, `f`|`6` -> 6).
 #[doc(hidden)]
 pub fn parse_rr_preset(name: &str) -> Option<u32> {
@@ -3667,7 +3683,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
         let sr_mask = reactive_mode.binds(false, sr_preset);
         let rr_mask = active_rr && guides_fit && rr_mask_mode != RrMaskMode::Off;
         let rr_sanitize = active_rr && guides_fit && rr_sanitize_color();
-        let sr_auto_exposure = sr_preset == PRESET_L;
+        let sr_auto_exposure = finds_exposure_itself(sr_preset);
         let wants_mask = sr_mask || rr_mask;
         // Keep `reactive` (0xD8) and `transparency_and_composition` (0x108) readable in
         // `NON_PIXEL_SHADER_RESOURCE`, and restore via RAII.

@@ -71,7 +71,11 @@ pub fn low4g_window() -> Option<(usize, usize)> {
     LOW4G_WINDOW.get().copied()
 }
 
-/// Reserves a 512 MiB virtual-only (`MEM_RESERVE`, zero commit) cushion below
+// VODKA 0.9.2 (#19): even the last fallback fits a 185 MiB graphics
+// heap plus up to 2 MiB of alignment in a fragmented low address space.
+const LOW4G_SIZES_MIB: [usize; 4] = [512, 384, 256, 192];
+
+/// Reserves up to a 512 MiB virtual-only (`MEM_RESERVE`, zero commit) cushion below
 /// 4 GiB before the host D3D12 device is created. Released automatically if a
 /// 32-bit `XMemVirtualAlloc` needs the space.
 pub fn reserve_low4g_cushion() {
@@ -87,7 +91,7 @@ pub fn reserve_low4g_cushion() {
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
     parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
-    for mb in [512usize, 384, 256] {
+    for mb in LOW4G_SIZES_MIB {
         // SAFETY: reserves virtual address space only (no commit).
         let at = unsafe {
             VirtualAlloc2(
@@ -1866,6 +1870,17 @@ mod guest_page_tests {
             assert_eq!(user.add(size - 1).read(), 0x5a);
         }
         XMemFreeDefault(block, 0);
+    }
+
+    #[test]
+    fn fragmented_low_address_fallback_still_fits_aligned_heap() {
+        let fit = |space| LOW4G_SIZES_MIB.into_iter().find(|&mb| mb <= space);
+        assert_eq!(fit(512), Some(512));
+        assert_eq!(fit(255), Some(192));
+        assert_eq!(fit(191), None);
+        for mb in LOW4G_SIZES_MIB {
+            assert!(mb >= 185 + 2);
+        }
     }
 
     #[test]

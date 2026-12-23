@@ -553,7 +553,15 @@ struct StatusArray {
 
 fn barrier_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("LARP_DSTORAGE_BARRIER_PRIO").is_ok_and(|v| v.trim() == "1"))
+    default_on(&ENABLED, "LARP_DSTORAGE_BARRIER_PRIO")
+}
+
+// VODKA 0.9.1 (b97d1a94): odd tokens identify unpolled submissions,
+// even nonzero values encode the first poll time. A delayed poll cannot
+// mark a different request after the title reuses the same status slot.
+fn begin_poll_slot(slot: &AtomicU64) {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    slot.store(NEXT.fetch_add(2, Ordering::Relaxed), Ordering::Release);
 }
 
 fn poll_us() -> u64 {
@@ -570,14 +578,11 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     let state = &unsafe { &*this }.state;
     let index = index as usize;
     let Some(entry) = state.entries.get(index) else { return E_INVALIDARG };
+    let slot = state.polls.as_ref().map(|polls| &polls[index]);
+    let token = slot.map_or(0, |s| s.load(Ordering::Acquire));
     let result = entry.load(Ordering::Acquire);
-    if result == E_PENDING {
-        if let Some(polls) = &state.polls {
-            let first = &polls[index];
-            if first.load(Ordering::Relaxed) == 0 {
-                let _ = first.compare_exchange(0, poll_us(), Ordering::Relaxed, Ordering::Relaxed);
-            }
-        }
+    if result == E_PENDING && token & 1 != 0 && let Some(slot) = slot {
+        let _ = slot.compare_exchange(token, poll_us() << 1, Ordering::Relaxed, Ordering::Relaxed);
     }
     result
 }
@@ -971,7 +976,8 @@ fn work(scheduler: &'static Scheduler) {
 
 impl Lanes {
     /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
+    /// its oldest realtime submission (otherwise the lane that has
+    /// started the fewest weighted bytes), if the staging buffer
     /// has room for it (or nothing else holds any). If the winning lane's
     /// front request exceeds remaining staging, allows up to `MAX_HOL_BYPASS`
     /// smaller front requests from other lanes to bypass, then pauses bypasses
@@ -1000,8 +1006,11 @@ impl Lanes {
         static BOOST: OnceLock<bool> = OnceLock::new();
         let boost = default_on(&BOOST, "LARP_DSTORAGE_MIP_PRIORITY");
         let key = |l: &Lane, seq: u64, into: &Option<Destination>| {
-            let mip = matches!(into, Some(Destination::Buffer(_)));
-            dispatch_key(clock[l.class], l.class, l.clock, seq, mip, boost)
+            // The title retires realtime ring slots in submission order.
+            // Keep the class boost, but don't reorder slots by bytes or mip.
+            let fifo = enabled && l.class == 3;
+            let mip = !fifo && matches!(into, Some(Destination::Buffer(_)));
+            dispatch_key(clock[l.class], l.class, if fifo { 0 } else { l.clock }, seq, mip, boost)
         };
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
@@ -1055,22 +1064,24 @@ impl Lanes {
             }
             bypass_id
         };
-        // Adapt Vodka #3791 to weighted dispatch. Never spend a staging
-        // bypass or displace a blocked winner when it finally fits.
-        let id = if enabled && ordinary == winner_id && !was_blocked
+        // VODKA #3791 and 0.9.1: serve a synchronous wait immediately,
+        // but only on a realtime turn. Never take a staging bypass or
+        // displace a previously blocked winner when it finally fits.
+        let realtime_turn = ordinary == winner_id && self.lanes[&ordinary].class == 3;
+        let id = if enabled && realtime_turn && !was_blocked
             && self.barrier_overrides < 3
         {
             self.lanes.iter().filter_map(|(&id, lane)| {
-                if lane.class != 3 { return None; }
+                // The ring head itself can also be polled. Its timestamp
+                // must not hide a synchronous waiter on another lane.
+                if lane.class != 3 || id == ordinary { return None; }
                 let (seq, req, ..) = lane.reads.front()?;
                 let (barrier, status) = lane.statuses.front()?;
-                if seq >= barrier || lane.reads.get(32).is_some_and(|r| r.0 < *barrier)
-                    || !fits(staging_bytes(req)) { return None; }
+                if seq >= barrier || !fits(staging_bytes(req)) { return None; }
                 // SAFETY: Status holds the array reference and a validated index.
                 let polls = unsafe { &*status.array }.state.polls.as_ref()?;
                 let first = polls[status.index as usize].load(Ordering::Relaxed);
-                (first != 0 && poll_us().saturating_sub(first) >= 50_000)
-                    .then_some((first, *seq, id))
+                (first != 0 && first & 1 == 0).then_some((first, *seq, id))
             }).min().map_or(ordinary, |(_, _, id)| id)
         } else { ordinary };
         if id != ordinary {
@@ -1079,7 +1090,7 @@ impl Lanes {
             if *TRACE.get_or_init(|| std::env::var("LARP_DSTORAGE_TRACE").is_ok_and(|v| v.trim() == "1")) {
                 tracing::info!(lane = id, override_count = self.barrier_overrides, "dstorage: realtime barrier override");
             }
-        } else if ordinary == winner_id {
+        } else if realtime_turn {
             self.barrier_overrides = 0;
         }
         let lane = self.lanes.get_mut(&id)?;
@@ -1474,7 +1485,7 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     };
     // SAFETY: the title holds the array and the index was checked above.
     if let Some(polls) = &unsafe { &*array }.state.polls {
-        polls[index as usize].store(0, Ordering::Relaxed);
+        begin_poll_slot(&polls[index as usize]);
     }
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
@@ -2119,7 +2130,11 @@ impl Scratch {
             let mut kept = s.borrow_mut();
             scratch_fit(&kept, len).map(|at| kept.swap_remove(at))
         })?;
-        buf.resize(len, 0);
+        // Preserve the initialized prefix across smaller two-stage reads
+        // (VODKA scratch.rs). Only the requested slice reaches the decoder.
+        if buf.len() < len {
+            buf.resize(len, 0);
+        }
         Some(Scratch { buf, len })
     }
 
@@ -2198,6 +2213,20 @@ mod scratch_tests {
         assert_eq!(big.len(), SCRATCH_MOST + 1);
         drop(big);
         assert!(SCRATCH.with(|s| s.borrow().iter().all(|b| b.len() <= SCRATCH_MOST)));
+    }
+
+    #[test]
+    fn intermediate_reuse_keeps_initialized_bytes_but_bounds_the_slice() {
+        SCRATCH.with(|s| s.borrow_mut().clear());
+        let mut first = Scratch::take(4096);
+        first[4095] = 17;
+        drop(first);
+        let short = Scratch::take_kept(512).unwrap();
+        assert_eq!(short.len(), 512);
+        assert!(short.get(512).is_none());
+        drop(short);
+        let long = Scratch::take_kept(4096).unwrap();
+        assert_eq!(long[4095], 17);
     }
 
     #[test]
@@ -3266,29 +3295,64 @@ mod queue_tests {
     }
 
     #[test]
-    fn polled_realtime_tail_is_bounded_and_respects_staging() {
+    fn realtime_fifo_orders_submissions_only_when_enabled() {
+        for (enabled, expected) in [(true, 1), (false, 2)] {
+            let mut lanes = test_lanes(128);
+            lanes.lanes.insert(1, Lane::new(2, 64));
+            lanes.lanes.insert(2, Lane::new(2, 64));
+            push_read(&mut lanes, 1, 16);
+            push_read(&mut lanes, 1, 16);
+            push_read(&mut lanes, 2, 1);
+            assert_eq!(lanes.start_with_barrier(enabled).unwrap().lane, 1);
+            assert_eq!(lanes.start_with_barrier(enabled).unwrap().lane, expected);
+        }
+    }
+
+    #[test]
+    fn late_poll_cannot_mark_reused_status() {
+        let slot = AtomicU64::new(0);
+        begin_poll_slot(&slot);
+        let old = slot.load(Ordering::Acquire);
+        begin_poll_slot(&slot);
+        assert!(slot.compare_exchange(old, 42, Ordering::Relaxed, Ordering::Relaxed).is_err());
+        assert_eq!(slot.load(Ordering::Acquire) & 1, 1);
+    }
+
+    #[test]
+    fn polled_realtime_turn_is_immediate_bounded_and_respects_staging() {
         let mut lanes = test_lanes(128);
-        lanes.lanes.insert(1, Lane::new(0, 64));
+        lanes.lanes.insert(1, Lane::new(2, 64));
         lanes.lanes.insert(2, Lane::new(2, 64));
-        for _ in 0..6 {
+        lanes.lanes.insert(3, Lane::new(0, 64));
+        for _ in 0..8 {
             push_read(&mut lanes, 1, 1);
+        }
+        for _ in 0..40 {
             push_read(&mut lanes, 2, 8);
         }
-        lanes.clock[3] = 1 << 30;
         let array: Array = Instance::create(
             Object::new("dstorage status array", &STATUS_VTABLE),
             StatusArray {
-                entries: Box::new([AtomicI32::new(E_PENDING)]),
-                polls: Some(Box::new([AtomicU64::new(0)])),
+                entries: Box::new([AtomicI32::new(E_PENDING), AtomicI32::new(E_PENDING)]),
+                polls: Some(Box::new([AtomicU64::new(0), AtomicU64::new(0)])),
             },
         ).cast();
-        let status = Status { array, index: 0, submitted: Stamp::now() };
-        lanes.lanes.get_mut(&2).unwrap().statuses.push_back((lanes.next_seq, status));
-        assert_eq!(lanes.start_with_barrier(true).unwrap().lane, 1);
+        add_ref_instance(array);
+        for (lane, index) in [(1, 0), (2, 1)] {
+            // SAFETY: each status owns a reference to the two-slot array.
+            begin_poll_slot(&unsafe { &*array }.state.polls.as_ref().unwrap()[index as usize]);
+            let status = Status { array, index, submitted: Stamp::now() };
+            lanes.lanes.get_mut(&lane).unwrap().statuses.push_back((lanes.next_seq, status));
+        }
         assert!(!is_complete(array, 0));
-        std::thread::sleep(std::time::Duration::from_millis(51));
-        assert_eq!(lanes.start_with_barrier(false).unwrap().lane, 1);
-        lanes.staging = 4;
+        assert_eq!(lanes.start_with_barrier(true).unwrap().lane, 1);
+        assert!(!is_complete(array, 1));
+        push_read(&mut lanes, 3, 1);
+        lanes.clock[3] = 1 << 30;
+        assert_eq!(lanes.start_with_barrier(true).unwrap().lane, 3);
+        lanes.clock[3] = 0;
+        assert_eq!(lanes.start_with_barrier(false).unwrap().lane, 2);
+        lanes.staging = 12;
         assert_eq!(lanes.start_with_barrier(true).unwrap().lane, 1);
         lanes.staging = 128;
         for expected in [2, 2, 2, 1] {

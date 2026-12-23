@@ -1078,6 +1078,12 @@ struct Lower<'a> {
     submerged_pixel_uv: Option<(Value, Value)>,
     /// `by_hash::DECAL_FINITE_MATH`: 0 off, 1 guard `rsq`/`sqrt`.
     decal_finite_math: u8,
+    /// [`super::by_hash::Lowering::far_depths`].
+    far_depths: &'static [usize],
+    /// [`super::by_hash::Lowering::cable_aa`].
+    cable_aa: &'static [usize],
+    /// [`super::by_hash::Lowering::cable_aa_dither`].
+    cable_aa_dither: Option<usize>,
     decal_guarded_reciprocals: &'static [usize],
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
@@ -6417,6 +6423,9 @@ impl<'a> Lower<'a> {
             submerged_volume_columns: super::by_hash::current_lowering().submerged_volume_columns,
             submerged_pixel_uv: None,
             decal_finite_math: super::by_hash::current_lowering().decal_finite_math,
+            far_depths: super::by_hash::current_lowering().far_depths,
+            cable_aa: super::by_hash::current_lowering().cable_aa,
+            cable_aa_dither: super::by_hash::current_lowering().cable_aa_dither,
             decal_guarded_reciprocals: super::by_hash::current_lowering().decal_guarded_reciprocals,
             halves,
             wave_base: None,
@@ -9497,7 +9506,7 @@ impl<'a> Lower<'a> {
     /// This thread's console lane (0..63): its relabelled thread index (`thread_id`), whose host
     /// wave holds a 32-aligned run of console lanes. Without `exchange`: the host lane.
     fn console_lane(&mut self) -> V {
-        if self.exchange.is_none() {
+        if self.exchange.is_none() && self.halves.is_none() {
             return self.lane_index();
         }
         if let Some(v) = self.clane {
@@ -10627,6 +10636,28 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, old, field)
     }
 
+    /// A cable program's pixel size `m` ([`super::by_hash::CABLE_AA`]) times the host's factor.
+    fn cable_width(&mut self, m: V) -> V {
+        let word = self.host_word(RootType::Other(super::shader::USER_CABLE_AA_SCALE), 0, 0);
+        let k = self.as_float(word);
+        self.s.m.bin(self.cur, Bin::Mul, m, k)
+    }
+
+    /// The dither `fract` a deferred cable program discards by ([`super::by_hash::CABLE_AA_DITHER`]):
+    /// `fract * k + (1 - k) * 0.004`, `k` the part of the title's dither the host keeps. The last
+    /// term keeps a pixel the wire does not cover discarded at `k` = 0.
+    fn cable_dither(&mut self, fract: V) -> V {
+        let word = self.host_word(RootType::Other(super::shader::USER_CABLE_AA_DITHER), 0, 0);
+        let k = self.as_float(word);
+        let c = self.cur;
+        let one = self.s.m.f32(1.0f32.to_bits());
+        let least = self.s.m.f32(0.004f32.to_bits());
+        let rest = self.s.m.bin(c, Bin::Sub, one, k);
+        let least = self.s.m.bin(c, Bin::Mul, rest, least);
+        let kept = self.s.m.bin(c, Bin::Mul, fract, k);
+        self.s.m.bin(c, Bin::Add, kept, least)
+    }
+
     fn write_f(&mut self, inst: &Inst, f: V, guard: Option<V>) -> Result<(), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
@@ -10642,6 +10673,11 @@ impl<'a> Lower<'a> {
         }
         if v.clamp {
             f = self.unary(7, f);
+        }
+        // The far plane for each finite depth (`by_hash::FAR_DEPTHS`).
+        if self.far_depths.contains(&inst.machine.offset) {
+            let zero = self.s.m.f32(0);
+            f = self.s.m.bin(self.cur, Bin::Mul, f, zero);
         }
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a float result outside a VGPR");
@@ -16275,7 +16311,14 @@ impl<'a> Lower<'a> {
                     "v_sub_f32" => self.s.m.bin(c, Bin::Sub, a, bb),
                     "v_subrev_f32" => self.s.m.bin(c, Bin::Sub, bb, a),
                     "v_mul_f32" => self.s.m.bin(c, Bin::Mul, a, bb),
-                    "v_mul_legacy_f32" => self.legacy_mul(inst, a, bb, guard),
+                    "v_mul_legacy_f32" => {
+                        let m = self.legacy_mul(inst, a, bb, guard);
+                        if self.cable_aa.contains(&inst.machine.offset) {
+                            self.cable_width(m)
+                        } else {
+                            m
+                        }
+                    }
                     "v_max_f32" => self.max_min(true, a, bb),
                     _ => self.max_min(false, a, bb),
                 };
@@ -16554,7 +16597,14 @@ impl<'a> Lower<'a> {
                 };
                 let mut r = match op {
                     12 | 13 => self.trig_turns(a, op == 12),
-                    22 => self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF)),
+                    22 => {
+                        let fract = self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF));
+                        if self.cable_aa_dither == Some(inst.machine.offset) {
+                            self.cable_dither(fract)
+                        } else {
+                            fract
+                        }
+                    }
                     _ => self.unary(op, a),
                 };
                 if self.decal_finite_math >= 1 && matches!(op, 24 | 25) {

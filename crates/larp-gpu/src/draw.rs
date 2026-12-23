@@ -6019,11 +6019,17 @@ impl State {
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
         use larp_shader::emit::{
-            USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMO_DELTAS, USER_PROMO_DELTAS_WIDE,
-            USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO,
+            USER_CABLE_AA_DITHER, USER_CABLE_AA_SCALE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMO_DELTAS,
+            USER_PROMO_DELTAS_WIDE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO,
         };
         if let Some(word) = crate::rr_sun::word(kind) {
             return word;
+        }
+        if kind == USER_CABLE_AA_SCALE {
+            return crate::cableaa::words().0;
+        }
+        if kind == USER_CABLE_AA_DITHER {
+            return crate::cableaa::words().1;
         }
         if kind == USER_PROMO_DELTAS {
             return self.promo_deltas;
@@ -6613,7 +6619,7 @@ impl State {
         let changed_pipeline = self.host_pipeline != pso.as_raw() as usize;
         if changed_pipeline {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(pso) };
+            crate::pipeline::first_bind::run(pso.as_raw() as usize, || unsafe { l.SetPipelineState(pso) });
             self.host_pipeline = pso.as_raw() as usize;
             self.host_depth_bias = None;
             // The title may release the pipeline before it submits the list.
@@ -8793,7 +8799,7 @@ impl State {
         // verified guard profile. The aligned predicate slot remains live.
         unsafe {
             list.list.SetPredication(&slot, offset, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
-            list.list.SetPipelineState(&twin.pso);
+            crate::pipeline::first_bind::run(twin.pso.as_raw() as usize, || list.list.SetPipelineState(&twin.pso));
             command();
             list.list.SetPredication(&slot, offset, D3D12_PREDICATION_OP_EQUAL_ZERO);
             list.list.SetPipelineState(bound_pso);
@@ -14374,10 +14380,16 @@ impl State {
 }
 
 fn far_gather_barriers(p: &HostPipeline, compute: bool) -> crate::bvh::GatherBarriers {
-    p.stages
-        .first()
-        .filter(|_| compute)
-        .map_or_else(Default::default, |stage| crate::bvh::gather_barriers(&stage.shader.hash, stage.plan.structures))
+    let Some(stage) = p.stages.first().filter(|_| compute) else {
+        return Default::default();
+    };
+    // The distant windows' culling reads the depth pyramid and counters the dispatches before it
+    // make, and its lists and counts are drawn from right behind it (Pina Colada v2.PINA.33,
+    // GPL-3.0, by crsN): one wait on each side, once a frame.
+    if crate::cullfirst::window_cull(&stage.shader.hash) {
+        return crate::bvh::GatherBarriers { before: true, after: true };
+    }
+    crate::bvh::gather_barriers(&stage.shader.hash, stage.plan.structures)
 }
 
 /// The thread groups that hold `threads` threads in each dimension of a

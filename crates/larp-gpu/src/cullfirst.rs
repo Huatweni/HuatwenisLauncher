@@ -89,6 +89,27 @@ pub(crate) fn shadow_wait() -> bool {
     })
 }
 
+/// `CS_DistanceWindowEmissivesCulling`: picks which lit windows of distant buildings are drawn,
+/// from the depth pyramid. After Pina Colada v2.PINA.33 (GPL-3.0), by crsN; off with
+/// `LARP_DISTANT_WINDOWS=0`.
+pub(crate) fn window_cull(hash: &str) -> bool {
+    hash == "a1f6cdf8874960a9" && larp_shader::emit::distant_windows()
+}
+
+/// The programs that draw those windows, near and far: never skipped while their pipelines are
+/// made, since the two sets take over from each other. By hash: the near ones share their names
+/// with other surfaces' materials.
+pub(crate) fn window_draw(hash: &str) -> bool {
+    matches!(
+        hash,
+        "81749e9de9a48b7b"
+            | "5661fc67ffeefd94"
+            | "2deec721a63fe8a5"
+            | "7bdefdfde461f6e3"
+            | "ee41ebc3eb3fbbdc"
+    ) && larp_shader::emit::distant_windows()
+}
+
 /// `LARP_CULL_FIRST` (on by default; `0`/`off` disables).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -118,6 +139,19 @@ mod tests {
             Some("billboard_nobump:CS_RaytracingResolve_a56bfb9c")
         );
         assert_eq!(program_name(b"nothing here"), None);
+    }
+
+    #[test]
+    fn keeps_both_window_models_without_matching_generic_materials() {
+        assert!(window_cull("a1f6cdf8874960a9"));
+        assert!(!window_cull("a1f6cdf8874960a8"));
+        assert!(!of_container("pixel", b"PS_DeferredTextured_4dbafe93_Wrapped"));
+        assert!(window_draw("2deec721a63fe8a5"));
+        assert!(window_draw("7bdefdfde461f6e3"));
+        assert!(window_draw("ee41ebc3eb3fbbdc"));
+        assert!(window_draw("81749e9de9a48b7b"));
+        assert!(window_draw("5661fc67ffeefd94"));
+        assert!(!window_draw("7bdefdfde461f6e4"));
     }
 
     #[test]

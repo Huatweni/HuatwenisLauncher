@@ -221,6 +221,9 @@ fn kind_of(vtable: usize) -> Kind {
 struct Piece {
     /// Which making this is (a copy queued for an older one is dropped).
     id: u64,
+    /// Its first upload is queued: only then may a compute alias name it ([`alias_source`]). Until
+    /// then its bytes on the card are an earlier piece's.
+    ready: bool,
     /// The slot of its buffer, its offset there and its bytes (on 256).
     slot: u32,
     offset: u64,
@@ -996,6 +999,20 @@ impl State {
         self.reserved_units -= u64::from(n);
     }
 
+    /// The first upload of making `id` at `address` was not queued: its piece goes, unless
+    /// another making has the address by now.
+    fn first_upload_failed(&mut self, address: u64, id: u64) {
+        if self.pieces.get(&address).is_some_and(|p| p.id == id) {
+            self.release(address);
+        }
+    }
+
+    /// The address of `object`'s piece, once its bytes are on their way ([`Piece::ready`]).
+    fn alias(&self, object: usize) -> Option<u64> {
+        let &address = self.by_object.get(&object)?;
+        self.pieces.get(&address).is_some_and(|p| p.ready).then_some(address)
+    }
+
     /// The piece at `address` is released: its space rests until the
     /// submissions started now have finished, and the staged views' entries
     /// of the views the title made of it end
@@ -1346,6 +1363,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             address,
             Piece {
                 id,
+                ready: len == 0,
                 slot,
                 offset,
                 len: plen,
@@ -1366,10 +1384,18 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         s.by_object.insert(object, address);
         (address, id)
     };
+    if !go_up(address, id, system, len, None) {
+        // The piece holds what was there before: the title draws from its own memory instead.
+        // (The address may be another making's by now. After Pina Colada v2.PINA.33, GPL-3.0.)
+        add(REFUSED, 1);
+        if let Some(s) = state().as_mut() {
+            s.first_upload_failed(address, id);
+        }
+        return None;
+    }
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
-    go_up(address, id, system, len, 0);
     add(MADE_BYTES, len as u64);
     #[cfg(feature = "diagnostics")]
     add(MADE_US, began.elapsed().as_micros() as u64);
@@ -1407,10 +1433,11 @@ pub fn ended(object: usize, system: usize) {
 
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
 /// piece `id` at `address`, queued for the next submission; dropped if the
-/// piece is gone by then.
-fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
+/// piece is gone by then. `at` is `None` for the piece's first upload (all of it), which makes it
+/// ready ([`Piece::ready`]). Whether they were queued.
+fn go_up(address: u64, id: u64, system: usize, len: usize, at: Option<u64>) -> bool {
     if len == 0 {
-        return;
+        return true;
     }
     let bytes = len as u64;
     wait_for_room(state(), &DRAINED, bytes);
@@ -1419,7 +1446,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         release_room(state(), &DRAINED, bytes);
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        return;
+        return false;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
@@ -1431,7 +1458,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
         release_room(g, &DRAINED, bytes);
-        return;
+        return false;
     };
     let (to, offset_in) = to;
     s.queue_upload(crate::host::CopyUp {
@@ -1439,11 +1466,17 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         to,
         from: buffer.resource().clone(),
         offset,
-        at: offset_in + at,
+        at: offset_in + at.unwrap_or(0),
         len: bytes,
         upload_guard: Some(buffer),
     });
+    if at.is_none()
+        && let Some(piece) = s.pieces.get_mut(&address)
+    {
+        piece.ready = true;
+    }
     HAS_COPIES.store(true, Ordering::Release);
+    true
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
@@ -1562,6 +1595,24 @@ mod whole_reclaim_tests {
         State { buffers, taken: vec![true; count as usize], ..State::default() }
     }
 
+    #[test]
+    fn a_piece_is_named_only_with_its_bytes_and_goes_if_they_never_came() {
+        let mut s = whole_buffers(1);
+        let address = make_piece(&mut s, 1);
+        s.by_object.insert(9, address);
+        s.pieces.get_mut(&address).unwrap().ready = false;
+        assert_eq!(s.alias(9), None);
+        s.pieces.get_mut(&address).unwrap().ready = true;
+        assert_eq!(s.alias(9), Some(address));
+        assert_eq!(s.alias(8), None);
+        // Another making has the address: an older one's failure leaves it.
+        s.first_upload_failed(address, address + 1);
+        assert!(s.pieces.contains_key(&address));
+        s.first_upload_failed(address, address);
+        assert!(!s.pieces.contains_key(&address));
+        assert_eq!(s.alias(9), None);
+    }
+
     fn make_piece(s: &mut State, n: u32) -> u64 {
         let (slot, first, sparse) = s.reserve_existing_units(n).expect("free units");
         assert!(sparse.is_none());
@@ -1570,6 +1621,7 @@ mod whole_reclaim_tests {
         let address = slot_address(slot) + offset;
         s.pieces.insert(address, Piece {
             id: address,
+            ready: true,
             slot,
             offset,
             len: u64::from(n) * UNIT,
@@ -1965,7 +2017,7 @@ pub(crate) fn filled(system: usize, len: usize) {
         add(FILLS_NO_PIECE, 1);
     }
     for (address, id, from, n, at) in found {
-        go_up(address, id, from, n, at);
+        go_up(address, id, from, n, Some(at));
         add(FILLS, 1);
         add(FILL_BYTES, n as u64);
     }
@@ -1992,6 +2044,7 @@ mod release_pages_tests {
     fn index(s: &mut State, address: u64, system: usize, used: usize) {
         s.pieces.insert(address, Piece {
             id: address,
+            ready: true,
             slot: 0,
             offset: address,
             len: (used as u64).max(1).next_multiple_of(UNIT),
@@ -2262,7 +2315,7 @@ pub fn alias_source(object: usize, size: u64) -> Option<u64> {
     }
     let g = state();
     let s = g.as_ref()?;
-    let Some(&address) = s.by_object.get(&object) else {
+    let Some(address) = s.alias(object) else {
         add(ALIAS_NO_PIECE, 1);
         return None;
     };
