@@ -14,7 +14,7 @@ pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
             "Standard engines should fix issues with distant trees, window lighting, grainy reflections, glass reflections and dotted ray-traced shadows.",
             "Quick changes between upscaling modes now share a single history reset on standard engines.",
             "Standard engines can fall back to FSR frame generation if DLSS frame generation cannot start.",
-            "Known issue with experimental Beer RR. Frame generation added no frames in our test (27.9 fps rendered and displayed).",
+            "Frame generation is off with the experimental Beer engine because it could crash the graphics driver there.",
             "LARP_FIRST_SPEED, LARP_FG_FALLBACK and LARP_SHARPEN_COMPUTE_SYNC default to 1. Experimental LARP_FG_KEEP_HISTORY defaults to 0.",
             "Average frame rates on our RTX 3080 were similar to 2.1.3.",
             "Fixed a rare crash when the game read memory while it was being moved.",
@@ -324,7 +324,7 @@ pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
         &[
             "Keyboard and mouse through truekeys: V horn, G camera view in vehicles, M map.",
             "The launcher can show its own Discord status.",
-            "New launcher design: sidebar from the top-left corner, Home in a grid, the GTA VI icon.",
+            "New launcher design: sidebar from the top-left corner, Home in a grid, a new launcher icon.",
             "The mod menu became Huatweni's Menu, in the launcher's colours.",
             "The pipeline bar shows real progress instead of filling early.",
             "Fewer lag spikes (4400 MiB texture budget); sharper reflections (High + Crisp).",

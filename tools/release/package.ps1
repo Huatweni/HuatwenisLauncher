@@ -248,7 +248,7 @@ if ($hasPlugin) {
         "- Standard engines should fix issues with distant trees, window lighting, grainy reflections, glass reflections and dotted ray-traced shadows."
         "- Quick changes between upscaling modes now share a single history reset on standard engines."
         "- Standard engines can fall back to FSR frame generation if DLSS frame generation cannot start."
-        "- Known issue with experimental Beer RR. Frame generation added no frames in our test (27.9 fps rendered and displayed)."
+        "- Frame generation is off with the experimental Beer engine because it could crash the graphics driver there."
         "- LARP_FIRST_SPEED, LARP_FG_FALLBACK and LARP_SHARPEN_COMPUTE_SYNC default to 1. Experimental LARP_FG_KEEP_HISTORY defaults to 0."
         "- Average frame rates on our RTX 3080 were similar to 2.1.3."
         "- Fixed a rare crash when the game read memory while it was being moved."

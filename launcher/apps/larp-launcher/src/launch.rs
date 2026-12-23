@@ -411,6 +411,7 @@ fn beer_rr_engine_starts_only_when_wanted_possible_and_installed() -> Result<()>
         if beer {
             assert_eq!(r.hash, digest(b"beer"));
             assert_eq!((&*vars["LARP_RR_RAW"], &*vars["LARP_RR_RAW_TITLE"]), ("1", "beer"));
+            assert_eq!(vars["LARP_FRAME_GENERATION"], "off");
             assert_eq!(
                 Path::new(&vars["LARP_CACHE_DIR"]),
                 Path::new(&normal["LARP_CACHE_DIR"]).join("beer-rr")

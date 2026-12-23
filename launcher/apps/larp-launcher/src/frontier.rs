@@ -1469,9 +1469,13 @@ pub fn beer_rr(root: &Path, cfg: &LmbConfig, gpu: &discover::Hardware) -> bool {
 
 /// Variables only the Beer RR engine gets. It translates shaders differently from the normal
 /// engine, so it keeps its cache in a folder of its own inside the chosen one, where clearing
-/// and moving the shader cache still reach it.
+/// and moving the shader cache still reach it. Frame generation is off with it: with generated
+/// frames this engine lost the graphics device after a few minutes, every time it was tried
+/// (2.1.5). A value set under `[overrides]` still wins.
 pub fn beer_rr_env(vars: &mut Map<String>) {
-    for (key, value) in [("LARP_RR_RAW", "1"), ("LARP_RR_RAW_TITLE", "beer")] {
+    for (key, value) in
+        [("LARP_RR_RAW", "1"), ("LARP_RR_RAW_TITLE", "beer"), ("LARP_FRAME_GENERATION", "off")]
+    {
         vars.entry(key.into()).or_insert_with(|| value.into());
     }
     if let Some(dir) = vars.get_mut("LARP_CACHE_DIR") {
