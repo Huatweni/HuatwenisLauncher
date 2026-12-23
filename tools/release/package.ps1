@@ -10,8 +10,8 @@ param(
     [string]$SetupExe,
     # Only include a separately built experimental engine when its build digest is supplied.
     [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$BeerRRSha256,
-    # Add the startup sound and loading screen song (sfx/*.mp3) to both archives. Off by default:
-    # they are music files that may belong to someone else, so a public download needs the owner's say.
+    # Include custom MP3s in both archives. The built-in title sound ships either way.
+    # Off by default. Get the owner's approval before distributing these music files.
     [switch]$IncludeSfx,
     # Assemble Setup from the exact full archive before writing SHA256SUMS.
     [switch]$BuildSetup,
@@ -72,7 +72,7 @@ if ($IncludeSfx) {
         $entries += $name
     }
 } else {
-    Write-Warning 'Package without sfx/*.mp3: the startup sound and loading screen song stay silent. Use -IncludeSfx to add them.'
+    Write-Warning 'Custom MP3s omitted. Without them, the titles use the built-in sound and loading keeps its usual audio. Use -IncludeSfx to include both files.'
 }
 # Hard exclusions: never ship user data, game files, logs, settings or private config.
 $forbidden = '(^|/)(data|game|logs|personal-presets|settings-backup|saves|screenshots|bug_pictures|research|keybinds)/|\.log$|\.lock$|(^|/)lmb\.toml$|\.(pak|rpf|xvd|xcrd)$|HANDOFF'
@@ -255,6 +255,15 @@ if ($hasPlugin) {
     ""
     "$channel."
     ""
+    if ($Version -eq '2.1.8') {
+        "## Changes since 2.1.7"
+        ""
+        "- The opening titles play their built-in sound again. Add your own sfx\bootup.mp3 to replace it."
+        "- Both engines are unchanged. Updating from 2.1.7 requires no shader rebuild."
+        ""
+        "## Installation"
+        ""
+    }
     if ($Version -eq '2.1.7') {
         "## Changes since 2.1.6"
         ""

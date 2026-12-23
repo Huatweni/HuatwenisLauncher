@@ -995,7 +995,7 @@ pub(crate) const ROWS: &[Row] = &[
     Row {
         key: "intro_sound",
         title: "Startup sound",
-        help: "Plays sfx\\bootup.mp3 from the launcher's folder with the title. It fades out when you press Start.",
+        help: "Plays the built-in sound with the opening titles. To replace it, put your own bootup.mp3 in the sfx folder next to the launcher.",
         section: Section::Overlay,
         kind: Kind::Toggle,
         get: |c| flag(c.ui.intro_sound),

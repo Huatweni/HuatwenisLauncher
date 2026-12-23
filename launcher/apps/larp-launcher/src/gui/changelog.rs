@@ -7,6 +7,14 @@ pub(crate) const CHANGELOG: u32 = 1070;
 /// (version, date, changes), newest first. The first entry is this build's version.
 pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
     (
+        "2.1.8",
+        "23 Dec 2026",
+        &[
+            "The opening titles play their built-in sound again. Add your own sfx\\bootup.mp3 to replace it.",
+            "Both engines are unchanged. Updating from 2.1.7 requires no shader rebuild.",
+        ],
+    ),
+    (
         "2.1.7",
         "23 Dec 2026",
         &[
