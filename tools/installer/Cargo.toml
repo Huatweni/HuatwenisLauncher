@@ -1,6 +1,6 @@
 [package]
 name = "huatweni-setup"
-version = "2.1.5"
+version = "2.1.6"
 edition = "2024"
 publish = false
 description = "Setup for Huatweni's Launcher (install, update, uninstall)"

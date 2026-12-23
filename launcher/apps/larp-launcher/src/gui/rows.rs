@@ -989,7 +989,7 @@ pub(crate) const ROWS: &[Row] = &[
     Row {
         key: "intro_sound",
         title: "Startup sound",
-        help: "Play a soft shimmer with the first sweep of light over the title.",
+        help: "Play a cinematic build while the title types out, then a shimmer with the light.",
         section: Section::Overlay,
         kind: Kind::Toggle,
         get: |c| flag(c.ui.intro_sound),

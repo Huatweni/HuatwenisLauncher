@@ -241,6 +241,15 @@ if ($hasPlugin) {
     ""
     "$channel."
     ""
+    if ($Version -eq '2.1.6') {
+        "## Changes since 2.1.5"
+        ""
+        "- The opening titles have sound: a deep hit and a rising build as the text types out, leading into the shimmer. Turn off Startup sound to mute it."
+        "- The engines are unchanged from 2.1.5."
+        ""
+        "## Installation"
+        ""
+    }
     if ($Version -eq '2.1.5') {
         "## Changes since 2.1.3"
         ""
@@ -250,7 +259,7 @@ if ($hasPlugin) {
         "- Standard engines can fall back to FSR frame generation if DLSS frame generation cannot start."
         "- Frame generation is off with the experimental Beer engine because it could crash the graphics driver there."
         "- LARP_FIRST_SPEED, LARP_FG_FALLBACK and LARP_SHARPEN_COMPUTE_SYNC default to 1. Experimental LARP_FG_KEEP_HISTORY defaults to 0."
-        "- Average frame rates on our RTX 3080 were similar to 2.1.3."
+        "- Average frame rates for 3080 were similar to 2.1.3."
         "- Fixed a rare crash when the game read memory while it was being moved."
         "- Standard engines finish mesh pipelines on worker threads and request a video memory reservation on smaller cards."
         "- Standard engines reset native DLSS frame generation after a hitch and clear texture recovery delays when memory pressure drops."

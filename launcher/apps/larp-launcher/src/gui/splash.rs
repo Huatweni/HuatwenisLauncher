@@ -4,18 +4,24 @@ use super::*;
 
 mod sound;
 
-fn first_glare(age: f32, sounded: &mut bool) -> bool {
-    (0.0..GLARE_SECS).contains(&age) && !std::mem::replace(sounded, true)
+// Seconds from the first splash frame until the glare runs over the title.
+fn glare_start() -> f32 {
+    total_chars() as f32 * STEP_MS as f32 / 1000. + 0.25
+}
+
+// The intro sound starts once, and not at all if the first glare is already over.
+fn first_sound(age: f32, sounded: &mut bool) -> bool {
+    (0.0..glare_start() + GLARE_SECS).contains(&age) && !std::mem::replace(sounded, true)
 }
 
 #[test]
-fn sound_only_on_first_glare() {
+fn sound_starts_once_and_only_with_the_intro() {
     let mut played = false;
-    assert!(!first_glare(-0.01, &mut played));
-    assert!(first_glare(0.0, &mut played));
-    assert!(!first_glare(0.1, &mut played));
-    assert!(!first_glare(GLARE_SECS, &mut false));
-    assert!(!first_glare(GLARE_EVERY + 0.1, &mut false));
+    assert!(!first_sound(-0.01, &mut played));
+    assert!(first_sound(0.0, &mut played));
+    assert!(!first_sound(0.1, &mut played));
+    assert!(!first_sound(glare_start() + GLARE_SECS, &mut false));
+    assert!(!first_sound(GLARE_EVERY + glare_start(), &mut false));
 }
 
 const TITLE: &str = "Huatweni's Launcher";
@@ -111,11 +117,14 @@ impl AppState {
         splash.ready = typing_done && alpha * 255. >= 1.0 && !leaving;
         let ready = splash.ready;
         self.animate = leaving || !(typing_done && alpha >= 1.0);
+        let t = elapsed.as_secs_f32();
+        if self.cfg.ui.intro_sound && !self.smoke && !reduced && !leaving && first_sound(t, &mut splash.sounded) {
+            splash.sound = sound::play(t);
+        }
 
         // Cinematic titles: letterbox bars slide in, the name types out in wide capitals over a
         // rule that grows from the centre, a light sweeps across, then START fades up.
         let keep = 1.0 - out;
-        let t = elapsed.as_secs_f32();
         let lift = -10. * out;
         let (cx, cy) = (width / 2., height / 2.);
         p.rect(Rect::new(0., 0., width, height), BASE.with_alpha((keep * 255.) as u8), 0.);
@@ -172,10 +181,7 @@ impl AppState {
         } else if !reduced && !leaving {
             // A glare runs over the letters (and only them), then again every few seconds.
             self.animate = true;
-            let done = total_chars() as f32 * STEP_MS as f32 / 1000. + 0.25;
-            if self.cfg.ui.intro_sound && !self.smoke && first_glare(t - done, &mut splash.sounded) {
-                splash.sound = sound::play(t - done);
-            }
+            let done = glare_start();
             let sweep = ((t - done).max(0.) % GLARE_EVERY / GLARE_SECS).min(1.);
             if t > done && sweep < 1. {
                 let at = left - 140. + (full + 280.) * ease(sweep);
