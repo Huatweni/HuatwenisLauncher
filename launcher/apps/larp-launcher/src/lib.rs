@@ -11,6 +11,7 @@ pub mod bench;
 pub mod runtimes;
 pub mod sysinfo;
 pub mod session_log;
+pub mod truekeys;
 pub fn nonce() -> String {
     format!(
         "{}-{}",

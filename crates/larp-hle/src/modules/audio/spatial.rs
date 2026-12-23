@@ -19,7 +19,7 @@ use windows::Win32::System::{Com::StructuredStorage::PROPVARIANT, Variant::VT_BL
 use windows::core::{GUID, Interface};
 
 use super::{E_FAIL, Hook, Obj, release, table};
-use crate::modules::audio::telemetry;
+use crate::modules::audio::{loading_song, telemetry};
 
 type Activate =
     unsafe extern "system" fn(Obj, *const GUID, u32, *const PROPVARIANT, *mut Obj) -> i32;
@@ -129,8 +129,13 @@ fn volume_active() -> bool {
 static FLOAT_SAMPLES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Object buffers are collected per update (`PcmUpdate`) for the diagnostic or the volume.
+// Install object hooks even if the song has not started yet.
+fn hook_objects() -> bool {
+    collecting() || loading_song::enabled()
+}
+
 fn collecting() -> bool {
-    pcm_enabled() || volume_active()
+    pcm_enabled() || volume_active() || loading_song::game_gain() < 1.0
 }
 
 fn scale_samples(bytes: &mut [u8], gain: f32) {
@@ -469,7 +474,7 @@ unsafe extern "system" fn activate_stream(
                 format.bits == 32 && (format.tag == 3 || format.tag == 0xFFFE),
                 std::sync::atomic::Ordering::Relaxed,
             );
-            let need_object_hook = relabeled || (observed && collecting());
+            let need_object_hook = relabeled || (observed && hook_objects());
             let object_hooked = need_object_hook
                 && STREAM_OBJECT.install(
                     table(*out),
@@ -479,7 +484,7 @@ unsafe extern "system" fn activate_stream(
             if relabeled && !object_hooked {
                 tracing::warn!("audio spatial stream: 5.1 Side->Back ActivateSpatialAudioObject hook unavailable");
             }
-            let pcm_observed = observed && collecting() && object_hooked;
+            let pcm_observed = observed && hook_objects() && object_hooked;
             tracing::info!(
                 stream_rate = format.rate,
                 endpoint_rate,
@@ -516,7 +521,7 @@ unsafe extern "system" fn activate_object(this: Obj, kind: i32, out: *mut Obj) -
         let effective_kind = remap_object_kind_for_51_back(kind, relabeled);
         let hr = original(this, effective_kind, out);
         if hr >= 0
-            && collecting()
+            && hook_objects()
             && !out.is_null()
             && !(*out).is_null()
             && !OBJECT_BUFFER.install(table(*out), GET_BUFFER, get_buffer as GetBuffer as usize)
@@ -681,7 +686,8 @@ unsafe extern "system" fn begin(this: Obj, available: *mut u32, frames: *mut u32
 }
 
 unsafe extern "system" fn end(this: Obj) -> i32 {
-    let pcm = if collecting() {
+    // Always take a retained update, even if the song ended since Begin.
+    let pcm = {
         PCM_UPDATE.with(|cell| {
             let mut slot = cell.borrow_mut();
             if slot.as_ref().is_some_and(|cycle| cycle.stream == this) {
@@ -690,8 +696,6 @@ unsafe extern "system" fn end(this: Obj) -> i32 {
                 None
             }
         })
-    } else {
-        None
     };
     // GetBuffer's pointer is valid only until End. Sample only completed
     // application writes in this opt-in diagnostic, before calling End.
@@ -708,9 +712,10 @@ unsafe extern "system" fn end(this: Obj) -> i32 {
             })
         });
     // The volume: every buffer the title filled in this pass, before Windows reads it.
-    if volume_active() && FLOAT_SAMPLES.load(std::sync::atomic::Ordering::Relaxed) {
+    let song_gain = loading_song::game_gain();
+    if (volume_active() || song_gain < 1.0) && FLOAT_SAMPLES.load(std::sync::atomic::Ordering::Relaxed) {
         if let Some(update) = pcm.as_ref() {
-            let gain = volume();
+            let gain = volume() * song_gain;
             for buffer in update.buffers.iter().flatten() {
                 // SAFETY: this is the active pass; GetBuffer handed out this writable,
                 // bounded range, valid until End, and the object is retained.

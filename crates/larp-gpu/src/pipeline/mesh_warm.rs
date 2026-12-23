@@ -95,7 +95,7 @@ fn exercise(kept: Option<Scratch>, p: &HostPipeline) -> anyhow::Result<Scratch> 
     // live root signature and mesh pipeline of the same device.
     unsafe {
         scratch.list.SetGraphicsRootSignature(&p.root);
-        scratch.list.SetPipelineState(&p.pso);
+        super::first_bind::run(p.pso.as_raw() as usize, || scratch.list.SetPipelineState(&p.pso));
         l6.DispatchMesh(1, 1, 1);
         scratch.list.Close().context("list Close")?;
     }

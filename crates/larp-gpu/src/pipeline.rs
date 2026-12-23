@@ -136,7 +136,7 @@ fn shader_hashed(
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                cull: crate::cullfirst::of_container(stage, bytes),
+                cull: crate::cullfirst::of_container(stage, bytes) || crate::cullfirst::window_draw(&full.to_hex()[..16]),
                 shadow: crate::cullfirst::shadow_container(bytes),
                 flicker_foliage,
                 flicker_transform,
@@ -1618,6 +1618,7 @@ mod created;
 pub(crate) mod host;
 pub(crate) mod replaced;
 pub(crate) mod dual;
+pub(crate) mod first_bind;
 pub(crate) mod gfx_canon;
 pub(crate) mod make;
 mod mesh_warm;

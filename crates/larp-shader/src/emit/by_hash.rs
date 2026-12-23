@@ -542,6 +542,28 @@ const DECAL_FINITE_MATH: &[(u64, u8)] = &[
     (0xc418_3d3c_bee2_8e8e, 1),
 ];
 
+/// The main camera's cable mesh programs: the offsets of the `v_mul_legacy_f32` that make the
+/// size of a pixel at the wire (this frame's, last frame's, and the coverage's). The title widens
+/// a wire thinner than a pixel of its output to that pixel and fades it instead; with an upscaler a
+/// rendered pixel is larger, so the host scales it ([`super::shader::USER_CABLE_AA_SCALE`]). Mirror
+/// and shadow passes are not listed.
+const CABLE_AA: &[(u64, &[usize])] = include!("by_hash/cable_aa.rs");
+
+/// The deferred cable pixel programs: the offset of the `v_fract_f32` whose noise they discard
+/// pixels by ([`super::shader::USER_CABLE_AA_DITHER`]).
+const CABLE_AA_DITHER: &[(u64, usize)] = include!("by_hash/cable_aa_dither.rs");
+
+/// Programs whose float results at the listed offsets become 0, the far plane of a reversed
+/// depth, when finite. What each of them is: with the entries.
+const FAR_DEPTHS: &[(u64, &[usize])] = include!("by_hash/far_depths.rs");
+
+/// Whether lit windows of distant buildings are kept when the depth pyramid alone would drop them
+/// ([`FAR_DEPTHS`]). `LARP_DISTANT_WINDOWS=0` (read once, a translation switch): the title's own test.
+pub fn distant_windows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_DISTANT_WINDOWS").map_or(true, |v| v.trim() != "0"))
+}
+
 const DECAL_GUARDED_RECIPROCALS: &[(u64, &[usize])] = &[(0xc418_3d3c_bee2_8e8e, &[0x33c, 0x2e64, 0x2ed0])];
 
 /// The seven shadow-atlas hashes rewritten in IR (`value << 2 | class`).
@@ -588,6 +610,12 @@ pub(super) struct Lowering {
     /// [`DECAL_FINITE_MATH`]: 0 off, 1 guard `rsq`/`sqrt`.
     pub decal_finite_math: u8,
     pub decal_guarded_reciprocals: &'static [usize],
+    /// [`CABLE_AA`].
+    pub cable_aa: &'static [usize],
+    /// [`CABLE_AA_DITHER`].
+    pub cable_aa_dither: Option<usize>,
+    /// [`FAR_DEPTHS`].
+    pub far_depths: &'static [usize],
 }
 
 /// The lowering details of the program in `c`.
@@ -618,6 +646,9 @@ fn lowering_of(h: u64) -> Lowering {
         submerged_volume_columns: h == SUBMERGED_VOLUME_COLUMNS,
         decal_finite_math: DECAL_FINITE_MATH.iter().find(|e| e.0 == h).map_or(0, |e| e.1),
         decal_guarded_reciprocals: DECAL_GUARDED_RECIPROCALS.iter().find(|e| e.0 == h).map_or(&[], |e| e.1),
+        cable_aa: CABLE_AA.iter().find(|e| e.0 == h).map_or(&[], |e| e.1),
+        cable_aa_dither: CABLE_AA_DITHER.iter().find(|e| e.0 == h).map(|e| e.1),
+        far_depths: FAR_DEPTHS.iter().find(|e| e.0 == h && distant_windows()).map_or(&[], |e| e.1),
     }
 }
 
@@ -641,6 +672,9 @@ thread_local! {
             submerged_volume_columns: false,
             decal_finite_math: 0,
             decal_guarded_reciprocals: &[],
+            cable_aa: &[],
+            cable_aa_dither: None,
+            far_depths: &[],
         }) };
 }
 
@@ -922,7 +956,7 @@ const SCOPED_DOMAIN: &[u8] = b"larp-scoped-v1";
 const OVERRIDE_DOMAIN: &[u8] = b"override-v1";
 /// Sub-tags used inside the tag-4 [`Lowering`] record in [`rules_for_in`].
 #[cfg(test)]
-const LOWERING_SUB_TAGS: &[u64] = &[8, 9, 10, 18, 19, 20, 21, 22];
+const LOWERING_SUB_TAGS: &[u64] = &[8, 9, 10, 18, 19, 20, 21, 22, 23, 24, 25];
 
 #[cfg(test)]
 const TOP_LEVEL_TAGS: &[u64] = &[
@@ -1085,6 +1119,9 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
             submerged_volume_columns,
             decal_finite_math,
             decal_guarded_reciprocals,
+            cable_aa,
+            cable_aa_dither,
+            far_depths,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1133,6 +1170,18 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
             for &at in decal_guarded_reciprocals {
                 f.u64(at as u64);
             }
+        }
+        if !cable_aa.is_empty() {
+            f.u64(23);
+            f.list(cable_aa, |f, &at| f.usize(at));
+        }
+        if let Some(at) = cable_aa_dither {
+            f.u64(24);
+            f.usize(at);
+        }
+        if !far_depths.is_empty() {
+            f.u64(25);
+            f.list(far_depths, |f, &at| f.usize(at));
         }
         any = true;
     }
@@ -1623,7 +1672,7 @@ mod tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 15] = [
+        let tables: [(&str, Vec<u64>); 18] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -1639,6 +1688,9 @@ mod tests {
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
             ("SOUND_LEGACY_MULS", SOUND_LEGACY_MULS.to_vec()),
+            ("CABLE_AA", CABLE_AA.iter().map(|e| e.0).collect()),
+            ("CABLE_AA_DITHER", CABLE_AA_DITHER.iter().map(|e| e.0).collect()),
+            ("FAR_DEPTHS", FAR_DEPTHS.iter().map(|e| e.0).collect()),
         ];
         for (name, table) in tables {
             let mut seen = crate::det::HashSet::default();

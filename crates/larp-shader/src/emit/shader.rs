@@ -308,6 +308,14 @@ pub const USER_ZERO: u32 = 0x10a;
 pub const USER_PROMO_DELTAS: u32 = 0x10b;
 /// `RootType::Other` code of the user-data words carrying packed 12-bit `space2` row deltas, two per word.
 pub const USER_PROMO_DELTAS_WIDE: u32 = 0x10c;
+/// `RootType::Other` code of a user-data dword the host sets: the `f32` bits of the factor on
+/// the output pixel's size the title's cable programs widen thin wires to (`by_hash::CABLE_AA`):
+/// output height over render height while an upscaler runs, 1.0 without one.
+pub const USER_CABLE_AA_SCALE: u32 = 0x10f;
+/// `RootType::Other` code of a user-data dword the host sets: the `f32` bits of how much of the
+/// title's dither the deferred cable pixel programs keep (`by_hash::CABLE_AA_DITHER`): 1.0 is
+/// the title's own.
+pub const USER_CABLE_AA_DITHER: u32 = 0x110;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

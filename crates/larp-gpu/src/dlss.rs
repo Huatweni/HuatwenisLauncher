@@ -1246,6 +1246,29 @@ pub fn effective_sr_preset(preset: u32, quality: i32) -> u32 {
     sr_preset_hints(preset)[hint].1
 }
 
+/// Whether a Super Resolution preset takes no exposure texture and finds the exposure itself: L
+/// and M. (The two after Pina Colada v2.PINA.35, GPL-3.0, from NVIDIA's DLSS guides: SR 3.9, RR 3.7.)
+fn finds_exposure_itself(preset: u32) -> bool {
+    matches!(preset, PRESET_L | PRESET_M)
+}
+
+/// Whether a feature is made with the auto exposure flag: never for Ray Reconstruction, which has
+/// no exposure of either kind; for Super Resolution if the title `asked` (or gave no texture), or
+/// the preset finds it itself.
+fn asks_auto_exposure(rr: bool, asked: bool, preset_finds: bool) -> bool {
+    !rr && (asked || preset_finds)
+}
+
+#[test]
+fn exposure_follows_the_model() {
+    assert!(finds_exposure_itself(PRESET_L) && finds_exposure_itself(PRESET_M));
+    assert!(!finds_exposure_itself(PRESET_K) && !finds_exposure_itself(PRESET_K - 1));
+    for (asked, finds) in [(false, false), (true, false), (false, true), (true, true)] {
+        assert!(!asks_auto_exposure(true, asked, finds));
+        assert_eq!(asks_auto_exposure(false, asked, finds), asked || finds);
+    }
+}
+
 /// Parses `LARP_DLSS_RR_PRESET` (`default`|`auto`|`0` -> 0, `d`|`4` -> 4, `e`|`5` -> 5, `f`|`6` -> 6).
 #[doc(hidden)]
 pub fn parse_rr_preset(name: &str) -> Option<u32> {
@@ -3009,7 +3032,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let sr_preset = effective_sr_preset(current_preset(ngx, false), sr_quality(wanted_render, upscale));
         let sr_mask = reactive_mode.binds(false, sr_preset);
         let rr_mask = active_rr && reactive_mode.binds(true, sr_preset);
-        let sr_auto_exposure = sr_preset == PRESET_L;
+        let sr_auto_exposure = finds_exposure_itself(sr_preset);
         let wants_mask = sr_mask || rr_mask;
         // Keep `reactive` (0xD8) and `transparency_and_composition` (0x108) readable in
         // `NON_PIXEL_SHADER_RESOURCE`, combining via internal CS when both are present, and restore via RAII.
@@ -3039,7 +3062,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         };
         let mask_for = |rr: bool| mask.filter(|_| if rr { rr_mask } else { sr_mask }).unwrap_or(std::ptr::null_mut());
         let exposure_for = |rr: bool| {
-            if !rr && sr_auto_exposure { std::ptr::null_mut() } else { exposure.unwrap_or(std::ptr::null_mut()) }
+            if rr || sr_auto_exposure { std::ptr::null_mut() } else { exposure.unwrap_or(std::ptr::null_mut()) }
         };
         let restore_mask = (restore_reactive, restore_transparency);
         {
@@ -3084,7 +3107,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     sr_dispatched(&mut slot, dispatch);
                 }
                 let auto_exposure =
-                    ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none() || (!rr && sr_auto_exposure);
+                    asks_auto_exposure(rr, ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none(), sr_auto_exposure);
                 let size_ok = |made: [u32; 2], asked: [u32; 2]| {
                     if rr {
                         made == asked

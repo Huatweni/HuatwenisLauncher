@@ -979,6 +979,14 @@ fn play_inner(
     if let Err(err) = crate::mods::prepare_menu(root, id) {
         launcher_log(root, &format!("Menu preparation: {err:#}"));
     }
+    if !preload && let Some(dir) = argv.get(1).and_then(|title| Path::new(title).parent()) {
+        let on = env.get(crate::truekeys::OVERRIDE).is_none_or(|v| v.trim() != "0");
+        match crate::truekeys::apply(dir, on) {
+            Ok(true) => launcher_log(root, &format!("truekeys: hit and pick up on separate keys: {on}")),
+            Ok(false) => {}
+            Err(err) => launcher_log(root, &format!("truekeys: {err:#}")),
+        }
+    }
     let palette = larp_settings::theme::palette(id);
     if !larp_settings::theme::is_builtin(palette.id) {
         vars.insert("LARP_UI_PALETTE".into(), larp_settings::theme::to_theme_file(palette));

@@ -92,6 +92,7 @@ pub mod passrec;
 mod copystat;
 #[cfg(feature = "diagnostics")]
 pub use copystat::Counting;
+mod cableaa;
 mod cullfirst;
 pub mod descriptor;
 pub mod device;

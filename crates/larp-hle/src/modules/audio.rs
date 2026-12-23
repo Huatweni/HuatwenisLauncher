@@ -2089,6 +2089,8 @@ pub extern "system" fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT {
 #[path = "audio/device.rs"]
 mod device;
 #[cfg(windows)]
+pub(super) mod loading_song;
+#[cfg(windows)]
 #[path = "audio/scheduling.rs"]
 pub(super) mod scheduling;
 #[cfg(windows)]
@@ -2103,6 +2105,7 @@ pub(crate) fn module() -> HleModule {
     {
         telemetry::install();
         device::install();
+        loading_song::install();
     }
     HleModule {
         name: "audio",

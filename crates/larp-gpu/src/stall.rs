@@ -294,6 +294,29 @@ mod tests {
     }
 }
 
+// The three below after Pina Colada v2.PINA.33 (GPL-3.0) and Mothercore 2ed3694.
+
+/// No frame for this long, and the device is asked whether it was removed.
+const ASK_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+/// The time from one asking to the next.
+const ASK_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+/// What the other threads have, from the asking that found the device removed, to find it
+/// themselves: a submission that finds it names its lists' commands, which are not known here.
+const LEFT_TO_OTHERS: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Whether to ask the device now: no frame has begun for `still`, and it was last asked `asked`
+/// into that time (`None`: not yet).
+fn asks_device(still: std::time::Duration, asked: Option<std::time::Duration>) -> bool {
+    still >= ASK_AFTER && asked.is_none_or(|at| still.saturating_sub(at) >= ASK_EVERY)
+}
+
+/// Whether to end the run here: no frame has begun for `still`, the device was found removed
+/// `removed` into that time (`None`: it was not), and no other thread is `reporting` a failure
+/// (the process ends with the first report done, which would cut the other off).
+fn ends_run(still: std::time::Duration, removed: Option<std::time::Duration>, reporting: bool) -> bool {
+    !reporting && removed.is_some_and(|at| still.saturating_sub(at) >= LEFT_TO_OTHERS)
+}
+
 /// Starts the thread that watches for stalls, once.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -307,6 +330,9 @@ pub(crate) fn start() {
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0;
+            // When the device was last asked, and when it was found removed, from `since` on.
+            let mut asked = None;
+            let mut removed = None;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 crate::host::tick();
@@ -316,9 +342,24 @@ pub(crate) fn start() {
                 let now = crate::frame::current();
                 if now != frame {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
+                    (asked, removed) = (None, None);
                     continue;
                 }
-                let s = since.elapsed().as_secs();
+                let still = since.elapsed();
+                if removed.is_none() && asks_device(still, asked) {
+                    asked = Some(still);
+                    if let Some(why) = crate::descriptor::host::device_removed() {
+                        removed = Some(still);
+                        tracing::error!("stall: no frame begun for {} s (frame {frame}): host device removed: {why}", still.as_secs());
+                    }
+                }
+                if ends_run(still, removed, crate::host::reporting()) {
+                    crate::host::fail(format_args!(
+                        "host GPU device removed with no frame begun for {} s (frame {frame}), and no other thread reported it",
+                        still.as_secs()
+                    ));
+                }
+                let s = still.as_secs();
                 if after_s() > 0 && ((said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s())) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
@@ -969,5 +1010,34 @@ mod submission_stall_tests {
         until("a submission prepared under memory pressure is fed", &feeds_title_watchdog);
         crate::host::submitting_for_test(0);
         crate::cardmem::card_for_test(None);
+    }
+}
+
+#[cfg(test)]
+mod removal_watch_tests {
+    use super::{asks_device, ends_run};
+    use std::time::Duration;
+
+    #[test]
+    fn the_device_is_asked_once_a_second_after_three_without_a_frame() {
+        let mut asked = None;
+        let mut at = Vec::new();
+        for tick in 0..=60u64 {
+            let still = Duration::from_millis(100 * tick);
+            if asks_device(still, asked) {
+                asked = Some(still);
+                at.push(still.as_millis());
+            }
+        }
+        assert_eq!(at, [3000, 4000, 5000, 6000]);
+    }
+
+    #[test]
+    fn a_removal_is_left_to_the_other_threads_first() {
+        let s = Duration::from_secs;
+        assert!(!ends_run(s(25), None, false), "a healthy device never ends the run");
+        assert!(!ends_run(s(5), Some(s(3)), false));
+        assert!(ends_run(s(6), Some(s(3)), false));
+        assert!(!ends_run(s(29), Some(s(3)), true), "another thread's report under way");
     }
 }

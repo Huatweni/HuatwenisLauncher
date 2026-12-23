@@ -9,7 +9,7 @@ fn glare_start() -> f32 {
     total_chars() as f32 * STEP_MS as f32 / 1000. + 0.25
 }
 
-// The intro sound starts once, and not at all if the first glare is already over.
+// The startup sound starts once, and not at all if the first glare is already over.
 fn first_sound(age: f32, sounded: &mut bool) -> bool {
     (0.0..glare_start() + GLARE_SECS).contains(&age) && !std::mem::replace(sounded, true)
 }
@@ -119,7 +119,7 @@ impl AppState {
         self.animate = leaving || !(typing_done && alpha >= 1.0);
         let t = elapsed.as_secs_f32();
         if self.cfg.ui.intro_sound && !self.smoke && !reduced && !leaving && first_sound(t, &mut splash.sounded) {
-            splash.sound = sound::play(t);
+            splash.sound = sound::play(sound::file(&self.root), t, rows::music_volume(&self.cfg));
         }
 
         // Cinematic titles: letterbox bars slide in, the name types out in wide capitals over a

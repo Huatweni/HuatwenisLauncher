@@ -10,6 +10,9 @@ param(
     [string]$SetupExe,
     # Only include a separately built experimental engine when its build digest is supplied.
     [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$BeerRRSha256,
+    # Add the startup sound and loading screen song (sfx/*.mp3) to both archives. Off by default:
+    # they are music files that may belong to someone else, so a public download needs the owner's say.
+    [switch]$IncludeSfx,
     # Assemble Setup from the exact full archive before writing SHA256SUMS.
     [switch]$BuildSetup,
     # Public Discord Application ID for the shipped presence ini (not a secret). Default: read from the
@@ -59,6 +62,17 @@ foreach ($name in $xessHashes.Keys) {
     $hash = (Get-FileHash -LiteralPath (Join-Path $root $name) -Algorithm SHA256).Hash
     if ($hash -ne $xessHashes[$name]) { throw "Intel XeSS SDK 3.0.2 hash mismatch for $name" }
     $runtimeFiles += $name
+}
+if ($IncludeSfx) {
+    foreach ($name in 'sfx/bootup.mp3','sfx/loadingscreen.mp3') {
+        $file = Get-Item -LiteralPath (Join-Path $root $name)
+        if ($file.PSIsContainer -or !$file.Length -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Expected a nonempty regular file for $name"
+        }
+        $entries += $name
+    }
+} else {
+    Write-Warning 'Package without sfx/*.mp3: the startup sound and loading screen song stay silent. Use -IncludeSfx to add them.'
 }
 # Hard exclusions: never ship user data, game files, logs, settings or private config.
 $forbidden = '(^|/)(data|game|logs|personal-presets|settings-backup|saves|screenshots|bug_pictures|research|keybinds)/|\.log$|\.lock$|(^|/)lmb\.toml$|\.(pak|rpf|xvd|xcrd)$|HANDOFF'
@@ -241,6 +255,29 @@ if ($hasPlugin) {
     ""
     "$channel."
     ""
+    if ($Version -eq '2.1.7') {
+        "## Changes since 2.1.6"
+        ""
+        "- Hitting and picking up have separate keys. With empty hands R only picks up, and left click or K hits. Switch: Separate hit and pick up. Reload, Grab person and Pick up can each be moved to another key."
+        "- The opening titles play sfx\bootup.mp3. A missing file means silence."
+        "- A loading screen song, sfx\loadingscreen.mp3, starts with the shader screen and fades out when the world appears. The usual loading sound is muted meanwhile. Switch: Loading screen song."
+        if (!$IncludeSfx) { "- Both sound files are not part of this download. Without them the opening titles are silent and loading keeps its usual sound. To use your own, put bootup.mp3 and loadingscreen.mp3 in the sfx folder next to the launcher." }
+        "- Startup and loading volume sets how loud both are. It starts at 15%."
+        "- Distant buildings should keep their lit windows at night."
+        "- Power lines and thin cables should stay whole with DLSS and FSR."
+        "- Some ray-traced lighting read a number as a yes/no mask. That is fixed."
+        "- DLSS models L and M judge brightness themselves, and the light meter can no longer be replaced while it is being read. This should mean fewer flashes and brightness jumps."
+        "- Texture loading follows the order the game asked for, so textures should arrive earlier while driving."
+        "- Without frame generation, a frame rate cap waits once per frame instead of twice, for steadier frame times."
+        "- On NVIDIA cards each new pipeline is first used by one thread at a time, to avoid a known driver crash."
+        "- If the graphics driver loses the card, the game closes with a clear report instead of freezing."
+        "- Geometry is only drawn once its data has arrived, and copies wait for the shaders that wrote the data."
+        "- Starting is more reliable when Windows has little low memory free."
+        "- The first start after this update builds the shaders once more."
+        ""
+        "## Installation"
+        ""
+    }
     if ($Version -eq '2.1.6') {
         "## Changes since 2.1.5"
         ""

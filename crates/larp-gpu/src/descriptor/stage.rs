@@ -329,8 +329,61 @@ unsafe impl Sync for FrameSet {}
 struct SetInner {
     slots: Vec<u32>,
     resources: Vec<ID3D12Resource>,
+    seen: Seen,
     /// Its views, by their place in the set (what a record carries).
     framed: Vec<Arc<Framed>>,
+}
+
+/// Which resources a set keeps already, by address: a set of a big list has hundreds of views of a
+/// few dozen, and each new view looked through them all. (After Pina Colada v2.PINA.33, GPL-3.0.)
+#[derive(Default)]
+struct Seen {
+    /// The one asked about last: most views follow one of the same resource.
+    last: usize,
+    /// All of them, once the set keeps more than [`Seen::SHORT`].
+    all: Option<crate::host::FastMap<usize, ()>>,
+}
+
+impl Seen {
+    /// Up to this many are looked through instead: no map for a small set.
+    const SHORT: usize = 8;
+
+    /// Adds `value` to `kept` unless it is there, by `key`.
+    fn add<T>(&mut self, kept: &mut Vec<T>, value: T, key: impl Fn(&T) -> usize) {
+        let k = key(&value);
+        if !kept.is_empty() && k == self.last {
+            return;
+        }
+        self.last = k;
+        let new = match &mut self.all {
+            Some(all) => all.insert(k, ()).is_none(),
+            None => !kept.iter().any(|v| key(v) == k),
+        };
+        if !new {
+            return;
+        }
+        kept.push(value);
+        if self.all.is_none() && kept.len() > Self::SHORT {
+            self.all = Some(kept.iter().map(|v| (key(v), ())).collect());
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_set_keeps_each_resource_once_with_and_without_the_map() {
+    let (mut seen, mut kept) = (Seen::default(), Vec::new());
+    let mut plain: Vec<usize> = Vec::new();
+    // (0 first: the address `last` starts with.)
+    for v in [0, 0, 5, 5, 0, 7, 5].into_iter().chain((0..200).map(|i| i * 37 % 61)).chain([0, 60, 60]) {
+        seen.add(&mut kept, v, |v| *v);
+        if !plain.contains(&v) {
+            plain.push(v);
+        }
+        assert_eq!(kept, plain);
+        assert_eq!(seen.all.is_some(), kept.len() > Seen::SHORT);
+    }
+    assert_eq!(kept.len(), 61);
 }
 
 /// Sets not yet ended, now (the slots they hold are counted from
@@ -379,10 +432,9 @@ impl FrameSet {
         heap.owner[slot as usize].store(self.serial, Release);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.slots.push(slot);
-        if let Some(resource) = resource
-            && !inner.resources.iter().any(|r| r.as_raw() == resource.as_raw())
-        {
-            inner.resources.push(resource);
+        if let Some(resource) = resource {
+            let SetInner { resources, seen, .. } = &mut *inner;
+            seen.add(resources, resource, |r| r.as_raw() as usize);
         }
         inner.framed.push(framed.clone());
         (framed, inner.framed.len() as u32 - 1)
@@ -497,7 +549,7 @@ unsafe impl Send for Ended {}
 impl Drop for Ended {
     fn drop(&mut self) {
         let Ended::Set(inner) = self else { return };
-        let SetInner { slots, resources, framed } = std::mem::take(inner);
+        let SetInner { slots, resources, framed, .. } = std::mem::take(inner);
         SETS[2].fetch_add(1, Relaxed);
         SETS[3].fetch_add(slots.len() as u64, Relaxed);
         if let Some(heap) = heap()

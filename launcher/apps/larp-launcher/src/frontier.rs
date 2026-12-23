@@ -1483,6 +1483,11 @@ pub fn beer_rr_env(vars: &mut Map<String>) {
     }
 }
 
+/// Volume of the startup sound and the loading screen song in percent, unless the player sets
+/// another. Always told to the engine, whose own default of 25 came out twice as loud as the
+/// title's start menu in the song's full parts.
+pub const MUSIC_VOLUME: &str = "15";
+
 /// Build the minimal process bootstrap + explicit `[overrides]` environment for v0.7.0 `lmb.toml`
 /// launches.
 ///
@@ -1506,6 +1511,8 @@ pub fn v07_env(root: &Path, cfg: &LmbConfig, host: &Host) -> Result<(Map<String>
         "LARP_DATA_DIR".into(),
         root.join("data").to_string_lossy().into_owned(),
     );
+
+    out.insert("LARP_LOADING_SONG_VOLUME".into(), MUSIC_VOLUME.into());
 
     // Addons -> LARP_OWNED
     let addons = cfg.owned_addon_ids();
@@ -2100,6 +2107,18 @@ mod tests {
         // Frame Warp -> MUST stay disabled even when DLL exists on disk!
         let warp = v06::Mfg::detect_with_context(root, "auto", &Map::new(), &host, false, true);
         assert!(warp.flag.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn the_engine_is_told_the_quiet_song_volume_unless_the_player_sets_one() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut cfg = LmbConfig::default();
+        let (vars, _) = v07_env(root.path(), &cfg, &Host::default())?;
+        assert_eq!(vars["LARP_LOADING_SONG_VOLUME"], "15");
+        cfg.overrides.insert("LARP_LOADING_SONG_VOLUME".into(), "60".into());
+        let (vars, _) = v07_env(root.path(), &cfg, &Host::default())?;
+        assert_eq!(vars["LARP_LOADING_SONG_VOLUME"], "60");
         Ok(())
     }
 

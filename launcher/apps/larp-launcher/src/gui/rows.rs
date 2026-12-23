@@ -139,6 +139,12 @@ fn ov_set(c: &mut LmbConfig, key: &str, default: &str, v: &str) {
     }
 }
 
+/// Volume of the startup sound and the loading screen song in percent. The engine reads the
+/// same override for the song.
+pub(crate) fn music_volume(c: &LmbConfig) -> u8 {
+    ov_get(c, "LARP_LOADING_SONG_VOLUME", larp_launcher::frontier::MUSIC_VOLUME).parse().unwrap_or(15).min(100)
+}
+
 const SENSITIVITY: &[(&str, &str)] = &[
     ("0.5", "0.5×"),
     ("0.75", "0.75×"),
@@ -989,11 +995,29 @@ pub(crate) const ROWS: &[Row] = &[
     Row {
         key: "intro_sound",
         title: "Startup sound",
-        help: "Play a cinematic build while the title types out, then a shimmer with the light.",
+        help: "Plays sfx\\bootup.mp3 from the launcher's folder with the title. It fades out when you press Start.",
         section: Section::Overlay,
         kind: Kind::Toggle,
         get: |c| flag(c.ui.intro_sound),
         set: |c, v| c.ui.intro_sound = on(v),
+    },
+    Row {
+        key: "loading_song",
+        title: "Loading screen song",
+        help: "Plays sfx\\loadingscreen.mp3 while shaders compile and the game loads. The game's own sound is muted until then.",
+        section: Section::Overlay,
+        kind: Kind::Toggle,
+        get: |c| if ov_get(c, "LARP_LOADING_SONG", "1") == "0" { "off".into() } else { "on".into() },
+        set: |c, v| ov_set(c, "LARP_LOADING_SONG", "1", if v == "on" { "1" } else { "0" }),
+    },
+    Row {
+        key: "music_volume",
+        title: "Startup and loading volume",
+        help: "How loud the startup sound and the loading screen song are.",
+        section: Section::Overlay,
+        kind: Kind::Slider { min: 5, max: 100, step: 5, unit: "%" },
+        get: |c| music_volume(c).to_string(),
+        set: |c, v| ov_set(c, "LARP_LOADING_SONG_VOLUME", larp_launcher::frontier::MUSIC_VOLUME, v),
     },
     Row {
         key: "reduce_motion",
@@ -1106,11 +1130,20 @@ pub(crate) const ROWS: &[Row] = &[
     Row {
         key: "lmb_melee",
         title: "Left click melee",
-        help: "Attack with the left mouse button on foot.",
+        help: "Without TrueKeys: hit with the left mouse button when unarmed, so the pick up key isn't needed for it.",
         section: Section::Controls,
         kind: Kind::Toggle,
         get: |c| if ov_get(c, "LARP_LMB_MELEE", "0") == "1" { "on".into() } else { "off".into() },
         set: |c, v| ov_set(c, "LARP_LMB_MELEE", "0", if v == "on" { "1" } else { "0" }),
+    },
+    Row {
+        key: "split_hit",
+        title: "Separate hit and pick up",
+        help: "With TrueKeys and empty hands: left click or K hits, R only picks up. Keys you chose yourself stay.",
+        section: Section::Controls,
+        kind: Kind::Toggle,
+        get: |c| if ov_get(c, larp_launcher::truekeys::OVERRIDE, "1") == "0" { "off".into() } else { "on".into() },
+        set: |c, v| ov_set(c, larp_launcher::truekeys::OVERRIDE, "1", if v == "on" { "1" } else { "0" }),
     },
     Row {
         key: "language",

@@ -9,3 +9,7 @@
 /presence/lib/*.exp
 # Superseded by git history on the huatweni branch
 /huatweni-rebrand.patch
+
+# Startup and loading screen music: local files, never in the source
+/sfx/
+*.mp3

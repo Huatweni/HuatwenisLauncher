@@ -754,7 +754,7 @@ impl LmbConfig {
             ),
             (
                 "LARP_DSTORAGE_BARRIER_PRIO",
-                "# LARP_DSTORAGE_BARRIER_PRIO = \"1\"  # prioritize final reads at stalled barriers\n",
+                "# LARP_DSTORAGE_BARRIER_PRIO = \"0\"  # turn off first-in-first-out streaming and fast polled reads\n",
             ),
             (
                 "LARP_SHADOW_TRACE",
@@ -2605,7 +2605,7 @@ future_ui_flag = \"keep\"\n";
         assert!(out.contains("# LARP_DSTORAGE_MIP_PRIORITY = \"0\""));
         assert!(out.contains("# LARP_DSTORAGE_TRACE = \"1\""));
         assert!(out.contains("# LARP_KEPT_DETAIL = \"1\""));
-        assert!(out.contains("# LARP_DSTORAGE_BARRIER_PRIO = \"1\""));
+        assert!(out.contains("# LARP_DSTORAGE_BARRIER_PRIO = \"0\""));
         assert!(out.contains("# LARP_SHADOW_TRACE = \"1\""));
         assert!(out.contains("# LARP_POPIN_TRACE = \"1\""));
         assert!(out.contains("# LARP_KEPT_MID_LIMIT = \"0\""));

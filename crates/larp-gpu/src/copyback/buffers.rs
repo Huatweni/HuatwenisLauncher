@@ -27,6 +27,9 @@
 //! calls later: the buffer is the texture's for its life, so the Unmap
 //! does nothing to it.
 //!
+//! The two exposure meters use separate, nonblocking readback
+//! slots instead of exposing an unfinished GPU write (see `super::exposure`).
+//!
 //! **The buffer** ([`Kept`]): one per texture, in the readback heap,
 //! mapped for its life and zeros until its first copy; its rows whole (a
 //! reader of the last row at the row pitch stays inside it). It is filled
@@ -71,6 +74,7 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use super::{Back, exposure};
 use crate::host::HostList;
 use crate::resource::HostTexture;
 
@@ -185,7 +189,8 @@ pub(crate) struct Kept {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
-    /// The host texture's subresource 0 in the buffer, at offset 0.
+    meter: Option<Box<Mutex<exposure::Meter>>>,
+    /// Base footprint. Exposure writes select a slot at record time.
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     /// The frames the copies in the air were sent in, oldest first.
     in_air: Mutex<VecDeque<u64>>,
@@ -195,6 +200,28 @@ pub(crate) struct Kept {
     /// The frame the check last judged a read of it in, plus one.
     #[cfg(feature = "diagnostics")]
     checked: AtomicU64,
+}
+
+impl Kept {
+    fn map_address(&self) -> usize {
+        self.data
+            + self
+                .meter
+                .as_ref()
+                .map_or(0, |m| m.lock().unwrap_or_else(|e| e.into_inner()).map())
+    }
+
+    pub(super) fn finish_meter(&self, ticket: Option<exposure::Ticket>, landed: bool) {
+        if let (Some(m), Some(t)) = (&self.meter, ticket) {
+            m.lock().unwrap_or_else(|e| e.into_inner()).finish(t, landed);
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn addresses(&self) -> impl Iterator<Item = usize> + '_ {
+        let n = if self.meter.is_some() { exposure::SLOTS } else { 1 };
+        (0..n).map(|i| self.data + i * exposure::STRIDE as usize)
+    }
 }
 
 /// An item's block.
@@ -295,7 +322,7 @@ pub fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str
     add(ASKED + case as usize, 1);
     if let Some(k) = kept().by_resource.get(&resource) {
         add(AGAIN, 1);
-        return Ok(k.data);
+        return Ok(k.map_address());
     }
     let made = make_kept(resource, case);
     if made.is_err() {
@@ -379,12 +406,16 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
              (console: plain, row pitch): its readers find texels elsewhere than the console's"
         );
     }
-    let block = Block::make(total).ok_or("no read-back buffer")?;
+    let guarded = exposure::matches(case, d.Width, d.Height, parts, d.Format, total)
+        && exposure::enabled();
+    let size = if guarded { exposure::STRIDE * exposure::SLOTS as u64 } else { total };
+    let block = Block::make(size).ok_or("no read-back buffer")?;
     let k = Arc::new(Kept {
         case,
         buffer: block.buffer,
         data: block.data,
         size: block.size,
+        meter: guarded.then(Box::default),
         footprint,
         in_air: Mutex::default(),
         ran_sent: AtomicU64::new(0),
@@ -396,14 +427,16 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         let mut kepts = kept_mut();
         if let Some(other) = kepts.by_resource.get(&resource) {
             // Asked for on two threads at once: the first made stands.
-            let data = other.data;
+            let data = other.map_address();
             drop(kepts);
             release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
             return Ok(data);
         }
         kepts.by_resource.insert(resource, k.clone());
         #[cfg(feature = "diagnostics")]
-        kepts.by_data.insert(data, k.clone());
+        for addr in k.addresses() {
+            kepts.by_data.insert(addr, k.clone());
+        }
         if before.is_some() {
             kepts.first.push((k.clone(), copy));
         }
@@ -432,7 +465,9 @@ pub(crate) fn forget(resource: usize) {
             return;
         };
         #[cfg(feature = "diagnostics")]
-        kepts.by_data.remove(&k.data);
+        for addr in k.addresses() {
+            kepts.by_data.remove(&addr);
+        }
         kepts.first.retain(|(f, _)| !Arc::ptr_eq(f, &k));
         k
     };
@@ -472,8 +507,24 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
 /// Records the copies of `work` ([`written`]) into `list`: each host
 /// texture's subresource 0 into its buffer. The textures are in the copy
 /// source state (`super::behind`'s barriers).
-pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<HostTexture>)]) {
+pub(super) fn record(
+    list: &ID3D12GraphicsCommandList,
+    work: &[(Arc<Kept>, Arc<HostTexture>)],
+    frame: u64,
+    backs: &mut Vec<Back>,
+) {
     for (k, copy) in work {
+        let mut footprint = k.footprint;
+        let ticket = if let Some(m) = &k.meter {
+            let Some(t) = m.lock().unwrap_or_else(|e| e.into_inner()).reserve() else {
+                continue;
+            };
+            footprint.Offset = t.offset();
+            Some(t)
+        } else {
+            None
+        };
+        backs.push(Back(k.clone(), copy.clone(), frame, ticket));
         // SAFETY: an open list; the buffer and the texture are live (the
         // map and the work hold them; a released buffer is retired past
         // this submission).
@@ -481,7 +532,7 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<H
             let dst = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&k.buffer),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: k.footprint },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
             };
             let src = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&copy.texture),
@@ -494,10 +545,17 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<H
 }
 
 /// The copies of `work` were recorded behind a submission sent in `frame`.
-pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
-    for (k, _) in work {
+pub(super) fn sent(work: &[Back], frame: u64) {
+    for Back(k, _, _, _) in work {
         add(COPIES_BY + k.case as usize, 1);
-        add(COPY_BYTES_BY + k.case as usize, k.size);
+        add(
+            COPY_BYTES_BY + k.case as usize,
+            if k.meter.is_some() {
+                u64::from(k.footprint.Footprint.RowPitch)
+            } else {
+                k.size
+            },
+        );
         k.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
     }
 }

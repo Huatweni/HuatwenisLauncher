@@ -8,11 +8,17 @@ Graphics fixes from v2.PINA.26 through v2.PINA.29 draw on larp-more-better #571,
 
 The material fix for distant windows and lights follows skuza-oss/VODKA #5124 (larp-ultimate v0.7, GPL-3.0) and extends it to two additional shaders.
 
+Version 2.1.7 adapts further fixes from v2.PINA.33 through v2.PINA.36: distant windows by crsN, cables under an upscaler (larp-more-better #682), lane masks (larp-more-better #683 and #710), the first bind lock (Omega-VI 963bcdf), the check for a lost graphics card (Mothercore 2ed3694), the light meter guard (vicustom a05f503) and geometry upload checks.
+
 ## LarpCity
 
 Thanks to the [LarpCity larp contributors](https://git.larpcity.xyz/larpcity/larp/releases/tag/v1.4-rc.3) for v1.4-rc.3 (5b93652c714aeb6d8fda39e1b26be3501d85e054, GPL-3.0-or-later). See [LICENSE](LICENSE) for the license text.
 
 On 22 December 2026 we adapted #537, #239 and the Streamline token cache from #374 for both standard engines and Beer RR. The standard engines also include #375, #675, #690 and Logan's texture recovery change #708.
+
+## VODKA
+
+Thanks to [VODKA](https://git.gtahub.st/skuza/vodka) and its contributors (GPL-3.0-or-later). Version 2.1.7 adapts from v0.9.1 (`b97d1a94`) and v0.9.2 (`330ec304`): realtime texture requests in submission order by @nvdw1 (#3791), the shared frame deadline and wait for buffer copies, the low memory fallback by @twinsticks (#19) and the reuse of decompression buffers by eyyun (LarpCity #1544).
 
 ## Huatweni's Menu
 

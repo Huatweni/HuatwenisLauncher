@@ -2463,10 +2463,20 @@ pub(crate) fn frame_thread() {
     }
 }
 
+/// Whether a failure that ends the run is being reported ([`fail`]): the process ends with the
+/// first report done, so the stall watch must not begin another.
+static REPORTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`REPORTING`].
+pub(crate) fn reporting() -> bool {
+    REPORTING.load(Ordering::Relaxed)
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
+    REPORTING.store(true, Ordering::Relaxed);
     let mut text = what.to_string();
     let mut removed = false;
     if let Some(host) = host() {
@@ -11235,10 +11245,8 @@ impl Host {
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                // What shaders of submissions before wrote, first (a UAV barrier orders no copy).
+                crate::barriers::sync_on(&list)?;
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, send.dst_at, &send.upload, send.offset, send.len);
                 }
@@ -11325,8 +11333,8 @@ impl Host {
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                // What shaders of submissions before wrote, first.
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+                // What shaders of submissions before wrote, first (a UAV barrier orders no copy).
+                crate::barriers::sync_on(&list)?;
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, send.dst_at, &send.upload, send.offset, send.len);
@@ -15923,6 +15931,7 @@ impl Host {
     /// command in a diagnostics build, the program in one without; or, in
     /// lists that never started, the pipelines they bind).
     fn removal_data(&self, runs: &[&HostList]) -> String {
+        REPORTING.store(true, Ordering::Relaxed);
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
             return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
@@ -17715,11 +17724,10 @@ impl HostList {
                 // into the scratch (a GPU upload heap's buffer, in the
                 // common state, taken to the copy state by the copy),
                 // which the list's draws then read.
+                // (A UAV barrier orders shaders behind shaders, not copies behind them: the copy
+                // could take what the buffer held before. Vodka 0.9.2 #9, GPL-3.0.)
                 FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                crate::barriers::sync_on(list)?;
                 let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                 for (chunk, at, shadow, from, len) in &fills {
                     list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
@@ -22841,6 +22849,8 @@ impl Host {
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
     ) -> Option<bool> {
+        // Consume once even when this frame exits before Present.
+        let gate = crate::frame::present_gate::take();
         let _zone = larp_tracy::zone!("present: copy and Present");
         trim_upload_pool_idle();
         let texture = &shown.texture;
@@ -22971,7 +22981,7 @@ impl Host {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
-        self.present_plain(p, shown, &over, frame, (whole, shots), (streamline, xefg))
+        self.present_plain(p, shown, &over, frame, (whole, shots), (streamline, xefg), gate)
     }
 
     #[inline(never)]
@@ -22983,6 +22993,7 @@ impl Host {
         frame: u64,
         (whole, shots): (bool, crate::hdrshot::Reads),
         (streamline, xefg): (bool, bool),
+        gate: Option<crate::frame::present_gate::Gate>,
     ) -> Option<bool> {
         let texture = &shown.texture;
         let (width, height, format) = (p.width, p.height, p.format);
@@ -23217,6 +23228,9 @@ impl Host {
                 let (sync_interval, flags) = present_sync_and_flags(generating);
                 let held = present_vblanks(p.hwnd, generating || xefg);
                 let sync_interval = vblanks::effective_sync(sync_interval, held);
+                let ready = gate.and_then(|g| g.wait(
+                    !generating && !xefg && frame_generation_off() && !crate::reflex::active_reflex_cap_pacing(),
+                ));
                 let accepted = if let (Some(own), Some(staging)) = (p.present_queue.as_deref(), staged.as_ref()) {
                     let turn = own.present();
                     let copied = self.with_queue(crate::queues::GRAPHICS, |g| {
@@ -23237,6 +23251,9 @@ impl Host {
                     let hr = self.with_present(|| p.swap_chain.Present(sync_interval, flags));
                     presented(hr)
                 };
+                if let (Some(gate), Some(ready)) = (gate, ready) {
+                    gate.finish(ready, accepted);
+                }
                 if accepted {
                     crate::overlay::ingame::plain_presented(streamline, xefg);
                 }
@@ -24583,37 +24600,221 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
     }
 }
 
+// (After Pina Colada v2.PINA.33, GPL-3.0, and Mothercore 2ed3694: enhanced barriers count as
+// barriers, and work behind the window shown is named.)
+
+fn is_breadcrumb_barrier(op: &D3D12_AUTO_BREADCRUMB_OP) -> bool {
+    *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
+}
+
+/// Whether `op` is work of the card's: no barrier, marker or event, and no
+/// command that only sets state or brackets others (`Mothercore 2ed3694`).
+fn is_breadcrumb_work(op: &D3D12_AUTO_BREADCRUMB_OP) -> bool {
+    !is_breadcrumb_barrier(op)
+        && !matches!(
+            *op,
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER
+                | D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT
+                | D3D12_AUTO_BREADCRUMB_OP_ENDEVENT
+                | D3D12_AUTO_BREADCRUMB_OP_BEGINSUBMISSION
+                | D3D12_AUTO_BREADCRUMB_OP_ENDSUBMISSION
+                | D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST
+                | D3D12_AUTO_BREADCRUMB_OP_SETPROTECTEDRESOURCESESSION
+                | D3D12_AUTO_BREADCRUMB_OP_SETPIPELINESTATE1
+                | D3D12_AUTO_BREADCRUMB_OP_SETPROGRAM
+        )
+}
+
+/// What kind of work `op` is, for a command that has no marker to say it.
+fn work_name(op: D3D12_AUTO_BREADCRUMB_OP) -> &'static str {
+    match op {
+        D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED | D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED => "draw",
+        D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH => "mesh draw",
+        D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT => "execute indirect",
+        D3D12_AUTO_BREADCRUMB_OP_DISPATCH => "dispatch",
+        D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION
+        | D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION
+        | D3D12_AUTO_BREADCRUMB_OP_COPYRESOURCE
+        | D3D12_AUTO_BREADCRUMB_OP_COPYTILES => "copy",
+        D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCE | D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCEREGION => "resolve",
+        D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW
+        | D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW
+        | D3D12_AUTO_BREADCRUMB_OP_CLEARUNORDEREDACCESSVIEW => "clear",
+        D3D12_AUTO_BREADCRUMB_OP_BUILDRAYTRACINGACCELERATIONSTRUCTURE => "ray tracing build",
+        D3D12_AUTO_BREADCRUMB_OP_EMITRAYTRACINGACCELERATIONSTRUCTUREPOSTBUILDINFO => "ray tracing build's size query",
+        D3D12_AUTO_BREADCRUMB_OP_COPYRAYTRACINGACCELERATIONSTRUCTURE => "ray tracing structure copy",
+        D3D12_AUTO_BREADCRUMB_OP_DISPATCHRAYS => "ray dispatch",
+        _ => "other work",
+    }
+}
+
+/// Which of its list's ray tracing acceleration structure builds command
+/// `at` is, counted in the history; nothing for another command.
+fn build_number(history: &[D3D12_AUTO_BREADCRUMB_OP], at: usize) -> String {
+    const BUILD: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_BUILDRAYTRACINGACCELERATIONSTRUCTURE;
+    if history[at] != BUILD {
+        return String::new();
+    }
+    let builds = |ops: &[D3D12_AUTO_BREADCRUMB_OP]| ops.iter().filter(|op| **op == BUILD).count();
+    format!(", ray tracing build {} of {} in this list", builds(&history[..=at]), builds(history))
+}
+
+/// What the marker just before command `at` says.
+fn marker_of<'a>(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &'a [(u32, String)], at: usize) -> &'a str {
+    at.checked_sub(1)
+        .filter(|&m| history[m] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
+        .and_then(|m| markers.iter().find(|(at, _)| *at as usize == m))
+        .map_or("no marker", |(_, s)| s.as_str())
+}
+
+/// Where [`in_flight`]'s window begins for a list that stopped at command
+/// `done`: the first command behind the barrier ahead of it, and the first
+/// one shown.
+fn window_start(history: &[D3D12_AUTO_BREADCRUMB_OP], done: usize) -> (usize, usize) {
+    let mut before = done;
+    if history.get(done).is_some_and(is_breadcrumb_barrier) {
+        while before > 0 && is_breadcrumb_barrier(&history[before - 1]) {
+            before -= 1;
+        }
+    }
+    let from = history[..before].iter().rposition(is_breadcrumb_barrier).map_or(0, |b| b + 1);
+    (from, from.max(before.saturating_sub(4)))
+}
+
+/// The last work ahead of the command a list stopped at, where [`in_flight`]'s
+/// window does not show it (`Mothercore 2ed3694`).
+fn last_work_report(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
+    let done = done.min(history.len());
+    let Some(last) = history[..done].iter().rposition(is_breadcrumb_work) else {
+        return "; no earlier work in this list".to_owned();
+    };
+    if last >= window_start(history, done).1 {
+        return String::new();
+    }
+    let behind = &history[last + 1..(done + 1).min(history.len())];
+    let place = if behind.iter().any(is_breadcrumb_barrier) { "the barriers" } else { "the stop" };
+    format!(
+        "; last work before {place}, finished by the breadcrumbs: {}, command {last} (op {}): {}{}",
+        work_name(history[last]),
+        history[last].0,
+        marker_of(history, markers, last),
+        build_number(history, last)
+    )
+}
+
 /// The commands that may have been running where a list stopped at
 /// command `done`: those between the barriers around it (work between
 /// barriers overlaps on the GPU), by kind, and what the markers just
 /// before them say (`HostList::note_op`, `HostList::note_program`: with
-/// device-removed data on).
+/// device-removed data on); plus [`last_work_report`] across barrier boundaries.
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
-    let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
-    let to = history[done..]
+    let done = done.min(history.len());
+    let stopped_on_barrier = history.get(done).is_some_and(is_breadcrumb_barrier);
+    let (from, first) = window_start(history, done);
+    let after = if stopped_on_barrier {
+        let mut next = done + 1;
+        while history.get(next).is_some_and(is_breadcrumb_barrier) {
+            next += 1;
+        }
+        next
+    } else {
+        done
+    };
+    let to = history[after..]
         .iter()
-        .position(barrier)
-        .map_or(history.len(), |b| (done + b).max(done + 1));
+        .position(is_breadcrumb_barrier)
+        .map_or(history.len(), |b| (after + b).max(after + 1));
     let mut text = format!(", commands {from}..{to} between its barriers:");
     let mut shown = 0;
-    // From just before the command the GPU had not finished: the first
-    // twelve after the barrier named draws long done when a list of 79
-    // mesh draws stopped at its 45th.
-    for i in from.max(done.saturating_sub(4))..to {
+    for i in first..to {
         let op = history[i];
-        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER || shown == 12 {
+        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER
+            || (is_breadcrumb_barrier(&op) && i != done)
+            || shown == 12
+        {
             continue;
         }
         shown += 1;
-        let marker = i
-            .checked_sub(1)
-            .filter(|&m| history[m] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
-            .and_then(|m| markers.iter().find(|(at, _)| *at as usize == m))
-            .map_or("no marker", |(_, s)| s.as_str());
-        text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
+        let marker = marker_of(history, markers, i);
+        text.push_str(&format!("; command {i} (op {}): {marker}{}", op.0, build_number(history, i)));
     }
-    text
+    text + &last_work_report(history, markers, done)
+}
+
+#[cfg(test)]
+mod in_flight_last_work_tests {
+    use super::*;
+
+    #[test]
+    fn work_ahead_of_back_to_back_barriers_is_named_once() {
+        let history = [
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,       // 0
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCH,        // 1
+            D3D12_AUTO_BREADCRUMB_OP_BARRIER,         // 2
+            D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER, // 3
+            D3D12_AUTO_BREADCRUMB_OP_COPYRESOURCE,    // 4
+        ];
+        let markers = vec![(0, "dispatch [compute 5c6224a6bc3a4066]".to_owned())];
+        for done in [2, 3] {
+            assert!(in_flight(&history, &markers, done).contains("command 1 (op 6): dispatch [compute"));
+            assert_eq!(last_work_report(&history, &markers, done), "", "done={done}");
+        }
+        assert_eq!(
+            last_work_report(&history, &markers, 4),
+            "; last work before the barriers, finished by the breadcrumbs: dispatch, command 1 (op 6): dispatch \
+             [compute 5c6224a6bc3a4066]"
+        );
+    }
+
+    #[test]
+    fn work_behind_more_markers_than_the_window_shows_is_named() {
+        let mut history = vec![D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION]; // 0
+        history.extend([D3D12_AUTO_BREADCRUMB_OP_SETMARKER; 6]); // 1..7
+        history.push(D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT); // 7
+        assert_eq!(
+            last_work_report(&history, &[], 7),
+            "; last work before the stop, finished by the breadcrumbs: copy, command 0 (op 7): no marker"
+        );
+    }
+
+    #[test]
+    fn a_list_with_no_earlier_work_says_so() {
+        let history = [
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER, // 0
+            D3D12_AUTO_BREADCRUMB_OP_BARRIER,   // 1
+            D3D12_AUTO_BREADCRUMB_OP_BARRIER,   // 2
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER, // 3
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCH,  // 4
+        ];
+        for done in 1..=4 {
+            assert_eq!(last_work_report(&history, &[], done), "; no earlier work in this list", "done={done}");
+        }
+        assert_eq!(last_work_report(&[], &[], 3), "; no earlier work in this list");
+        assert_eq!(last_work_report(&history, &[], 9), "", "past the end, the window shows the dispatch");
+    }
+
+    #[test]
+    fn ray_tracing_builds_are_numbered_in_their_list() {
+        const BUILD: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_BUILDRAYTRACINGACCELERATIONSTRUCTURE;
+        let history = [
+            BUILD,                                // 0
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCH,    // 1
+            BUILD,                                // 2
+            D3D12_AUTO_BREADCRUMB_OP_BARRIER,     // 3
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,   // 4
+            BUILD,                                // 5
+            BUILD,                                // 6
+        ];
+        let markers = vec![(4, "a build".to_owned())];
+        let text = in_flight(&history, &markers, 5);
+        assert!(text.contains("; command 5 (op 31): a build, ray tracing build 3 of 4 in this list"), "{text}");
+        assert!(text.contains("; command 6 (op 31): no marker, ray tracing build 4 of 4 in this list"), "{text}");
+        assert!(text.contains(
+            "; last work before the barriers, finished by the breadcrumbs: ray tracing build, command 2 (op 31): no \
+             marker, ray tracing build 2 of 4 in this list"
+        ), "{text}");
+        assert_eq!(build_number(&history, 1), "");
+    }
 }
 
 pub(crate) fn transition(

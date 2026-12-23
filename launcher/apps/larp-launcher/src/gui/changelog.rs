@@ -7,6 +7,27 @@ pub(crate) const CHANGELOG: u32 = 1070;
 /// (version, date, changes), newest first. The first entry is this build's version.
 pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
     (
+        "2.1.7",
+        "23 Dec 2026",
+        &[
+            "Hitting and picking up have separate keys. With empty hands R only picks up, and left click or K hits. Switch: Separate hit and pick up. Reload, Grab person and Pick up can each be moved to another key.",
+            "The opening titles play sfx\\bootup.mp3. A missing file means silence.",
+            "A loading screen song, sfx\\loadingscreen.mp3, starts with the shader screen and fades out when the world appears. The usual loading sound is muted meanwhile. Switch: Loading screen song.",
+            "Startup and loading volume sets how loud both are. It starts at 15%.",
+            "Distant buildings should keep their lit windows at night.",
+            "Power lines and thin cables should stay whole with DLSS and FSR.",
+            "Some ray-traced lighting read a number as a yes/no mask. That is fixed.",
+            "DLSS models L and M judge brightness themselves, and the light meter can no longer be replaced while it is being read. This should mean fewer flashes and brightness jumps.",
+            "Texture loading follows the order the game asked for, so textures should arrive earlier while driving.",
+            "Without frame generation, a frame rate cap waits once per frame instead of twice, for steadier frame times.",
+            "On NVIDIA cards each new pipeline is first used by one thread at a time, to avoid a known driver crash.",
+            "If the graphics driver loses the card, the game closes with a clear report instead of freezing.",
+            "Geometry is only drawn once its data has arrived, and copies wait for the shaders that wrote the data.",
+            "Starting is more reliable when Windows has little low memory free.",
+            "The first start after this update builds the shaders once more.",
+        ],
+    ),
+    (
         "2.1.6",
         "23 Dec 2026",
         &[
