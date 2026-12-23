@@ -417,6 +417,10 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.
+    if unsafe { page_is_back(&*(*info).ExceptionRecord, (*(*info).ContextRecord).Rip as usize) } {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    // SAFETY: as above.
     if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
         unsafe { crate::fixup_miss::report(&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
         // SAFETY: as above.
@@ -1021,6 +1025,76 @@ fn module_of(address: usize) -> Option<String> {
     Some(format!("{name}+{:#x}", address - module as usize))
 }
 
+/// How often in a row one thread runs the same faulting access again.
+const SAME_ACCESS_TRIES: u32 = 8;
+
+/// Whether an access of the title's own code failed on a page that allows
+/// it by now, so the instruction can run again. Another thread changes
+/// title memory (takes a view away and maps it again, or frees and commits
+/// it anew) while this one reads it, and the change is over before the
+/// fault gets here. The handlers of the ranges the layer changes itself
+/// ran before this one; this is for what they did not know. Off with
+/// `LARP_FAULT_RETRY=0`.
+fn page_is_back(record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD, rip: usize) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static TIMES: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static LAST: std::cell::Cell<(usize, usize, u32)> = const { std::cell::Cell::new((0, 0, 0)) };
+    }
+    if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.NumberParameters < 2 {
+        return false;
+    }
+    let (what, at) = (record.ExceptionInformation[0], record.ExceptionInformation[1]);
+    if what > 1 || !allows(at, what == 1) || !module_of(rip).is_some_and(|m| m.starts_with("larp-image-")) {
+        return false;
+    }
+    if !*ON.get_or_init(|| default_on(std::env::var("LARP_FAULT_RETRY").ok().as_deref())) {
+        return false;
+    }
+    let Some(tries) = next_try(LAST.get(), rip, at) else {
+        return false;
+    };
+    LAST.set((rip, at, tries));
+    let n = TIMES.fetch_add(1, Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::warn!(
+            n,
+            at = format_args!("{at:#x}"),
+            code = format_args!("{rip:#x}"),
+            write = what == 1,
+            "title memory: an access failed while its page was being changed, run again"
+        );
+    }
+    true
+}
+
+/// The number of this try of the access, or `None` once it failed too often
+/// in a row to be a change of memory that passes.
+fn next_try(last: (usize, usize, u32), rip: usize, at: usize) -> Option<u32> {
+    let tries = if (last.0, last.1) == (rip, at) { last.2 + 1 } else { 1 };
+    (tries <= SAME_ACCESS_TRIES).then_some(tries)
+}
+
+/// Whether the page of `at` is committed and may be read, or written, now.
+fn allows(at: usize, write: bool) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READONLY,
+        PAGE_READWRITE, VirtualQuery,
+    };
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    n != 0
+        && info.State == MEM_COMMIT
+        && match info.Protect {
+            PAGE_READWRITE | PAGE_EXECUTE_READWRITE => true,
+            PAGE_READONLY | PAGE_EXECUTE_READ => !write,
+            _ => false,
+        }
+}
+
 /// What is at `address`, for an access violation there: nothing, memory
 /// reserved but never committed, a guard page, or the protection the access
 /// broke (with the module, for an image's pages). Each points at a different
@@ -1060,6 +1134,44 @@ fn memory_at(address: usize) -> String {
     match module_of(address) {
         Some(module) if info.Type == MEM_IMAGE => format!("{protect}, in {module}"),
         _ => protect,
+    }
+}
+
+#[cfg(test)]
+mod fault_retry_tests {
+    use super::*;
+
+    #[test]
+    fn a_page_is_asked_for_the_access_that_failed() {
+        let mut here = 0u64;
+        let at = std::ptr::from_mut(&mut here) as usize;
+        assert!(allows(at, false) && allows(at, true));
+        let code = allows as fn(usize, bool) -> bool as usize;
+        assert!(allows(code, false) && !allows(code, true));
+        assert!(!allows(0, false));
+        assert!(!allows(usize::MAX, false));
+    }
+
+    #[test]
+    fn the_same_access_is_not_run_again_for_ever() {
+        let mut last = (0, 0, 0);
+        for _ in 0..SAME_ACCESS_TRIES {
+            last = (1, 2, next_try(last, 1, 2).unwrap());
+        }
+        assert_eq!(next_try(last, 1, 2), None);
+        assert_eq!(next_try(last, 1, 3), Some(1));
+    }
+
+    #[test]
+    fn a_fault_outside_the_title_is_left_alone() {
+        let mut here = 0u64;
+        // SAFETY: a zeroed record is valid.
+        let mut record: windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD =
+            unsafe { std::mem::zeroed() };
+        record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+        record.NumberParameters = 2;
+        record.ExceptionInformation[1] = std::ptr::from_mut(&mut here) as usize;
+        assert!(!page_is_back(&record, page_is_back as *const () as usize));
     }
 }
 
