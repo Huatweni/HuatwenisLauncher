@@ -939,6 +939,9 @@ struct Entry {
     key: [u32; 14],
     /// The first level its last event showed.
     first: u32,
+    /// How far above its finest level it is shown while its new detail fades
+    /// in (a mip handle's, `crate::mips::fade`).
+    fade: crate::mips::fade::Held,
     /// Its last event's number ([`SERIAL`]) and kind ([`NEW`] and the others).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     serial: u64,
@@ -2097,6 +2100,7 @@ pub(crate) fn placed(view: &View) {
                 Entry {
                     key,
                     first,
+                    fade: Default::default(),
                     serial,
                     kind,
                     shape: shape.clone(),
@@ -2340,9 +2344,16 @@ fn find_entry(entry: Option<&Entry>, address: u64, key: [u32; 14], desc: &[u32; 
         return Found { texture: Err(Miss::Other), miss: None, clamped };
     };
     let held = shown_from(e.shape.held, e.hosted.present.load(Relaxed), e.shape.base + e.shape.levels);
+    let (held, part) = faded_from(held, e.fade.above, e.shape.base + e.shape.levels);
+    if e.fade.above > 0 && asks_under(&words, held, part) {
+        e.fade.asked.store(true, Relaxed);
+    }
     // (A view with no levels, multisampled, is left as it was where it held all.)
     if held > 0 && !from_level(&mut words, e.shape.base, held, e.shape.levels) && e.shape.held > 0 {
         return Found { texture: Err(Miss::Other), miss: Some(NO_TEXTURE_OTHER), clamped };
+    }
+    if part > 0 {
+        clamp_part(&mut words, held.saturating_sub(e.shape.base), part, e.shape.levels);
     }
     #[cfg(test)]
     TEST_RESOLVED_MIP.with(|level| {
@@ -2359,16 +2370,7 @@ fn find_entry(entry: Option<&Entry>, address: u64, key: [u32; 14], desc: &[u32; 
 /// level count, clamped to the levels filled, and the minimum level clamp.
 /// False for a view that is not of a texture.
 fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
-    // Where the minimum level clamp is, by view dimension (1D, 1D array,
-    // 2D, 2D array, 3D, cube, cube array); the most detailed level and the
-    // level count are words 4 and 5 in all of them.
-    let clamp_at = match w[1] {
-        2 | 8 | 9 => 6,
-        3 | 10 => 8,
-        4 => 7,
-        5 => 9,
-        _ => return false,
-    };
+    let Some(clamp_at) = clamp_word(w[1]) else { return false };
     let levels = levels.max(1);
     let (first, count) = (w[4], w[5]);
     let host_first = first.max(held).saturating_sub(base).min(levels - 1);
@@ -2381,6 +2383,51 @@ fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
     let clamp = f32::from_bits(w[clamp_at]);
     w[clamp_at] = (clamp - base as f32).max(0.0).to_bits();
     true
+}
+
+/// Where the minimum level clamp is in a view's words, by view dimension (1D,
+/// 1D array, 2D, 2D array, 3D, cube, cube array); the most detailed level and
+/// the level count are words 4 and 5 in all of them.
+fn clamp_word(dimension: u32) -> Option<usize> {
+    Some(match dimension {
+        2 | 8 | 9 => 6,
+        3 | 10 => 8,
+        4 => 7,
+        5 => 9,
+        _ => return None,
+    })
+}
+
+/// The first title level shown of a texture filled from `held` on whose new
+/// detail is `above` steps from faded in ([`crate::mips::fade`]), and the
+/// steps to the next one the view's clamp keeps out; `end`: the level after
+/// its last.
+fn faded_from(held: u32, above: u32, end: u32) -> (u32, u32) {
+    let (whole, part) = (held + above / crate::mips::fade::STEPS, above % crate::mips::fade::STEPS);
+    if above == 0 || whole + 1 < end { (whole, part) } else { (held.max(end.saturating_sub(1)), 0) }
+}
+
+/// Whether a view (the title's words) asks for a level finer than `part` steps
+/// past title level `held`.
+fn asks_under(w: &[u32; 10], held: u32, part: u32) -> bool {
+    let steps = crate::mips::fade::STEPS;
+    clamp_word(w[1]).is_some_and(|at| {
+        (w[4] as f32).max(f32::from_bits(w[at])) * (steps as f32) < (held * steps + part) as f32
+    })
+}
+
+/// Clamps a view (words moved by [`from_level`], or of a texture from level 0)
+/// to `part` steps past host level `first`: only one that begins at that
+/// level and holds the next, as a clamp past a view's last level reads zeros.
+/// The clamp counts from the host texture's level 0, not from the view's first
+/// (measured on an RTX 3080 and on Microsoft's software device).
+fn clamp_part(w: &mut [u32; 10], first: u32, part: u32, levels: u32) {
+    let Some(at) = clamp_word(w[1]) else { return };
+    let end = if w[5] == u32::MAX { levels } else { w[4].saturating_add(w[5]).min(levels) };
+    if w[4] == first && first + 1 < end {
+        let clamp = first as f32 + part as f32 / crate::mips::fade::STEPS as f32;
+        w[at] = f32::from_bits(w[at]).max(clamp).to_bits();
+    }
 }
 
 /// The title slot at `handle`, noted by [`hold`] as showing the texture it
@@ -3383,6 +3430,18 @@ pub(crate) fn handle_released(handle: u64) {
 /// with no prior entry so no view exposes it before its drain settles.
 /// Either way a staged view of the handle is made again at its next use.
 pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>) {
+    handle_shows_faded(handle, key, first, shape, hosted, Default::default());
+}
+
+/// [`handle_shows`], of a texture whose new detail fades in from `fade`.
+pub(crate) fn handle_shows_faded(
+    handle: u64,
+    key: [u32; 14],
+    first: u32,
+    shape: Arc<Shape>,
+    hosted: Arc<Hosted>,
+    fade: crate::mips::fade::Shown,
+) {
     let serial = SERIAL.fetch_add(1, Relaxed);
     let frame = crate::frame::current();
     let mut traced_wait = None;
@@ -3401,6 +3460,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
         let entry = Entry {
             key,
             first,
+            fade: fade.into(),
             serial,
             kind: LEVELS,
             shape,
@@ -3498,6 +3558,54 @@ fn handle_sent_in(r: &mut Registry, handle: u64, hosted: &Arc<Hosted>) -> bool {
     true
 }
 
+/// The registry's entries for the fades of new detail (`crate::mips::fade`):
+/// what `f` asks and sets of them under the registry's lock. The staged views
+/// of the handles whose entry changed are made again at their next use; the
+/// title slots showing them are returned, for the drain to make again.
+pub(crate) fn fade_entries(f: impl FnOnce(&mut FadeEntries<'_>)) -> Vec<u64> {
+    let (changed, slots) = with_registry(|r| {
+        let mut entries = FadeEntries { r, changed: Vec::new(), slots: Vec::new() };
+        f(&mut entries);
+        (entries.changed, entries.slots)
+    });
+    crate::descriptor::stage::mips_changed(&changed);
+    slots
+}
+
+pub(crate) struct FadeEntries<'a> {
+    r: &'a mut Registry,
+    changed: Vec<u64>,
+    slots: Vec<u64>,
+}
+
+impl crate::mips::fade::Entries for FadeEntries<'_> {
+    fn state(&self, handle: u64, id: u64) -> crate::mips::fade::State {
+        use crate::mips::fade::State;
+        match self.r.entries.get(&handle) {
+            Some(e) if e.fade.id == id && e.fade.asked.load(Relaxed) && e.hosted.copied_before_any_reader() => State::Ready,
+            None if !self.r.waiting.contains_key(&handle) => State::Gone,
+            _ => State::Waiting,
+        }
+    }
+
+    fn set(&mut self, handle: u64, above: u32) -> usize {
+        for waiting in self.r.waiting.get_mut(&handle).into_iter().flatten().filter(|_| above == 0) {
+            waiting.fade.above = 0;
+        }
+        let Some(e) = self.r.entries.get_mut(&handle) else { return 0 };
+        if e.fade.above == above {
+            return 0;
+        }
+        e.fade.above = above;
+        self.changed.push(handle);
+        let before = self.slots.len();
+        if let Some(showing) = self.r.by_address.get(&handle) {
+            self.slots.extend(showing.iter().map(|(slot, _)| *slot));
+        }
+        self.slots.len() - before
+    }
+}
+
 /// The title slots whose host slot shows a texture of the entry at
 /// `address` (a mip handle's, `crate::mips`).
 pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
@@ -3549,7 +3657,7 @@ mod registry_tests {
         let entry = |hosted: &Arc<Hosted>, serial| {
             hosted.enter();
             Entry {
-                key, first: 0, serial, kind: LEVELS, shape: shape.clone(), hosted: hosted.clone(),
+                key, first: 0, fade: Default::default(), serial, kind: LEVELS, shape: shape.clone(), hosted: hosted.clone(),
                 hash: None, frame: 0,
                 #[cfg(feature = "diagnostics")]
                 chain: Default::default(),
@@ -6989,7 +7097,7 @@ fn same_placed_record_promotes_live_and_staged_srvs_twice() {
     with_registry(|r| {
         hosted.enter();
         r.entries.insert(address, Entry {
-            key, first: 0, serial: 1, kind: NEW, shape, hosted,
+            key, first: 0, fade: Default::default(), serial: 1, kind: NEW, shape, hosted,
             hash: None, frame: 0,
             #[cfg(feature = "diagnostics")]
             chain: Default::default(),
@@ -7026,4 +7134,102 @@ fn same_placed_record_promotes_live_and_staged_srvs_twice() {
             previous = Some(taken.index());
         }
     });
+}
+
+#[cfg(test)]
+mod fade_tests {
+    use super::*;
+    use crate::mips::fade::{Entries, STEPS, Shown as Fade, State};
+
+    /// A view of every level of a 2D texture from `first` on, `count` of them.
+    fn words(first: u32, count: u32) -> [u32; 10] {
+        [28, 4, 0x1688, 0, first, count, 0, 0, 0, 0]
+    }
+
+    #[test]
+    fn a_fade_moves_the_views_first_level_and_clamps_the_part() {
+        // A texture filled from title level 2 on (its host level 0), 8 levels.
+        let show = |above: u32, w: [u32; 10], base: u32, held: u32, levels: u32| {
+            let mut w = w;
+            let (held, part) = faded_from(held, above, base + levels);
+            assert!(held == 0 || from_level(&mut w, base, held, levels));
+            if part > 0 {
+                clamp_part(&mut w, held - base, part, levels);
+            }
+            (w[4], w[5], f32::from_bits(w[7]))
+        };
+        let all = words(2, u32::MAX);
+        assert_eq!(show(0, all, 2, 2, 8), (0, u32::MAX, 0.0), "no fade: as it was");
+        assert_eq!(show(2 * STEPS, all, 2, 2, 8), (2, u32::MAX, 0.0), "whole levels need no clamp");
+        // The clamp never passes the view's first level by a whole one: a
+        // fetch or gather of that level reads it.
+        for above in 1..7 * STEPS {
+            let (first, _, clamp) = show(above, all, 2, 2, 8);
+            assert_eq!(first, above / STEPS);
+            if above % STEPS > 0 && first < 7 {
+                assert_eq!(clamp, above as f32 / STEPS as f32);
+            }
+            assert!(clamp - (first as f32) < 1.0);
+        }
+        // Never past the last level, of the texture or of the view.
+        assert_eq!(show(20 * STEPS + 3, all, 2, 2, 8), (7, u32::MAX, 0.0));
+        assert_eq!(show(STEPS + 4, words(2, 2), 2, 2, 8), (1, 1, 0.0));
+        assert_eq!(show(4, words(2, 1), 2, 2, 8), (0, 1, 0.0));
+        // A view of softer levels only is left alone.
+        assert_eq!(show(STEPS + 4, words(5, 3), 2, 2, 8), (3, 3, 0.0));
+        // A host texture with levels ahead of those filled (base 0, held 2).
+        assert_eq!(show(STEPS / 2, all, 0, 2, 10), (2, u32::MAX, 2.5));
+        // From title level 0: nothing is moved for a whole texture.
+        assert_eq!(show(STEPS / 2, words(0, u32::MAX), 0, 0, 10), (0, u32::MAX, 0.5));
+    }
+
+    #[test]
+    fn a_step_changes_the_entry_and_names_its_slots_once_the_new_texture_is_there() {
+        let handle = crate::mips::HANDLE | (9 << 24) | 0x00fa_de01;
+        let key = [3, 0, 0, 0, 64, 0, 64, (7 << 16) | 1, 28, 1, 0, 0x109, 0, 0];
+        let shape = handle_shape(&key, 1).unwrap();
+        let old = Hosted::for_test(1);
+        let new = Hosted::for_test(1);
+        old.set_sent(1);
+        handle_shows(handle, key, 2, shape.clone(), old.clone());
+        let mut view = [0u32; 16];
+        view[..10].copy_from_slice(&words(1, u32::MAX));
+        (view[10], view[11]) = (handle as u32, (handle >> 32) as u32);
+        let view = View::placed(false, key, view);
+        with_registry(|r| {
+            let found = find(r, &view);
+            r.show(77, &view, &found);
+        });
+        handle_shows_faded(handle, key, 1, shape, new.clone(), Fade { id: 5, above: 12 });
+        // The old texture until the drain that sends the new one's copies.
+        assert!(fade_entries(|e| assert_eq!(e.state(handle, 5), State::Waiting)).is_empty());
+        assert!(Arc::ptr_eq(&lookup(&view).ok().unwrap().0, &old));
+        new.set_sent(1);
+        handles_sent(&[(handle, new.clone())]);
+        // The title shows a new range at the old finest level first (here 3,
+        // softer than the fade's 2.5): the clock waits for the new one.
+        let View::Placed(_, resource, desc) = &view else { unreachable!() };
+        let mut soft = **desc;
+        soft[4] = 3;
+        let soft = View::placed(false, **resource, soft);
+        assert!(lookup(&soft).is_ok());
+        assert!(fade_entries(|e| assert_eq!(e.state(handle, 5), State::Waiting)).is_empty());
+        let (shown, w) = lookup(&view).ok().unwrap();
+        assert!(Arc::ptr_eq(&shown, &new));
+        assert_eq!((w[4], f32::from_bits(w[7])), (1, 1.5));
+        let slots = fade_entries(|e| {
+            assert_eq!(e.state(handle, 5), State::Ready);
+            assert_eq!(e.state(handle, 4), State::Waiting);
+            assert_eq!((e.set(handle, 4), e.set(handle, 4)), (1, 0), "the same step writes nothing");
+        });
+        assert_eq!(slots, [77]);
+        let (_, w) = lookup(&view).ok().unwrap();
+        assert_eq!((w[4], f32::from_bits(w[7])), (0, 0.5));
+        fade_entries(|e| drop(e.set(handle, 0)));
+        let (_, w) = lookup(&view).ok().unwrap();
+        assert_eq!((w[4], w[7]), (0, 0));
+        with_registry(|r| r.forget_slot(77));
+        handle_released(handle);
+        assert!(fade_entries(|e| assert_eq!(e.state(handle, 5), State::Gone)).is_empty());
+    }
 }

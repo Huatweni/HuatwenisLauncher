@@ -56,7 +56,7 @@ impl AppState {
     }
 
     fn reload_presets(&mut self) {
-        self.presets.users = pre::list(&self.preset_dir());
+        self.presets.users = pre::catalog(&self.preset_dir());
         self.presets.loaded = true;
         let pages = self.presets.users.len().div_ceil(ROWS_PER_PAGE).max(1);
         self.presets.page = self.presets.page.min(pages - 1);
@@ -243,6 +243,9 @@ impl AppState {
             let confirm = self.presets.confirm == Some(*i);
             self.btn_on(p, base, Rect::new(list.right() - 330., y + 5., 90., 34.), "Apply", Tone::Secondary, SURFACE);
             self.btn_on(p, base + 1, Rect::new(list.right() - 232., y + 5., 90., 34.), "Export", Tone::Ghost, SURFACE);
+            if self.presets.users[*i].bundled {
+                continue;
+            }
             self.btn_on(
                 p,
                 base + 2,
@@ -364,7 +367,7 @@ impl AppState {
                 match (id - USER) % 4 {
                     0 => self.apply_user_preset(i)?,
                     1 => return Ok(Action::Reveal(self.export_user_preset(i)?)),
-                    2 => {
+                    2 if self.presets.users.get(i).is_some_and(|p| !p.bundled) => {
                         if self.presets.confirm == Some(i) {
                             let key = self.presets.users.get(i).map(|u| u.key.clone()).context("Preset not found")?;
                             pre::delete(&self.preset_dir(), &key)?;

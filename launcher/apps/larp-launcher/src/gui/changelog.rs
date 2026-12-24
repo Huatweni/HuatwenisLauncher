@@ -7,6 +7,19 @@ pub(crate) const CHANGELOG: u32 = 1070;
 /// (version, date, changes), newest first. The first entry is this build's version.
 pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
     (
+        "2.1.9-rc.1",
+        "24 Dec 2026",
+        &[
+            "The sun's shadows are drawn with all four shadow steps at full size. The game used three and halved the size under load, so shadows at mid distance could go out and come back.",
+            "Ray Reconstruction no longer drops out for single frames when the card is busy. That made the picture flick between pixelated and normal.",
+            "Textures seen a moment ago are not faded in again. That replay looked like flicking between blurry and sharp.",
+            "The detailed fps counter shows the render size, the output size and the upscaler.",
+            "New presets under My presets: Huatweni 8 Stable 30, Huatweni 7 Native FPS VRR and YouTube1. All nine come with the launcher.",
+            "Detail while driving requests finer textures earlier and removes the speed limit on texture detail.",
+            "Fade in detail blends in newly loaded textures. Both options start on under Visuals & Add-ons.",
+        ],
+    ),
+    (
         "2.1.8",
         "23 Dec 2026",
         &[

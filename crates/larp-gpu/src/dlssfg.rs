@@ -4295,6 +4295,9 @@ fn present_frame(
                 prepared = warp.prepare(host, list, fence, capture, captured_state, &pictures.kept, &inputs.copies.depth, motion, inputs.depth_inverted);
             }
             bare_used = prepared;
+            // The input can also be HUD-less through Ditto's separate
+            // interface pass. Classify that case once its inputs are known.
+            let reset_before_interface = reset;
             reset |= bare_used != was_bare;
             let hudless = if bare_used {
                 if warp_uses_kept { None } else { warp_capture }
@@ -4372,6 +4375,8 @@ fn present_frame(
                             }
                         });
                         let [right, up, forward, position] = view.axes();
+                        let input_bare = bare_used || bare.is_some();
+                        reset = interface_history_reset(reset_before_interface, was_bare, input_bare);
                         let frame = crate::fsrfg::Frame {
                             swap_chain,
                             depth: &inputs.copies.depth,
@@ -4401,8 +4406,10 @@ fn present_frame(
                                 if !SAID.swap(true, Relaxed) {
                                     tracing::warn!("DittoSR frame generation: the interface not put back ({why})");
                                 }
+                                failure = Some(why.to_string());
                             }
                         }
+                        bare_used = input_bare;
                     }
                     Of::Mvfg(context) => {
                         let frame = crate::mvfg::Frame {
@@ -4613,6 +4620,19 @@ fn present_frame(
     wake_pacer();
     maybe_emit_native_fg_state(generator, asked_raw, each, false, pic_bytes);
     true
+}
+
+fn interface_history_reset(reset: bool, previous: bool, current: bool) -> bool {
+    reset || previous != current
+}
+
+#[test]
+fn interface_history_resets_in_both_directions() {
+    for previous in [false, true] {
+        assert!(!interface_history_reset(false, previous, previous));
+        assert!(interface_history_reset(false, previous, !previous));
+        assert!(interface_history_reset(true, previous, previous));
+    }
 }
 
 #[inline]

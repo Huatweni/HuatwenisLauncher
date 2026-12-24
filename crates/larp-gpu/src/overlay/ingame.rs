@@ -1061,7 +1061,15 @@ impl Ingame {
         } else {
             larp_ingame_ui::line::Line::new()
         };
+        let (render, output, live_upscaler, quality) = crate::dlss::hud::read(
+            self.shell.hud_mode() == larp_ingame_ui::HudMode::Expanded,
+            [target.width, target.height],
+        );
         self.shell.set_perf_status(PerfStatus {
+            render,
+            output,
+            live_upscaler,
+            quality,
             fg,
             fg_factor,
             fg_name,

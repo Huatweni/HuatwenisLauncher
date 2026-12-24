@@ -2,6 +2,46 @@
 
 ---
 
+## Driving detail (2.1.9-test1)
+
+Restart the game after changing these options. The first settings apply logs the original and effective distance values in play.log.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `LARP_DRIVING_DETAIL` | `1` | Detail while driving. Set to `0` to restore the original speed rule, disable look-ahead and use 2.1.8 distance defaults. |
+| `LARP_MIP_FADE` | `1` | Blend finer detail over 0.30 to 0.45 seconds from its first request. Coarser levels switch immediately. Detail that was shown within the last 30 seconds comes back sharp at once, without a fade. Set to `0` to skip blending. |
+| `LARP_POPIN_TRACE` | `1` | Report waits, cache and fade activity every 30 seconds. Set to `0` to disable. |
+| `LARP_KEPT_ROOM` | `1` | Let the texture cache grow when video memory is available. Set to `0` for the previous fixed limit. |
+| `LARP_KEPT_FINER` | `1` | Reuse a cached finer texture to supply a coarser one on the GPU. Set to `0` to disable reuse. |
+| `LARP_KEPT_DETAIL` | `1` | Give recently used fine texture levels a second chance before eviction. Set to `0` to disable this preference. |
+| `LARP_STREAM_SPEED_RULE` | `off` | Disable the speed restriction. Use `soft` for a reduced effect or `title` for the original rule. |
+| `LARP_STREAM_LOOK_AHEAD` | `1.25` | Seconds ahead of the vehicle, up to 4 seconds and 60 metres. Set to `0` to disable. |
+| `LARP_STREAM_BAND_HOLD` | `1` | Keep a detail level a little beyond its switching distance to reduce repeated changes near the boundary. Set to `0` to disable. |
+| `LARP_OBJECT_DISTANCE_LEAST` | `1` | Least value of the game's own factor for the place and the hour on the distances at which objects change their model. The game lowers it in dense areas, so objects changed closer to the player on parts of a drive. The values per kind of object (small ones that stand alone fell from 0.80 to 0.32) do not go below the game's defaults either. Lower values allow more of that, `0` or `title` restores it. |
+| `LARP_DETAIL_DISTANCE` | `1` | Set to `0` to disable automatic texture, grass and small object distance adjustments, including 2.1.8 defaults. |
+
+Explicit settings take priority. With both distance switches on, neutral building and object texture scales move from 1 to 1.25, HD and material scales rise by 12.5%, grass distance rises by 6.25% and the small object cutoff falls from 1 to 0.9375. These changes can increase memory use and drawing work. View distance, tree quality and shadow quality remain separate.
+
+Object transitions use a separate pixel mask. If the matching pipeline is still compiling, the renderer can briefly draw the whole object. For diagnosis, `LARP_QUAD_VARIANT_WAIT=1` lets transient masked draws share a 1 ms wait budget per frame. By default they use the base pipeline immediately if necessary. Persistent targets retain their normal wait. It cannot repair failed shader translation.
+
+## Water, lighting and memory (2.1.9-test1)
+
+These options start on. Set one to `0` and restart the game to test the previous behavior.
+
+| Variable | Effect when enabled |
+|---|---|
+| `LARP_WATER_RESOLVE` | Use the full-resolution water record when the half-resolution record is empty. |
+| `LARP_WATER_COLOUR` | Give R11G11B10 water colour data separate storage when the memory budget allows. |
+| `LARP_RAIN_FIX` | Restore rain and match it to the sky. |
+| `LARP_GI_TILE_RESTORE` | Repair the global illumination tile list. |
+| `LARP_IDLE_TEXTURE_RECLAIM` | Release idle texture copies when frame generation or sharpening is off. |
+
+### Sun shadows and crash guards
+
+`LARP_CSM_FULL_FRUSTUM=0` restores the smaller near-shadow region. The sun's shadows are drawn with all four shadow steps at full resolution, whatever the load. The game's own rule allows three steps and halves the resolution under load. `LARP_CSM_NO_HALFRES=0` lets the game lower them again, as before 2.1.9-rc.1 (faster under load, but shadows at mid distance can be missing until you are close). Optional `LARP_CSM_LAMBDA` adjusts the cascade split (0.10 to 0.99, stock 0.90), and `LARP_CSM_RES` accepts multiples of 256 from 1024 to 4096. Higher resolution can cost video memory and frame time.
+
+Retail crash guards check the executable before applying. Set an individual switch to `0` to disable it. Pool safeguards use `LARP_FWPOOL_GUARD` and `LARP_WORKER_POOL_ROOM`. Teardown, teleport and job safeguards use `LARP_NULL_GUARDS`, `LARP_FLIP_GUARD` and `LARP_STALE_JOB_GUARD`. Use `LARP_SMALLPOOL_SCALE=1` for the original small pool size (default multiplier 4). The model check uses `LARP_MODEL_NONE_GUARD`. Glass and entity handling use `LARP_GLASS_SCENE_FIX` and `LARP_ENTITY_COMPONENT_GUARD`.
+
 ## 1. CLI Subcommands (`larp.exe`)
 
 | Command | Description |

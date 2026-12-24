@@ -750,7 +750,7 @@ impl LmbConfig {
             ),
             (
                 "LARP_KEPT_DETAIL",
-                "# LARP_KEPT_DETAIL = \"1\"  # give recent fine mip levels a second chance in the cache\n",
+                "# LARP_KEPT_DETAIL = \"0\"  # disable extra retention of recent fine texture levels\n",
             ),
             (
                 "LARP_DSTORAGE_BARRIER_PRIO",
@@ -762,7 +762,7 @@ impl LmbConfig {
             ),
             (
                 "LARP_POPIN_TRACE",
-                "# LARP_POPIN_TRACE = \"1\"  # log texture changes and waits every 30 seconds\n",
+                "# LARP_POPIN_TRACE = \"0\"  # disable the 30-second texture wait, cache and fade report\n",
             ),
             (
                 "LARP_PREWARM_TIER",
@@ -2604,10 +2604,10 @@ future_ui_flag = \"keep\"\n";
         assert!(out.contains("# LARP_DETAIL_DISTANCE = \"0\""));
         assert!(out.contains("# LARP_DSTORAGE_MIP_PRIORITY = \"0\""));
         assert!(out.contains("# LARP_DSTORAGE_TRACE = \"1\""));
-        assert!(out.contains("# LARP_KEPT_DETAIL = \"1\""));
+        assert!(out.contains("# LARP_KEPT_DETAIL = \"0\""));
         assert!(out.contains("# LARP_DSTORAGE_BARRIER_PRIO = \"0\""));
         assert!(out.contains("# LARP_SHADOW_TRACE = \"1\""));
-        assert!(out.contains("# LARP_POPIN_TRACE = \"1\""));
+        assert!(out.contains("# LARP_POPIN_TRACE = \"0\""));
         assert!(out.contains("# LARP_KEPT_MID_LIMIT = \"0\""));
         assert_eq!(LmbConfig::parse(&out).unwrap(), cfg);
 

@@ -1014,6 +1014,31 @@ fn whole_in_tiles(desc: &D3D12_RESOURCE_DESC, tier: i32) -> bool {
         || (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && tier < D3D12_TILED_RESOURCES_TIER_3.0)
 }
 
+// Water samples the previous frame's scene colour after other pools have started
+// writing. Both our placed and tiled packers consult this symmetric matrix.
+// Only spend the extra space when it leaves the streaming reserve untouched.
+fn separate_water_colour(
+    descs: &[D3D12_RESOURCE_DESC],
+    sizes: &[u64],
+    shares: &mut [Vec<bool>],
+    room: u64,
+) -> u64 {
+    let water = |i: usize| descs[i].Format == DXGI_FORMAT_R11G11B10_FLOAT;
+    let cost = (0..descs.len())
+        .filter(|&i| water(i) && shares[i].iter().any(|&v| v))
+        .fold(0u64, |sum, i| sum.saturating_add(sizes[i]));
+    if cost == 0 || cost > room {
+        return 0;
+    }
+    for i in (0..descs.len()).filter(|&i| water(i)) {
+        shares[i].fill(false);
+        for row in &mut *shares {
+            row[i] = false;
+        }
+    }
+    cost
+}
+
 fn isolate(
     descs: &[D3D12_RESOURCE_DESC],
     sizes: &[u64],
@@ -1366,6 +1391,15 @@ fn lay_out(
     let sizes: Vec<u64> = ones.iter().map(|o| o.size).collect();
     let covered: Vec<Vec<bool>> = ones.iter().zip(&pages_of).map(|(o, pages)| covered_pages(pages, &o.spans)).collect();
     let mut isolated = isolate(&descs, &sizes, &pages_of, &covered, &mut shares);
+    if let Some(f) = figures
+        && std::env::var("LARP_WATER_COLOUR").as_deref() != Ok("0")
+    {
+        let room = f.target().saturating_sub(f.used).saturating_sub(f.reserve());
+        let bytes = separate_water_colour(&descs, &sizes, &mut shares, room);
+        if bytes > 0 {
+            tracing::info!(bytes, tiled, "alias pool: protected previous scene colour for water");
+        }
+    }
     // Alias-pool overlap guard: two alias-pool members
     // that share a console physical page usually overlap on only part of their bytes,
     // and the title reads retained bytes from the non-overlapping part even across an
@@ -1929,6 +1963,23 @@ mod tiled_tests {
                 "a shared tile holds members with no fully covered common page: {there:?}"
             );
         }
+    }
+
+    #[test]
+    fn water_colour_keeps_streaming_reserve_and_other_aliases() {
+        let pages = vec![vec![[1, 0]]; 3];
+        let mut shares = shares_of(&pages);
+        let mut descs = [texture(DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_NONE); 3];
+        descs[0].Format = DXGI_FORMAT_R11G11B10_FLOAT;
+        assert_eq!(separate_water_colour(&descs, &[T; 3], &mut shares, T - 1), 0);
+        assert_eq!(shares, shares_of(&pages));
+        assert_eq!(separate_water_colour(&descs, &[T; 3], &mut shares, T), T);
+        assert_eq!(shares[0], [false; 3]);
+        assert!(!shares[1][0] && !shares[2][0] && shares[1][2] && shares[2][1]);
+        let sizes = [(T, T); 3];
+        let (offsets, maps, top) = layout(&sizes, &[false; 3], &pages, &shares);
+        let on = tiles_of_layout(&sizes, &[false; 3], &offsets, &maps, top);
+        assert_tiles_shared_only_by_sharers(&on, &shares);
     }
 
     fn pair_tiles(on: &[Vec<usize>], i: usize, j: usize) -> u32 {

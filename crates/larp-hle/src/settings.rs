@@ -608,6 +608,22 @@ fn detail_distance(key: &str, title: Option<f64>, enabled: bool) -> Option<f64> 
         .then_some(1.125)
 }
 
+// Only touch known neutral scales. Avoid multiplying the global scale as
+// well as each category, or changing the much larger distant SLOD tiers.
+fn driving_distance(key: &str, title: Option<f64>) -> Option<f64> {
+    let (neutral, target) = match key {
+        "tex_lod_scale_objects" | "tex_lod_scale_buildings" => (1.0, 1.25),
+        "tex_lod_scale_hd" | "tex_lod_scale_orphan_hd" => (1.0, 1.125),
+        "tex_lod_scale_mat_high" => (0.25, 0.28125),
+        "tex_lod_scale_mat_med" => (0.5, 0.5625),
+        "tex_lod_scale_mat_low" => (1.0, 1.125),
+        "grass_lod" => (1.0, 1.0625),
+        "small_cull_threshold" => (1.0, 0.9375),
+        _ => return None,
+    };
+    (title == Some(neutral)).then_some(target)
+}
+
 fn effective_block_value(
     key: &str,
     explicit: Option<f64>,
@@ -640,6 +656,13 @@ fn effective_block_value(
     let enabled = *DETAIL.get_or_init(|| {
         std::env::var("LARP_DETAIL_DISTANCE").map_or(true, |v| v.trim() == "1")
     });
+    static DRIVING: OnceLock<bool> = OnceLock::new();
+    let driving = *DRIVING.get_or_init(|| {
+        std::env::var("LARP_DRIVING_DETAIL").map_or(true, |v| v.trim() != "0")
+    });
+    if enabled && driving {
+        return floor(key, driving_distance(key, title), title);
+    }
     floor(key, detail_distance(key, title, enabled), title)
 }
 
@@ -1934,6 +1957,7 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    let mut distances = Vec::new();
     let mut ours = Vec::new();
     let mut startup_frame_rate: Option<u32> = None;
     let ext_upscaler = larp_gpu::dlss::external_active();
@@ -1958,6 +1982,13 @@ pub unsafe fn applying(block: *mut u8) {
         }
         if o.def.key == "lod_scale" {
             lod_want(effective);
+        }
+        if first && (o.def.key.starts_with("tex_lod_scale_") || matches!(o.def.key,
+            "lod_scale" | "grass_lod" | "tree_quality" | "imposter_quality" | "vehicle_lod_bias"
+            | "small_cull_threshold" | "max_tex_upgrades_per_frame" | "texture_streaming_quality"
+            | "directional_shadow_quality" | "shadow_long_shadows" | "directional_screen_space_shadow_quality"
+        )) {
+            distances.push(format!("{}={was}->{}", o.def.key, effective.unwrap_or(was)));
         }
         if let Some(v) = effective {
             // SAFETY: as above, and writable (the caller).
@@ -1991,6 +2022,9 @@ pub unsafe fn applying(block: *mut u8) {
         larp_gpu::frame::apply_startup_fps(Some(fps));
     }
     if first {
+        println!(
+            "settings       detail (title->effective) {}", distances.join(" ")
+        );
         println!(
             "settings       the title's first settings apply: {}",
             if ours.is_empty() {
@@ -2307,6 +2341,25 @@ mod tests {
     /// ours goes in); an explicit 0, 1 or 2 is written over it. Either way
     /// the title's value is read first. The only test of this module that
     /// sets [`super::STATE`].
+    #[test]
+    fn driving_defaults_are_fixed_and_preserve_overrides() {
+        for (key, initial, target) in [
+            ("tex_lod_scale_objects", 1.0, 1.25),
+            ("tex_lod_scale_mat_high", 0.25, 0.28125),
+            ("tex_lod_scale_mat_med", 0.5, 0.5625),
+            ("tex_lod_scale_mat_low", 1.0, 1.125),
+            ("tex_lod_scale_hd", 1.0, 1.125),
+            ("grass_lod", 1.0, 1.0625),
+            ("small_cull_threshold", 1.0, 0.9375),
+        ] {
+            assert_eq!(super::driving_distance(key, Some(initial)), Some(target));
+            assert_eq!(super::driving_distance(key, Some(target)), None);
+            assert_eq!(super::driving_distance(key, None), None);
+            assert_eq!(super::effective_block_value(key, Some(0.75), false, false, Some(initial), false), Some(0.75));
+        }
+        assert_eq!(super::driving_distance("lod_scale", Some(0.8)), None);
+    }
+
     #[test]
     fn detail_distance_only_moves_neutral_unset_category_scales() {
         for key in ["tex_lod_scale_objects", "tex_lod_scale_buildings"] {

@@ -1,5 +1,5 @@
-//! Pop-in trace (`LARP_POPIN_TRACE=1`, off by default): how long the title
-//! waits, on the layer's side, for the levels it asked for.
+//! Pop-in trace (`LARP_POPIN_TRACE`, on by default; `0` = off): how long the
+//! title waits, on the layer's side, for the levels it asked for.
 //!
 //! Every change of a mip handle ([`super::hand_out`], [`super::set_levels`])
 //! is counted by its class (a first load, a sharper level set, a softer
@@ -8,8 +8,10 @@
 //! detiled, `super::complete`) is its wait; the waits of read changes go
 //! into a histogram per class. Every 30 s, at a submission, one line says
 //! the counts and the waits of the last 30 s and of the run, with the kept
-//! store's bytes against its limit. Nothing here touches a texture: off,
-//! each call is one relaxed load.
+//! store's bytes against its limit, the changes made of a finer kept texture,
+//! the kept textures dropped that a finer one covered, and the fades of new
+//! detail ([`super::fade`]). Nothing here touches a texture: off, each call is
+//! one relaxed load.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -60,16 +62,13 @@ static NEXT_LINE: AtomicU64 = AtomicU64::new(0);
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_on(std::env::var("LARP_POPIN_TRACE").ok().as_deref());
-        if on {
-            tracing::info!("pop-in trace: mip change waits every 30 s (LARP_POPIN_TRACE=1)");
-        }
-        on
+        parse_on(std::env::var("LARP_POPIN_TRACE").ok().as_deref())
     })
 }
 
+/// On unless turned off.
 fn parse_on(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
 }
 
 fn now_ms() -> u64 {
@@ -162,13 +161,28 @@ fn class_text(c: &Counts, i: usize, take: bool) -> String {
 }
 
 static DEFERRED: AtomicU64 = AtomicU64::new(0);
+static FROM_FINER: AtomicU64 = AtomicU64::new(0);
+static COVERED_DROPPED: AtomicU64 = AtomicU64::new(0);
 
+/// A change's levels are copied from a finer kept texture, not read.
+pub(super) fn made_from_finer() {
+    FROM_FINER.fetch_add(1, Relaxed);
+}
+
+/// A kept texture a finer one of the store covers was dropped.
+pub(super) fn covered_dropped() {
+    COVERED_DROPPED.fetch_add(1, Relaxed);
+}
+
+/// `LARP_KEPT_DETAIL` (default on; `0` = off): a kept texture of a finest
+/// level let go under 45 frames ago is passed over for the next, at most four
+/// a frame and never past the limit.
 pub(super) fn detail_enabled() -> bool {
     static DETAIL: OnceLock<bool> = OnceLock::new();
     *DETAIL.get_or_init(|| {
         let enabled = parse_on(std::env::var("LARP_KEPT_DETAIL").ok().as_deref());
         if enabled {
-            tracing::info!("LARP_KEPT_DETAIL=1: bounded second chance for recent fine mip levels");
+            tracing::info!("LARP_KEPT_DETAIL (default on): bounded second chance for recent fine mip levels");
         }
         enabled
     })
@@ -197,10 +211,14 @@ pub(super) fn tick(kept_bytes: u64, kept_limit: u64) {
         names.iter().enumerate().map(|(i, n)| format!("{n}: {}", class_text(c, i, take))).collect::<Vec<_>>().join("; ")
     };
     tracing::info!(
-        "pop-in trace (LARP_POPIN_TRACE=1): kept {} / {} MB; the last 30 s: {}; the run: {}; detail deferrals: {}",
+        "pop-in trace (LARP_POPIN_TRACE): kept {} / {} MB; the last 30 s: {}; made of a finer kept texture {}, kept ones \
+         covered by a finer one dropped {}; {}; the run: {}; detail deferrals: {}",
         kept_bytes >> 20,
         kept_limit >> 20,
         part(&WINDOW, true),
+        FROM_FINER.swap(0, Relaxed),
+        COVERED_DROPPED.swap(0, Relaxed),
+        super::fade::line(),
         part(&RUN, false),
         DEFERRED.load(Relaxed),
     );
@@ -211,10 +229,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn trace_is_opt_in() {
-        assert!(!parse_on(None));
+    fn trace_is_on_unless_turned_off() {
+        assert!(parse_on(None));
         assert!(!parse_on(Some("0")));
-        assert!(!parse_on(Some("")));
+        assert!(!parse_on(Some(" Off ")));
         assert!(parse_on(Some("1")));
         assert!(parse_on(Some(" ON ")));
     }

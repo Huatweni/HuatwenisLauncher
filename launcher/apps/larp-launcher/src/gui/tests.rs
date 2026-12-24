@@ -6,6 +6,23 @@ use smoke::{click, fixture, frame};
 use std::sync::{Mutex, atomic::AtomicBool};
 
 #[test]
+fn driving_switches_roundtrip_independently() {
+    for (name, env) in [("driving_detail", "LARP_DRIVING_DETAIL"), ("mip_fade", "LARP_MIP_FADE")] {
+        let row = &ROWS[key(name)];
+        let mut cfg = LmbConfig::default();
+        cfg.graphics.view_distance = "0.80".into();
+        assert_eq!((row.get)(&cfg), "on");
+        (row.set)(&mut cfg, "off");
+        cfg = LmbConfig::parse(&cfg.serialize()).unwrap();
+        assert_eq!((row.get)(&cfg), "off");
+        assert_eq!(cfg.overrides[env], "0");
+        assert_eq!(cfg.graphics.view_distance, "0.80");
+        (row.set)(&mut cfg, "on");
+        assert!(!cfg.overrides.contains_key(env));
+    }
+}
+
+#[test]
 fn first_person_fov_roundtrip() {
     let row = &ROWS[key("first_person_fov")];
     let mut cfg = LmbConfig::default();
@@ -419,6 +436,8 @@ fn graphics_core_is_three_plain_rows_and_the_rest_lives_in_advanced() -> Result<
             "heatwave",
             "motion_blur",
             "view_distance",
+            "driving_detail",
+            "mip_fade",
             "crowd_density",
             "traffic_density",
             "movies",

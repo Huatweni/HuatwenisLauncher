@@ -1,4 +1,6 @@
-# Huatweni's Launcher 2.1.8
+# Huatweni's Launcher 2.1.9-rc.1
+
+This release candidate draws sun shadows with all four shadow steps, keeps Ray Reconstruction on when the card is busy, stops recently shown textures from fading in again and adds the **Stable 30** and **YouTube1** presets. **Detail while driving** and **Fade in detail** under Visuals & Add-ons start on. Restart the game after changing either option. The installer linked below is still the 2.1.8 stable release. Test builds are on the [releases page](https://github.com/Huatweni/HuatwenisLauncher/releases).
 
 Huatweni's Launcher combines **LMB (larp-more-better)** and **VODKA** in one Windows port. Pick a quality preset, check your system and launch from one window. The installer includes the launcher, engines and runtime support files, plus Huatweni's Menu. Bring your own legally obtained Xbox Series GDK game files.
 

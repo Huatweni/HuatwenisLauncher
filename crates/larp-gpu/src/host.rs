@@ -1165,6 +1165,7 @@ fn sweep() {
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    crate::hudless::reclaim_idle_textures();
     crate::mips::trim_if_needed();
     if bind_spare_trim_on() {
         trim_idle_bind_spares();
@@ -11999,6 +12000,11 @@ impl Host {
         // texture's copies, under the same holds.
         use slow_submit::{Detail, measure};
         measure(Detail::MipSend, || self.mips_send(number, gfx_batch, pending_mips_sent));
+        // New detail on its way in: the next step of its views.
+        let fading = measure(Detail::MipSend, crate::mips::fade::step);
+        for slot in fading {
+            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+        }
         let drain_started = slow_submit::info_start();
         if let Some(drained) = measure(Detail::TexQueue, crate::texevents::take) {
             measure(Detail::TexDrain, || self.texture_drain(number, drained, gfx_batch));
