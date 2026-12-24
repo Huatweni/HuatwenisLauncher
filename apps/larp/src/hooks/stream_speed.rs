@@ -693,6 +693,7 @@ static WATCH: std::sync::Mutex<Option<Watch>> = std::sync::Mutex::new(None);
 
 /// Once a frame of the title's, as it begins.
 fn frame() {
+    super::texture_hold::frame();
     let Some(title) = TITLE.get() else { return };
     let Ok(mut watch) = WATCH.try_lock() else { return };
     let now = Instant::now();

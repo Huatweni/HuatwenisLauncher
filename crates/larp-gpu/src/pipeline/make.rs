@@ -1846,7 +1846,7 @@ fn progress() {
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut finish = BootFinish::default();
-        let mut shown: Option<(u64, u64, bool)> = None;
+        let mut shown: Option<(u64, u64, bool, bool)> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
         let bench = crate::overlay::ingame::bench_mode(std::env::vars());
@@ -1940,9 +1940,12 @@ fn progress() {
                 }
             }
             let loading_screen = !bench && crate::overlay::ingame::on_loading_screen();
-            let look = prewarm_look(hold, waiting, of, loading_screen, show_compile_banner_in_gameplay());
+            let city = !bench && !hold && start_batch_banner(waiting, of, crate::host::world_entered());
+            let look = prewarm_look(hold, waiting, of, loading_screen, city || show_compile_banner_in_gameplay());
             let legacy = match look {
-                Some(look) if native => {
+                // Keep the full boot screen when it owns input. Otherwise draw
+                // the city count directly, independently of the optional HUD.
+                Some(look) if native && !(city && look == PrewarmLook::Banner) => {
                     // While the startup list is still being queued, `made + waiting`
                     // is near `made` and reads as almost done: report the total as
                     // unknown (the screen pulses) until every listed pipeline is queued.
@@ -1963,9 +1966,12 @@ fn progress() {
                     false
                 }
             };
-            if legacy && shown != Some((made, of, loading_cache)) {
-                shown = Some((made, of, loading_cache));
-                crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+            if legacy && shown != Some((made, of, loading_cache, city)) {
+                if city && !shown.is_some_and(|s| s.3) {
+                    tracing::info!(made, of, "startup: preparing city shaders, keep the game open");
+                }
+                shown = Some((made, of, loading_cache, city));
+                crate::overlay::show_at_top(progress_panel(made, of, loading_cache, city));
             } else if !legacy && shown.take().is_some() {
                 crate::overlay::hide_top();
             }
@@ -1982,6 +1988,14 @@ fn progress() {
 /// A batch smaller than this after the hold is not shown: a handful
 /// made in play would flash the bar.
 const SHOWN_FROM: u64 = 10;
+
+// Entering an existing save with only the title cache can queue another
+// 22,868 pipelines. The title already reports play during the black frames.
+// Keep progress visible without holding input or covering first-run menus.
+// Use the batch total so the last few jobs stay visible until the queue drains.
+fn start_batch_banner(waiting: u64, of: u64, entered: bool) -> bool {
+    !entered && waiting > 0 && of >= 1024
+}
 
 pub(crate) fn prewarm_look(hold: bool, waiting: u64, of: u64, loading_screen: bool, banner: bool) -> Option<PrewarmLook> {
     if hold || (waiting > 0 && of >= SHOWN_FROM && loading_screen) {
@@ -2006,15 +2020,15 @@ fn show_compile_banner_in_gameplay() -> bool {
 
 /// The progress panel: the count, and a bar under it, the panel widened
 /// for a title longer than the English one ([`crate::overlay::Panel::fit`]).
-fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Panel {
+fn progress_panel(made: u64, of: u64, loading_cache: bool, city: bool) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
     const COLUMNS: u16 = 40;
     let key = if loading_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" };
-    let title = larp_core::i18n::text(key);
+    let title = if city { "Part 2 - City shaders" } else { larp_core::i18n::text(key) };
     let count = format!("{made} / {of}");
     let count_w = larp_core::i18n::display_width(&count) as u16;
     let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
-    Panel {
+    let mut panel = Panel {
         columns: COLUMNS,
         rows: vec![
             Row {
@@ -2026,8 +2040,14 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
             },
             Row { band: Band::Meter { parts: vec![(filled, [120, 170, 255])], mark: None, thick: 4 }, spans: Vec::new() },
         ],
+    };
+    if city {
+        panel.rows.push(Row {
+            band: Band::Plain,
+            spans: vec![Span { column: 0, text: "Please keep the game open.".into(), tone: Tone::Text }],
+        });
     }
-    .fit(COLUMNS)
+    panel.fit(COLUMNS)
 }
 
 /// Title pipelines created (with shaders): graphics and mesh, compute.
@@ -3565,6 +3585,27 @@ mod tests {
     fn a_second_boot_prewarm_after_the_hold_shows_the_boot_screen_while_the_title_loads() {
         assert_eq!(prewarm_look(false, 10_316, 22_866, true, false), Some(PrewarmLook::Boot));
         assert_eq!(prewarm_look(false, 10_316, 22_866, true, true), Some(PrewarmLook::Boot));
+    }
+
+    #[test]
+    fn large_second_batch_before_world_has_progress_even_when_title_reports_play() {
+        for waiting in [22_868, 1] {
+            let banner = start_batch_banner(waiting, 22_868, false);
+            assert_eq!(prewarm_look(false, waiting, 22_868, false, banner), Some(PrewarmLook::Banner));
+            assert_eq!(prewarm_look(false, waiting, 22_868, true, banner), Some(PrewarmLook::Boot));
+        }
+        assert!(!start_batch_banner(0, 22_868, false));
+        assert!(!start_batch_banner(500, 900, false));
+        assert!(!start_batch_banner(20_000, 22_868, true));
+    }
+
+    #[test]
+    fn city_panel_shows_live_counts_and_explains_the_wait() {
+        let panel = progress_panel(12003, 22868, false, true);
+        assert_eq!(panel.rows[0].spans[0].text, "Part 2 - City shaders");
+        assert_eq!(panel.rows[0].spans[1].text, "12003 / 22868");
+        assert!(panel.rows[2].spans[0].text.contains("keep the game open"));
+        assert_eq!(progress_panel(2, 10, true, false).rows.len(), 2);
     }
 
     #[test]

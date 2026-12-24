@@ -616,6 +616,10 @@ fn detail_distance(key: &str, title: Option<f64>, enabled: bool) -> Option<f64> 
 // Only touch known neutral scales. Avoid multiplying the global scale as
 // well as each category, or changing the much larger distant SLOD tiers.
 fn driving_distance(key: &str, title: Option<f64>) -> Option<f64> {
+    // Series S has its grass at 0.8 of the distance (an f32).
+    if key == "grass_lod" && title.is_some_and(|t| (t - 0.8).abs() < 1e-6) {
+        return Some(0.9);
+    }
     let (neutral, target) = match key {
         "tex_lod_scale_objects" | "tex_lod_scale_buildings" => (1.0, 1.25),
         "tex_lod_scale_hd" | "tex_lod_scale_orphan_hd" => (1.0, 1.125),
@@ -2361,6 +2365,8 @@ mod tests {
             assert_eq!(super::effective_block_value(key, Some(0.75), false, false, Some(initial), false), Some(0.75));
         }
         assert_eq!(super::driving_distance("lod_scale", Some(0.8)), None);
+        assert_eq!(super::driving_distance("grass_lod", Some(f64::from(0.8f32))), Some(0.9));
+        assert_eq!(super::driving_distance("grass_lod", Some(0.9)), None);
     }
 
     #[test]

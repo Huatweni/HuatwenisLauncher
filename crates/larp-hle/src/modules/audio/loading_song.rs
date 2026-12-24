@@ -38,7 +38,7 @@ pub(super) fn enabled() -> bool {
 /// `LARP_LOADING_SONG_VOLUME` in percent. Only the song gets quieter: the game stays muted
 /// under it however low this is.
 fn volume_from(value: Option<&str>) -> f32 {
-    value.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(25.0).clamp(0.0, 100.0) / 100.0
+    value.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(15.0).clamp(0.0, 100.0) / 100.0
 }
 
 fn now() -> u64 {
@@ -118,10 +118,7 @@ pub(super) fn install() {
                     return;
                 };
                 let path = root.join("sfx/loadingscreen.mp3");
-                if !path.is_file() {
-                    return;
-                }
-                if let Err(e) = worker(&HSTRING::from(path.as_path())) {
+                if let Err(e) = worker(&path) {
                     tracing::warn!(%e, "loading song unavailable");
                 }
             })
@@ -131,11 +128,38 @@ pub(super) fn install() {
     });
 }
 
-fn worker(path: &HSTRING) -> Result<()> {
+// Original Sound instrumental. Raw stereo PCM keeps playback independent of
+// optional Windows codecs and avoids extracting files into the install.
+fn loading_audio(path: &std::path::Path) -> (Vec<i16>, WAVEFORMATEX) {
+    if path.is_file() {
+        match load_song(&HSTRING::from(path)) {
+            Ok(song) => return song,
+            Err(e) => tracing::warn!(%e, "using built-in music after custom song decode failed"),
+        }
+    }
+    const RATE: u32 = 24_000;
+    let format = WAVEFORMATEX {
+        wFormatTag: 1,
+        nChannels: 2,
+        nSamplesPerSec: RATE,
+        nAvgBytesPerSec: RATE * 4,
+        nBlockAlign: 4,
+        wBitsPerSample: 16,
+        cbSize: 0,
+    };
+    let pcm = include_bytes!("loading.pcm")
+        .chunks_exact(2)
+        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    (pcm, format)
+}
+
+fn worker(path: &std::path::Path) -> Result<()> {
     // SAFETY: fresh worker thread, release all COM objects before shutdown.
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        let result = load_song(path).and_then(|(pcm, format)| {
+        let (pcm, format) = loading_audio(path);
+        let result = (|| {
             let mut boot = Boot::default();
             let start = now();
             let mut tick = || {
@@ -154,7 +178,7 @@ fn worker(path: &HSTRING) -> Result<()> {
                 }
             }
             play(&pcm, &format, tick)
-        });
+        })();
         CoUninitialize();
         result
     }
@@ -338,6 +362,14 @@ fn play(pcm: &[i16], format: &WAVEFORMATEX, mut tick: impl FnMut() -> Option<f32
 mod tests {
     use super::*;
     #[test]
+    fn missing_song_uses_a_minute_of_stereo_music() {
+        let (pcm, fmt) = loading_audio(std::path::Path::new(""));
+        assert_eq!(fmt.nChannels as usize, 2);
+        assert_eq!(pcm.len(), fmt.nSamplesPerSec as usize * 2 * 60);
+        assert!(pcm.chunks_exact(48_000).all(|s| s.iter().any(|v| v.unsigned_abs() > 100)));
+    }
+
+    #[test]
     fn supplied_mp3() {
         let Some(path) = std::env::var_os("LARP_TEST_MP3") else {
             return;
@@ -374,10 +406,10 @@ mod tests {
     }
     #[test]
     fn volume_is_quiet_by_default_and_bounded() {
-        assert_eq!(volume_from(None), 0.25);
+        assert_eq!(volume_from(None), 0.15);
         assert_eq!(volume_from(Some(" 60 ")), 0.6);
-        assert_eq!(volume_from(Some("loud")), 0.25);
-        assert_eq!(volume_from(Some("NaN")), 0.25);
+        assert_eq!(volume_from(Some("loud")), 0.15);
+        assert_eq!(volume_from(Some("NaN")), 0.15);
         assert_eq!(volume_from(Some("400")), 1.0);
         assert_eq!(volume_from(Some("-5")), 0.0);
     }
