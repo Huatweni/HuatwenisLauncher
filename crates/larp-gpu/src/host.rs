@@ -23914,6 +23914,9 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             self.resize_presenter(p, width, height, format, frame)?;
         }
+        if let Some(plane) = over.first() {
+            crate::ui_half::report((plane.2, plane.3), (width, height));
+        }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let shots = read_now(frame);

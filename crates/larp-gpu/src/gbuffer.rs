@@ -143,6 +143,7 @@ pub(crate) fn targets_bound(formats: &[u32; 9], slots: &[usize; 8], depth: usize
     if larger_current {
         SMALLER_PASSED.fetch_add(1, Relaxed);
     } else {
+        crate::guidekeep::bound();
         for (target, &resource) in GUIDE_TARGETS.iter().zip(&seen.slots) {
             target.store(resource, Relaxed);
         }
@@ -176,6 +177,7 @@ fn keep(all: &mut Vec<Seen>, seen: Seen) {
 /// Forgets the G-buffer seen: at the title's frame reset and when its upscaler context goes, the
 /// targets are made again (a stale one kept ray reconstruction off).
 pub(crate) fn clear() {
+    crate::guidekeep::clear();
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     for target in &GUIDE_TARGETS {
         target.store(0, Relaxed);

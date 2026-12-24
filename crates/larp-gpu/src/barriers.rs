@@ -1252,6 +1252,8 @@ pub(crate) struct Read {
     prior_in_list: Vec<(usize, PriorInList)>,
     promoted_clears: Vec<usize>,
     guide_discard: Option<(usize, [u32; 2], bool)>,
+    /// The guide slot, the entry's copy and the host layout it leaves, where the layout goes.
+    guide_release: Option<(usize, usize, u32)>,
     guide_discard_flag: Option<(usize, [u32; 2], u32)>,
     /// The call is on a direct list, the only kind a target can be cleared
     /// on.
@@ -1286,6 +1288,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.prior_in_list.clear();
     read.promoted_clears.clear();
     read.guide_discard = None;
+    read.guide_release = None;
     read.guide_discard_flag = None;
     #[cfg(feature = "diagnostics")]
     {
@@ -1641,6 +1644,11 @@ impl Read {
                     self.copies.len() - 1
                 }
             };
+            if let Some((slot, _, false)) = self.guide_discard
+                && guide == Some(slot)
+            {
+                self.guide_release = Some((slot, at, before.0));
+            }
             if let Some(twin) = twin {
                 if twin_needs_global(r) {
                     // The shaders' unordered access is the twin's, a texture the
@@ -3105,6 +3113,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         if let Some((slot, layout, kept)) = read.guide_discard {
             crate::gbuffer::guide_discarded(slot, layout, kept, list.id());
+        }
+        if let Some((slot, at, layout)) = read.guide_release
+            && read.direct
+        {
+            crate::guidekeep::releasing(list, slot, &read.copies[at], layout);
         }
         if let Some((slot, layout, flags)) = read.guide_discard_flag {
             crate::gbuffer::guide_discard_flagged(slot, layout, flags, list.id());

@@ -3968,7 +3968,12 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
             hold_feature_on_list(list, feature.clone());
             let guides = if rr {
                 let (guides, camera) = rr_inputs.as_ref()?;
-                let resolved_guides = rr_host_textures?.map(|t| t.inspect(|tex| list.keep(*tex)));
+                let mut resolved_guides = rr_host_textures?.map(|t| t.inspect(|tex| list.keep(*tex)));
+                for (guide, kept) in resolved_guides.iter_mut().zip(&guide_plan.as_ref().ok()?.kept) {
+                    if let Some(kept) = kept {
+                        *guide = Some(kept.as_ref());
+                    }
+                }
                 let [Some(albedo), Some(normals), Some(specular)] = resolved_guides else {
                     return None;
                 };
@@ -4288,22 +4293,42 @@ fn plan_guide_steps(guides: &[Option<(usize, bool, Option<u32>)>]) -> Result<Vec
 #[derive(Default)]
 struct GuidePlan {
     textures: Vec<(ID3D12Resource, u32)>,
+    /// Our copies of the targets the title had released before this dispatch (`crate::guidekeep`).
+    kept: [Option<Arc<ID3D12Resource>>; 3],
 }
 
 fn plan_rr_guides(list: &crate::host::HostList, targets: [This; 3]) -> Result<GuidePlan, GuideUndefined> {
     crate::gbuffer::guides_planned();
+    let mut slot = 0..;
     let copies = targets.map(|target| {
+        let slot = slot.next().unwrap_or(0);
         if target.is_null() {
             return None;
         }
         let placed_alias = crate::resource::alias_of(target).is_some();
         let copy = crate::resource::host_copy(target)?;
-        let layout = list.guide_layout_of_now(&copy, 0);
+        let mut layout = list.guide_layout_of_now(&copy, 0);
+        if !placed_alias && layout == Some(crate::barriers::LAYOUT_UNDEFINED) {
+            layout = crate::guidekeep::alive(slot, copy.recorded_layout0()).or(layout);
+        } else if let Some(layout) = layout {
+            crate::guidekeep::read_in(slot, layout);
+        }
         Some((copy, placed_alias, layout))
     });
-    let keys = copies
+    let mut kept: [Option<Arc<ID3D12Resource>>; 3] = [None, None, None];
+    for (slot, copy) in copies.iter().enumerate() {
+        if let Some((_, false, Some(crate::barriers::LAYOUT_UNDEFINED))) = copy {
+            kept[slot] = crate::guidekeep::take(list, slot);
+        }
+    }
+    let mut keys = copies
         .each_ref()
         .map(|c| c.as_ref().map(|(copy, alias, layout)| (copy.texture.as_raw() as usize, *alias, *layout)));
+    for (key, kept) in keys.iter_mut().zip(&kept) {
+        if let Some(kept) = kept {
+            *key = Some((kept.as_raw() as usize, false, Some(crate::barriers::LAYOUT_COPY_DEST)));
+        }
+    }
     let steps = plan_guide_steps(&keys).inspect_err(|undefined| {
         static SEEN: AtomicU64 = AtomicU64::new(0);
         let seen = SEEN.fetch_add(1, Relaxed);
@@ -4323,9 +4348,12 @@ fn plan_rr_guides(list: &crate::host::HostList, targets: [This; 3]) -> Result<Gu
     })?;
     let textures = steps
         .into_iter()
-        .filter_map(|step| copies[step.at].as_ref().map(|(copy, _, _)| (copy.texture.clone(), step.before)))
+        .filter_map(|step| match &kept[step.at] {
+            Some(kept) => Some((kept.as_ref().clone(), step.before)),
+            None => copies[step.at].as_ref().map(|(copy, _, _)| (copy.texture.clone(), step.before)),
+        })
         .collect();
-    Ok(GuidePlan { textures })
+    Ok(GuidePlan { textures, kept })
 }
 
 fn guide_barriers(plan: &GuidePlan) -> (Vec<crate::barriers::Texture>, Vec<crate::barriers::Texture>) {
@@ -5622,7 +5650,7 @@ mod rr_tests {
                 .unwrap();
         }
         let common = crate::barriers::LAYOUT_COMMON;
-        let plan = GuidePlan { textures: vec![(texture.unwrap(), common)] };
+        let plan = GuidePlan { textures: vec![(texture.unwrap(), common)], kept: [None, None, None] };
         let (to, back) = guide_barriers(&plan);
         assert_eq!((to.len(), back.len()), (1, 1));
         assert_eq!(to[0].sub, GUIDE_SAMPLED_SUB);

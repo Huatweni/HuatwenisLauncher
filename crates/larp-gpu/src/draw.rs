@@ -683,7 +683,6 @@ type RawBinding = (crate::rrraw::state::Token, Option<crate::rrraw::state::BootF
 #[derive(Default)]
 pub(crate) struct State {
     hud_radar_group: u8,
-    half_target: bool,
     null_flat_table: (u32, u64),
     promo_deltas: u32,
     promo_deltas_wide: [u32; 4],
@@ -5127,7 +5126,6 @@ impl State {
         use crate::host::Reuse;
         let State {
             hud_radar_group,
-            half_target,
             null_flat_table,
             promo_deltas,
             promo_deltas_wide,
@@ -5224,7 +5222,6 @@ impl State {
             crate::descriptor::release_dynamic(heap, first, n);
         }
         *hud_radar_group = 0;
-        *half_target = false;
         *null_flat_table = (0, 0);
         *promo_deltas = 0;
         *promo_deltas_wide = [0; 4];
@@ -5705,12 +5702,10 @@ impl State {
         self.bind_cache[0].valid = false;
         self.bind_cache[1].valid = false;
         self.targets.clear();
-        self.half_target = false;
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
         let mut rtv_keys = [v2_bind::OmTargetKey::default(); v2_bind::MAX_RTVS];
         let mut cacheable = true;
-        let mut halves: [usize; 2] = [0, 0];
         let watch_rr = crate::gbuffer::watching();
         let measure_scene = self.target_views.len() >= 6 && crate::dlss::hud::need_scene();
         let watch_gbuffer = watch_rr || measure_scene;
@@ -5744,7 +5739,6 @@ impl State {
                 }
                 continue;
             };
-            halves[usize::from(crate::ui_half::is_halved(texture))] += 1;
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
@@ -5778,7 +5772,6 @@ impl State {
             let texture = crate::resource::host_resource(record.resource)?;
             let depth_desc = record.depth_desc();
             let handle = host.dsv(texture, depth_desc.as_ref())?;
-            halves[usize::from(crate::ui_half::is_halved(texture))] += 1;
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, depth_desc.as_ref());
             let (described, raw_desc) = record.view_key();
@@ -5800,7 +5793,6 @@ impl State {
                 crate::gbuffer::targets_bound(&gbuffer.0, &gbuffer.1, self.depth);
             }
         }
-        self.half_target = crate::ui_half::rescales(halves);
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         let key_slice = &rtv_keys[..rtvs.len().min(v2_bind::MAX_RTVS)];
         emit_targets_dedup(list, &mut self.sent, &rtvs, dsv, key_slice, dsv_key, cacheable);
@@ -9695,13 +9687,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
             list.mark_work();
-            self.with_half_ui(true, |rects, views| {
-                scissors(list, rects);
-                viewports(list, views);
-            }, || {
-                // SAFETY: an open list with everything set; list7 inherits ID3D12GraphicsCommandList6.
-                unsafe { list.list7.DispatchMesh(x, 1, 1) };
-            });
+            // SAFETY: an open list with everything set; list7 inherits ID3D12GraphicsCommandList6.
+            unsafe { list.list7.DispatchMesh(x, 1, 1) };
             if crate::mini_pix::active() {
                 let hp = crate::pipeline::host_pipeline(self.pipeline as This);
                 self.mini_pix_record_draw(list, "dm", hp, "ready", [x, 1, 1], false, None);
@@ -13204,7 +13191,6 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
-            let half = hud.is_none() && frontend.is_none() && self.half_ui(list);
             list.mark_work();
             if rect_mesh {
                 if let Some(param) = bound_pipeline.and_then(|p| p.rect_draw_param) {
@@ -13231,10 +13217,6 @@ impl State {
             }
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
-                viewports(list, &self.viewports);
-            }
-            if half {
-                scissors(list, &self.scissors);
                 viewports(list, &self.viewports);
             }
             #[cfg(feature = "diagnostics")]
@@ -13352,37 +13334,6 @@ impl State {
             bottom: (viewport.TopLeftY + r.bottom as f32 * viewport.Height / 2160.0).ceil() as i32,
         }).collect();
         scissors(list, &rects);
-    }
-
-    fn half_ui(&self, list: &HostList) -> bool {
-        self.set_half_ui(|rects, views| {
-            scissors(list, rects);
-            viewports(list, views);
-        })
-    }
-
-    fn set_half_ui(&self, set: impl FnOnce(&[RECT], &[D3D12_VIEWPORT])) -> bool {
-        if !self.half_target {
-            return false;
-        }
-        let rects: Vec<RECT> = self.scissors.iter().map(crate::ui_half::scissor).collect();
-        let halved: Vec<D3D12_VIEWPORT> = self.viewports.iter().map(crate::ui_half::viewport).collect();
-        set(&rects, &halved);
-        true
-    }
-
-    #[inline(never)]
-    fn with_half_ui(
-        &self,
-        rasterizes: bool,
-        mut set: impl FnMut(&[RECT], &[D3D12_VIEWPORT]),
-        run: impl FnOnce(),
-    ) {
-        let restore = rasterizes && self.set_half_ui(&mut set);
-        run();
-        if restore {
-            set(&self.scissors, &self.viewports);
-        }
     }
 
     fn hud_viewport(&mut self) -> Option<D3D12_VIEWPORT> {
@@ -13675,7 +13626,6 @@ impl State {
                 self.set_hud_scissors(list, viewport);
                 viewports(list, &[viewport]);
             }
-            let half = hud.is_none() && self.half_ui(list);
             list.mark_work();
             let pipeline = if crate::uber_guard::enabled() {
                 crate::pipeline::host_pipeline(self.pipeline as This)
@@ -13686,7 +13636,7 @@ impl State {
             self.run_uber(list, pipeline, false, || unsafe {
                 list.list.DrawIndexedInstanced(indices, instances, first, base, first_instance)
             });
-            if hud.is_some() || half {
+            if hud.is_some() {
                 scissors(list, &self.scissors);
                 viewports(list, &self.viewports);
             }
@@ -14321,37 +14271,32 @@ impl State {
             self.sent.forget(true, *param);
             self.bind_cache[1].valid = false;
         } else {
-            self.with_half_ui(kind != DISPATCH, |rects, views| {
-                scissors(list, rects);
-                viewports(list, views);
-            }, || {
-                // SAFETY: an open list with its scratch buffer and host copies kept alive.
-                unsafe {
-                    if rect_mesh {
-                        if let Some(signature) = bound_p.rect_mesh_sig.as_ref() {
-                            list.list.ExecuteIndirect(
-                                signature,
-                                max,
-                                bounded,
-                                at,
-                                count_resource,
-                                count_offset,
-                            );
-                        }
-                    } else {
-                        with_host_signature(kind, exec_stride, |signature| {
-                            list.list.ExecuteIndirect(
-                                signature,
-                                max,
-                                bounded,
-                                at,
-                                count_resource,
-                                count_offset,
-                            );
-                        });
+            // SAFETY: an open list with its scratch buffer and host copies kept alive.
+            unsafe {
+                if rect_mesh {
+                    if let Some(signature) = bound_p.rect_mesh_sig.as_ref() {
+                        list.list.ExecuteIndirect(
+                            signature,
+                            max,
+                            bounded,
+                            at,
+                            count_resource,
+                            count_offset,
+                        );
                     }
+                } else {
+                    with_host_signature(kind, exec_stride, |signature| {
+                        list.list.ExecuteIndirect(
+                            signature,
+                            max,
+                            bounded,
+                            at,
+                            count_resource,
+                            count_offset,
+                        );
+                    });
                 }
-            });
+            }
             if rect_mesh && let Some(param) = bound_p.rect_draw_param {
                 // ExecuteIndirect CONSTANT overwrote `param` on the GPU.
                 self.sent.forget(false, param);
@@ -17198,36 +17143,6 @@ mod stand_snapshot_tests {
         assert!(null_seen && cbv_seen);
         list.close();
         list.release();
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn mesh_and_graphics_indirect_scope_half_ui_raster_state() {
-    let mut state = State::default();
-    state.scissors.push(RECT { left: 10, top: 20, right: 3840, bottom: 2160 });
-    state.viewports.push(D3D12_VIEWPORT { Width: 3840.0, Height: 2160.0, MaxDepth: 1.0, ..Default::default() });
-    for (draw, rasterizes) in [("mesh", true), ("indirect graphics", true), ("indirect compute", false)] {
-        for half_target in [true, false] {
-            state.half_target = half_target;
-            let calls = std::cell::RefCell::new(Vec::new());
-            state.with_half_ui(
-                rasterizes,
-                |rects, views| {
-                    let [r] = rects else { panic!("expected one scissor") };
-                    let [v] = views else { panic!("expected one viewport") };
-                    calls.borrow_mut().push((r.left, r.top, r.right, r.bottom, v.Width, v.Height));
-                },
-                || calls.borrow_mut().push((0, 0, 0, 0, 0.0, 0.0)),
-            );
-            let ran = (0, 0, 0, 0, 0.0, 0.0);
-            let expected = if rasterizes && half_target {
-                vec![(5, 10, 1920, 1080, 1920.0, 1080.0), ran, (10, 20, 3840, 2160, 3840.0, 2160.0)]
-            } else {
-                vec![ran]
-            };
-            assert_eq!(calls.into_inner(), expected, "{draw}, half target: {half_target}");
-        }
     }
 }
 

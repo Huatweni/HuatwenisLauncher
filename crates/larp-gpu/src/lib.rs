@@ -71,6 +71,7 @@ pub mod dlss;
 pub mod dlssfg;
 mod present_queue;
 mod gbuffer;
+mod guidekeep;
 pub mod rrdecode;
 pub mod rrhit;
 pub mod rrraw;

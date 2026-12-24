@@ -71,6 +71,14 @@ fn mode() -> Mode {
             std::env::var("LARP_REFLEX").ok().as_deref(),
             std::env::var("LARP_FRAME_WARP_BACKEND").ok().as_deref(),
         );
+        if mode != Mode::Off && gives_way_to_dlss_generation() {
+            tracing::warn!(
+                "Reflex 2 Frame Warp: off, DLSS frame generation was asked for and on an RTX 20 or 30 card it only runs \
+                 through Streamline, which Frame Warp cannot share (FSR would generate instead; LARP_FRAME_WARP_FIRST=1 \
+                 keeps Frame Warp)"
+            );
+            return Mode::Off;
+        }
         match mode {
             Mode::Off => {}
             Mode::Native => {
@@ -88,6 +96,28 @@ fn mode() -> Mode {
         }
         mode
     })
+}
+
+/// Frame Warp needs the host's own presenter, so with it DLSS frame generation runs without
+/// Streamline, which an RTX 20 or 30 card refuses: FSR generated the frames although DLSS was
+/// named. There the generator that was asked for comes first.
+fn gives_way_to_dlss_generation() -> bool {
+    let env = |name: &str| std::env::var(name).ok();
+    gives_way(
+        env("LARP_FRAME_GENERATION").as_deref(),
+        env("LARP_FRAME_GENERATOR").as_deref(),
+        env("LARP_FG_BACKEND").as_deref(),
+        env("LARP_FRAME_WARP_FIRST").as_deref(),
+    ) && crate::mfg::arch() == crate::mfg::Arch::AmpereTuring
+}
+
+fn gives_way(generation: Option<&str>, generator: Option<&str>, backend: Option<&str>, warp_first: Option<&str>) -> bool {
+    let low = |v: Option<&str>| v.map(|v| v.trim().to_ascii_lowercase()).unwrap_or_default();
+    let generates = !matches!(low(generation).as_str(), "" | "0" | "1" | "1x" | "off" | "false" | "no");
+    let dlss = matches!(low(generator).as_str(), "" | "dlss" | "1");
+    let streamline = !matches!(low(backend).as_str(), "ngx" | "native" | "0" | "off" | "false");
+    let first = matches!(low(warp_first).as_str(), "1" | "on" | "true" | "yes");
+    generates && dlss && streamline && !first
 }
 
 /// Whether Frame Warp runs alongside native Frame Generation (`LARP_FRAME_WARP_WITH_FG`, default on).
@@ -1113,6 +1143,18 @@ mod tests {
         assert!(!graphics.reached_by(Due { graphics: 4, shown: u64::MAX - 1 }));
         assert!(graphics.reached_by(Due { graphics: 5, shown: 0 }));
         assert!(Due::default().reached_by(Due::default()));
+    }
+
+    #[test]
+    fn frame_warp_gives_way_only_to_dlss_generation_through_streamline() {
+        assert!(gives_way(Some("2x"), Some("dlss"), Some("streamline"), None));
+        assert!(gives_way(Some("2"), None, None, None));
+        for off in [None, Some("off"), Some("1x"), Some("0")] {
+            assert!(!gives_way(off, Some("dlss"), Some("streamline"), None), "{off:?}");
+        }
+        assert!(!gives_way(Some("2x"), Some("fsr"), Some("streamline"), None));
+        assert!(!gives_way(Some("2x"), Some("dlss"), Some("ngx"), None));
+        assert!(!gives_way(Some("2x"), Some("dlss"), Some("streamline"), Some("1")));
     }
 
     #[test]

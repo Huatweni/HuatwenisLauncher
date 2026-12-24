@@ -3520,10 +3520,9 @@ fn host_texture(
     }
     let host = crate::host::host()?;
     let mut d = host_desc(desc);
-    let half = title.is_some() && crate::ui_half::wanted_now(d.width, d.height, d.format, d.flags, d.mip_levels, at);
-    if half {
-        (d.width, d.height) = crate::ui_half::HALF;
-    }
+    // A 1080p output can carry a 4K interface plane. Keep its original extent:
+    // draws with a shared depth attachment, copies and UAV writes all use
+    // title coordinates. Only the final composite scales it to the output.
     const TARGET: u32 = 1;
     const DEPTH: u32 = 2;
     const UNORDERED: u32 = 4;
@@ -3873,9 +3872,6 @@ fn host_texture(
             }
             name(&t, desc1_use.Flags.0 as u32, !casts.is_empty());
             crate::host::note_texture(what, &t);
-            if half {
-                crate::ui_half::halved(&t);
-            }
             Some((t, casts.into_boxed_slice(), s3_upgraded_rtv))
         }
         made => {

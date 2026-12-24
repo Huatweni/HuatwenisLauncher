@@ -1604,6 +1604,7 @@ pub fn read_menu_values(doc: &LmbDocument) -> BTreeMap<String, String> {
         }
     }
     for extra_ui_key in [
+        "controls",
         "overlay_hint",
         "panel_small_detail",
         "see",
@@ -1818,9 +1819,8 @@ const PRESET_CANONICAL_GAME_KEYS: [&str; 8] = [
     "tree_tessellation_enabled",
 ];
 
-const PRESET_START_KEYS: [&str; 10] = [
+const PRESET_START_KEYS: [&str; 9] = [
     "low_memory",
-    "ui_half",
     "stream_budget",
     "card_budget",
     "rt_ultra",
@@ -1841,7 +1841,7 @@ const GRAPHICS_PRESET_TABLE: [GraphicsPreset; 5] = [
         frame_generation: "off",
         reflex: "on",
         low_memory: "on",
-        ui_half: "half",
+        ui_half: "off",
         stream_budget: 4096,
         card_budget: 512,
         game: &[("texture_quality", "medium"), ("shadow_quality", "low"), ("volumetrics_quality", "low")],
@@ -2346,13 +2346,6 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
     if let Some(wfix) = doc.get_bool("graphics", "weather_fix") {
         push("LARP_WEATHER_FIX", if wfix { "1" } else { "0" }.to_owned());
     }
-    if let Some(ui_half) = doc.get_str("graphics", "ui_half") {
-        match ui_half.trim().to_ascii_lowercase().as_str() {
-            "half" | "on" | "1" => push("LARP_UI_HALF", "1".to_owned()),
-            "off" | "0" => push("LARP_UI_HALF", "0".to_owned()),
-            _ => {}
-        }
-    }
     let low_memory = doc
         .get_str("graphics", "low_memory")
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("on"));
@@ -2387,6 +2380,9 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
         }
     }
 
+    if let Some(mode @ ("mnk" | "pad")) = doc.get_str("ui", "controls").as_deref() {
+        push("LARP_CONTROLS", mode.to_owned());
+    }
     if let Some(mi) = doc.get_bool("controls", "mixed_input") {
         push("LARP_MIXED_INPUT", if mi { "1" } else { "0" }.to_owned());
     }
@@ -2643,6 +2639,21 @@ pub fn set_control_entry(doc: &mut LmbDocument, key: &str, value: Option<&str>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controls_mode_round_trips_through_the_menu() {
+        let mut doc = LmbDocument::new();
+        assert!(!read_menu_values(&doc).contains_key("controls"));
+        for choice in ["mnk", "pad", "auto"] {
+            set_menu_value(&mut doc, "controls", Some(choice));
+            let saved = LmbDocument::parse(&doc.serialize());
+            assert_eq!(saved.get_str("ui", "controls").as_deref(), Some(choice));
+            assert_eq!(read_menu_values(&saved)["controls"], choice);
+            let expected = (choice != "auto").then_some(choice);
+            assert_eq!(set_by(&startup(&saved.serialize(), &[]), "LARP_CONTROLS").as_deref(), expected);
+            assert_eq!(set_by(&startup(&saved.serialize(), &["LARP_CONTROLS"]), "LARP_CONTROLS"), None);
+        }
+    }
 
     #[test]
     fn adaptive_pacing_menu_roundtrip_and_startup() {
@@ -3034,6 +3045,14 @@ vignette = true
     }
 
     #[test]
+    fn legacy_half_ui_settings_cannot_request_a_smaller_interface() {
+        for value in ["half", "on", "1", "off", "default"] {
+            let config = format!("[graphics]\nui_half = \"{value}\"\n");
+            assert_eq!(set_by(&startup(&config, &[]), "LARP_UI_HALF"), None);
+        }
+    }
+
+    #[test]
     fn background_cap_uses_the_frame_clock_variable() {
         let changes = startup("[display]\nbackground_fps = 30\n", &[]);
         assert_eq!(set_by(&changes, "LARP_UNFOCUSED_FPS").as_deref(), Some("30"));
@@ -3111,7 +3130,7 @@ vignette = true
                 .flat_map(|profile| preset_changes(seed, profile))
                 .collect();
             let theirs: Vec<&str> = launcher.lines().collect();
-            assert_eq!(theirs.len(), if seed.contains("console = \"series-s\"") { 295 } else { 292 });
+            assert_eq!(theirs.len(), if seed.contains("console = \"series-s\"") { 294 } else { 291 });
             assert_eq!(ours, theirs);
         }
     }
@@ -3127,7 +3146,7 @@ vignette = true
                 "series-s",
                 30,
                 "upscaler = \"dlss\"\nupscaler_mode = \"perf\"\nframe_generator = \"dlss\"\nframe_generation = \"off\"\nreflex = \"on\"\n\
-                 low_memory = \"on\"\nui_half = \"half\"\nstream_budget = 4096\ncard_budget = 512\n",
+                 low_memory = \"on\"\nui_half = \"off\"\nstream_budget = 4096\ncard_budget = 512\n",
                 "texture_quality = \"medium\"\nshadow_quality = \"low\"\nvolumetrics_quality = \"low\"\n",
             ),
             (
@@ -3309,7 +3328,6 @@ vignette = true
             ("stream_budget", LmbValue::Int(2048)),
             ("card_budget", LmbValue::Int(256)),
             ("low_memory", LmbValue::Str("on".to_owned())),
-            ("ui_half", LmbValue::Str("half".to_owned())),
             ("hair_tile_shadows", LmbValue::Bool(false)),
             ("aniso_16", LmbValue::Bool(false)),
             ("weather_fix", LmbValue::Bool(false)),
