@@ -1022,7 +1022,7 @@ pub(crate) const ROWS: &[Row] = &[
     Row {
         key: "loading_song",
         title: "Loading screen song",
-        help: "Plays sfx\\loadingscreen.mp3 while shaders compile and the game loads. The game's own sound is muted until then.",
+        help: "Plays built-in music while loading. Put loadingscreen.mp3 in the sfx folder to use your own song.",
         section: Section::Overlay,
         kind: Kind::Toggle,
         get: |c| if ov_get(c, "LARP_LOADING_SONG", "1") == "0" { "off".into() } else { "on".into() },

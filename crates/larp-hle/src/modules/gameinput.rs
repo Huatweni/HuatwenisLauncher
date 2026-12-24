@@ -43,6 +43,8 @@ mod touchpad;
 mod pad_camera;
 #[cfg(windows)]
 mod warmup_mouse;
+#[cfg(windows)]
+mod start_prompt;
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
@@ -1498,6 +1500,11 @@ impl State {
             };
             self.update(devices, slot, Some(Value::Pad(pad)), now, &mut events);
         }
+        // TrueKeys can bind menu accept directly to Space without a pad reading.
+        #[cfg(windows)]
+        if truekeys && !blocked && !isolated && keys.iter().any(|k| k.virtual_key == 0x20) {
+            start_prompt::accepted();
+        }
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         let mut enumerated = Vec::new();
         for registration in self.pending.drain(..) {
@@ -1549,6 +1556,10 @@ impl State {
             slot.sequence += 1;
             if let Value::Pad(pad) = &value {
                 stats::changed(index, slot.sequence, now, pad);
+                #[cfg(windows)]
+                if pad.buttons & (MENU | A) != 0 {
+                    start_prompt::accepted();
+                }
             }
             if slot.history.len() == HISTORY {
                 slot.history.pop_front();

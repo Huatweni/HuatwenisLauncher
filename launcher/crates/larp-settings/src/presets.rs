@@ -21,7 +21,6 @@ const MAX_FILE: u64 = 256 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct UserPreset {
-    pub bundled: bool,
     pub key: String,
     pub name: String,
     pub description: String,
@@ -82,7 +81,7 @@ impl UserPreset {
         sec.insert("description".to_string(), TomlValue::Str(description.trim().chars().take(120).collect()));
         sec.insert("format".to_string(), TomlValue::Int(1));
         c.extra_sections.insert("preset".into(), sec);
-        Ok(Self { bundled: false, key, name: name.into(), description: description.trim().into(), cfg: c })
+        Ok(Self { key, name: name.into(), description: description.trim().into(), cfg: c })
     }
 
     pub fn to_toml(&self) -> String {
@@ -95,10 +94,10 @@ impl UserPreset {
         let description = get(&cfg, "description").unwrap_or("").to_string();
         let key = slug(&name);
         ensure!(!key.is_empty(), "preset name needs letters or digits");
-        Ok(Self { bundled: false, key, name, description, cfg })
+        Ok(Self { key, name, description, cfg })
     }
 
-    /// Apply to a live config. Personal presets preserve the user's output resolution.
+    /// Apply to a live config. Saved presets use match_monitor to preserve the current output size.
     pub fn apply(&self, live: &mut LmbConfig) {
         let p = &self.cfg;
         if live.display.frame_pacing == "auto_vrr" {
@@ -112,8 +111,8 @@ impl UserPreset {
         if live.display.frame_pacing == "auto_vrr" {
             live.display.vsync_before_auto = live.display.vsync;
         }
-        // Only the bundled video profile requests a specific output size.
-        if self.bundled && p.display.resolution != "match_monitor" {
+        // A hand-written preset can explicitly request an output size.
+        if p.display.resolution != "match_monitor" {
             live.set_resolution(&p.display.resolution);
         }
         live.display.vsync = p.display.vsync;
@@ -124,32 +123,6 @@ impl UserPreset {
 
 fn path_for(dir: &Path, key: &str) -> PathBuf {
     dir.join(format!("{key}.{EXT}"))
-}
-
-// Keep defaults inside the executable so updating cannot replace personal files.
-const BUNDLED: &[&str] = &[
-    include_str!("../presets/huatweni-1-native-best.toml"),
-    include_str!("../presets/huatweni-2-best-look-fg.toml"),
-    include_str!("../presets/huatweni-3-smooth-120.toml"),
-    include_str!("../presets/huatweni-4-max-graphics.toml"),
-    include_str!("../presets/huatweni-5-most-stable.toml"),
-    include_str!("../presets/huatweni-6-native-quality.toml"),
-    include_str!("../presets/huatweni-7-native-fps-vrr.toml"),
-    include_str!("../presets/huatweni-8-stable-30.toml"),
-    include_str!("../presets/youtube1.toml"),
-];
-
-/// Keep personal presets first and in their usual order. Personal copies win.
-pub fn catalog(dir: &Path) -> Vec<UserPreset> {
-    let mut out = list(dir);
-    for text in BUNDLED {
-        let mut preset = UserPreset::from_toml(text).expect("tested bundled preset");
-        if !out.iter().any(|p| p.key == preset.key) {
-            preset.bundled = true;
-            out.push(preset);
-        }
-    }
-    out
 }
 
 /// All user presets, sorted by name. Unreadable files are skipped.
@@ -169,7 +142,7 @@ pub fn list(dir: &Path) -> Vec<UserPreset> {
 
 pub fn find(dir: &Path, key: &str) -> Option<UserPreset> {
     let key = key.strip_prefix(USER_PREFIX).unwrap_or(key);
-    catalog(dir).into_iter().find(|p| p.key == key)
+    list(dir).into_iter().find(|p| p.key == key)
 }
 
 pub fn save(dir: &Path, p: &UserPreset) -> Result<PathBuf> {
@@ -278,50 +251,11 @@ mod tests {
     }
 
     #[test]
-    fn bundled_profiles_load_apply_and_respect_personal_files() {
-        let dir = std::env::temp_dir().join(format!("bundled-test-{}", std::process::id()));
-        let profiles = catalog(&dir);
-        assert_eq!(profiles.len(), 9);
-        for p in profiles {
-            let mut cfg = LmbConfig::default();
-            cfg.display.resolution = "1920x1080".into();
-            cfg.display.vsync = true;
-            p.apply(&mut cfg);
-            assert_eq!(cfg.meta.console, p.cfg.meta.console);
-            assert_eq!(cfg.display.resolution, if p.key == "youtube1" { "2560x1440" } else { "1920x1080" });
-            match p.key.as_str() {
-                "youtube1" => {
-                    assert_eq!(cfg.graphics.frame_generation, "2x");
-                    assert_eq!(cfg.graphics.sharpen_mode, "nis");
-                    assert_eq!(cfg.graphics.upscaler, "dlss");
-                    assert_eq!(cfg.graphics.upscaler_mode, "quality");
-                    assert_eq!(cfg.graphics.dlss_preset, "k");
-                    assert_eq!(cfg.graphics.frame_warp, "on");
-                    assert_eq!(cfg.overrides["LARP_SECONDARY_MIP_BIAS"], "raw");
-                    assert_eq!(cfg.overrides["LARP_RAIN_FIX"], "1");
-                    assert!(cfg.graphics.frame_warp_with_fg);
-                    assert_eq!(cfg.display.frame_rate, 60);
-                    assert_eq!(cfg.overrides["LARP_FRAME_CAP"], "120");
-                    assert!(!cfg.display.no_tearing && !cfg.display.vsync);
-                }
-                "huatweni-7-native-fps-vrr" => {
-                    assert_eq!(cfg.display.frame_pacing, "auto_vrr");
-                    assert!(cfg.display.vsync_before_auto);
-                }
-                "huatweni-8-stable-30" => {
-                    assert_eq!(cfg.display.frame_rate, 30);
-                    assert_eq!(cfg.graphics.frame_generation, "off");
-                    assert_eq!(cfg.graphics.upscaler_mode, "quality");
-                }
-                _ => {}
-            }
-        }
-        let custom = UserPreset::capture("YouTube1", "mine", &LmbConfig::default()).unwrap();
-        save(&dir, &custom).unwrap();
-        assert_eq!(catalog(&dir).len(), 9);
-        assert_eq!(find(&dir, "youtube1").unwrap().description, "mine");
-        delete(&dir, "youtube1").unwrap();
-        std::fs::remove_dir(dir).unwrap();
+    fn explicit_size_is_applied() {
+        let p = UserPreset::from_toml("[preset]\nname = \"Test\"\n[display]\nresolution = \"2560x1440\"").unwrap();
+        let mut live = LmbConfig::default();
+        p.apply(&mut live);
+        assert_eq!(live.display.resolution, "2560x1440");
     }
 
     #[test]

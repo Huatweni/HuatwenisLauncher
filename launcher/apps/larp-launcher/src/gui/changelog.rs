@@ -7,23 +7,30 @@ pub(crate) const CHANGELOG: u32 = 1070;
 /// (version, date, changes), newest first. The first entry is this build's version.
 pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
     (
+        "2.1.9-rc.2",
+        "24 Dec 2026",
+        &[
+            "Fine textures, trees and plants keep their detail for longer while driving, as far as memory allows.",
+            "The second round of shaders after you press Start shows its progress. It can take many minutes the first time.",
+            "After shaders compile, click the game window and press Enter or use Start or A on a controller. A new hint shows when input is ready.",
+            "Startup sound and loading music are included at 15% volume. Your own MP3 files in sfx still take priority.",
+        ],
+    ),
+    (
         "2.1.9-rc.1",
         "24 Dec 2026",
         &[
-            "The sun's shadows are drawn with all four shadow steps at full size. The game used three and halved the size under load, so shadows at mid distance could go out and come back.",
-            "Ray Reconstruction no longer drops out for single frames when the card is busy. That made the picture flick between pixelated and normal.",
-            "Textures seen a moment ago are not faded in again. That replay looked like flicking between blurry and sharp.",
-            "The detailed fps counter shows the render size, the output size and the upscaler.",
-            "New presets under My presets: Huatweni 8 Stable 30, Huatweni 7 Native FPS VRR and YouTube1. All nine come with the launcher.",
-            "Detail while driving requests finer textures earlier and removes the speed limit on texture detail.",
-            "Fade in detail blends in newly loaded textures. Both options start on under Visuals & Add-ons.",
+            "All four sun shadow maps stay at full size to keep shadows visible at mid distance.",
+            "Ray Reconstruction stays active through brief delays to reduce flicker.",
+            "Detail while driving requests finer textures earlier. Fade in detail blends in new textures once.",
+            "F9 shows render size, output size and upscaler.",
         ],
     ),
     (
         "2.1.8",
         "23 Dec 2026",
         &[
-            "The opening titles play their built-in sound again. Add your own sfx\\bootup.mp3 to replace it.",
+            "Restored the startup sound when no custom file is present.",
             "Both engines are unchanged. Updating from 2.1.7 requires no shader rebuild.",
         ],
     ),
@@ -32,9 +39,6 @@ pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
         "23 Dec 2026",
         &[
             "Hitting and picking up have separate keys. With empty hands R only picks up, and left click or K hits. Switch: Separate hit and pick up. Reload, Grab person and Pick up can each be moved to another key.",
-            "The opening titles play sfx\\bootup.mp3. A missing file means silence.",
-            "A loading screen song, sfx\\loadingscreen.mp3, starts with the shader screen and fades out when the world appears. The usual loading sound is muted meanwhile. Switch: Loading screen song.",
-            "Startup and loading volume sets how loud both are. It starts at 15%.",
             "Distant buildings should keep their lit windows at night.",
             "Power lines and thin cables should stay whole with DLSS and FSR.",
             "Some ray-traced lighting read a number as a yes/no mask. That is fixed.",
@@ -52,15 +56,13 @@ pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
         "2.1.6",
         "23 Dec 2026",
         &[
-            "A hotfix for 2.1.5.",
-            "The opening titles have sound: a deep hit and a rising build as the text types out, leading into the shimmer. Turn off Startup sound to mute it.",
+            "Added a sound for the full title animation.",
         ],
     ),
     (
         "2.1.5",
         "23 Dec 2026",
         &[
-            "The first sweep of light over the title plays a short shimmer. Turn off Startup sound to mute it.",
             "Standard engines should fix issues with distant trees, window lighting, grainy reflections, glass reflections and dotted ray-traced shadows.",
             "Quick changes between upscaling modes now share a single history reset on standard engines.",
             "Standard engines can fall back to FSR frame generation if DLSS frame generation cannot start.",
@@ -250,7 +252,6 @@ pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
         &[
             "DLSS sharpening can now use RCAS, like VODKA, next to CAS and NIS. Pick it in Graphics or F10.",
             "Plain texture samplers are read correctly, a fix taken from the upstream project.",
-            "Optional pacing trials for 30, 40 or 45 real fps with frame generation: start the launcher with --play --profile pace-30, pace-40 or pace-45. Your settings stay as they are unless you use one.",
             "An optional guard (LARP_KEEP_LOCKED_BLOBS=1) keeps the shader cache safe when Windows has it locked. Off by default.",
         ],
     ),
@@ -279,9 +280,9 @@ pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
         "1.6.0",
         "19 Dec 2026",
         &[
-            "Crowd and traffic density (Graphics → Visuals), 25% to 150%. Both presets use 75%.",
+            "Crowd and traffic density (Graphics → Visuals), 25% to 150%.",
             "Audio → Game volume, 0% to 300%, for games that are too quiet. Music, speech and effects are set in the game's own Audio menu.",
-            "Controls: GTA V and RDR2 keyboard layouts, and your saved layouts, under Layout.",
+            "Choose a keyboard layout or use your own saved layout under Controls.",
             "Save import works with VODKA, LMB and other ports: an imported save goes in as the newest version (before, the game kept its own and deleted it). VODKA's saves are found on their own.",
             "The Compiling shaders bar sits at the top of the screen, and the game ignores clicks and keys until it's done.",
         ],

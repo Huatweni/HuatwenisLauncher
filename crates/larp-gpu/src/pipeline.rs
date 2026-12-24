@@ -1667,6 +1667,11 @@ pub fn holding_input() -> bool {
     make::holding_input()
 }
 
+/// Outstanding pipelines include the second batch queued after Start.
+pub fn compiling() -> bool {
+    make::waiting() != 0
+}
+
 /// Holds the calling title thread until every queued pipeline is made
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {

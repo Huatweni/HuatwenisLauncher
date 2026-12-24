@@ -10,9 +10,6 @@ param(
     [string]$SetupExe,
     # Only include a separately built experimental engine when its build digest is supplied.
     [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$BeerRRSha256,
-    # Include custom MP3s in both archives. The built-in title sound ships either way.
-    # Off by default. Get the owner's approval before distributing these music files.
-    [switch]$IncludeSfx,
     # Assemble Setup from the exact full archive before writing SHA256SUMS.
     [switch]$BuildSetup,
     # Public Discord Application ID for the shipped presence ini (not a secret). Default: read from the
@@ -63,19 +60,9 @@ foreach ($name in $xessHashes.Keys) {
     if ($hash -ne $xessHashes[$name]) { throw "Intel XeSS SDK 3.0.2 hash mismatch for $name" }
     $runtimeFiles += $name
 }
-if ($IncludeSfx) {
-    foreach ($name in 'sfx/bootup.mp3','sfx/loadingscreen.mp3') {
-        $file = Get-Item -LiteralPath (Join-Path $root $name)
-        if ($file.PSIsContainer -or !$file.Length -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw "Expected a nonempty regular file for $name"
-        }
-        $entries += $name
-    }
-} else {
-    Write-Warning 'Custom MP3s omitted. Without them, the titles use the built-in sound and loading keeps its usual audio. Use -IncludeSfx to include both files.'
-}
+# Both sounds are embedded. Never package personal overrides.
 # Hard exclusions: never ship user data, game files, logs, settings or private config.
-$forbidden = '(^|/)(data|game|logs|personal-presets|settings-backup|saves|screenshots|bug_pictures|research|keybinds)/|\.log$|\.lock$|(^|/)lmb\.toml$|\.(pak|rpf|xvd|xcrd)$|HANDOFF'
+$forbidden = '(^|/)(data|game|logs|sfx|personal-presets|settings-backup|saves|screenshots|bug_pictures|research|keybinds)/|\.log$|\.lock$|(^|/)lmb\.toml$|\.(pak|rpf|xvd|xcrd)$|HANDOFF'
 foreach ($name in $runtimeFiles) {
     if ($name -match $forbidden) { throw "Forbidden path in runtime list: $name" }
     $file = Get-Item -LiteralPath (Join-Path $root $name)
@@ -237,7 +224,7 @@ $sums = Join-Path $dir SHA256SUMS
 $notes = Join-Path $dir release-notes.md
 $channel = if ($Version.Contains('-')) { 'Experimental prerelease' } else { 'Stable release' }
 if ($hasPlugin) {
-    $dl = "Downloads: $fullBase is the complete install. It contains the launcher, engines, all required runtime support files, Huatweni's Menu, ViceHook and the Discord presence plugin. $base is a small update package (launcher, engines, Huatweni's Menu and ViceHook) for people who already have the complete install."
+    $dl = "Use $fullBase for a complete portable install or $base to update an existing full install."
     $dp = "The launcher can show its own Discord status. Turn it off in Settings > Tools > Discord status."
     $setup = "First-time setup (full ZIP): 1) Extract the -full ZIP to a new folder. 2) Run huatweni-launcher.exe. 3) Point it at your own legally obtained game files. No separate runtime download is needed. Updating an existing complete install: extract the small ZIP over it, then check with: huatweni-launcher.exe --inventory (should report Verified)."
     if ($SetupExe) {
@@ -255,34 +242,23 @@ if ($hasPlugin) {
     ""
     "$channel."
     ""
-    if ($Version -eq '2.1.9-rc.1') {
-        "## Changes since 2.1.8"
+    if ($Version -eq '2.1.9-rc.2') {
+        "## Changes since rc.1"
         ""
-        "This is a test build. The start checks are short automated flights. How it looks and runs while you play still needs your eyes."
+        "- **Done** The engine keeps fine textures longer when memory allows and adjusts vegetation detail. **Goal** Reduce sudden shifts between sharp and blurry surfaces while driving."
+        "- **Done** The second round of shaders after you press Start shows its progress instead of a blank screen. **Goal** You can see that the game is still working. It can take many minutes the first time, so keep the game open."
+        "- **Done** A prompt appears when input is ready after shader compilation. **Goal** Help you get past a blank screen. Click the game window and press Enter, Space, or Start or A on a controller."
+        "- **Done** Setup and updates include a startup sound and loading music at 15% volume. **Goal** Play both on a fresh install and keep your own MP3 files in sfx."
         ""
-        "### Picture"
+        "## Also included from rc.1"
         ""
-        "- **Done:** The sun's shadows are drawn with all four shadow steps at full size. The game's own rule used three and halved the size under load. **Goal:** Shadows at mid distance no longer go out and come back, and the shadow under the car stays steady. This can cost some GPU time. Set LARP_CSM_NO_HALFRES=0 to go back."
-        "- **Done:** Ray Reconstruction no longer drops out for single frames when the card is busy. **Goal:** Best Look FG stops flicking between pixelated and normal."
-        "- **Done:** Textures shown a moment ago are not faded in again. **Goal:** No flicking between pixelated and normal."
-        "- **Done:** Finer textures are requested ahead of the car, and new detail blends in. **Goal:** Less visible change while driving. Switches: Detail while driving, Fade in detail."
-        "- **Done:** Fixes for rain, wet skies, water and reflections. **Goal:** Steady weather and reflections."
+        "- **Done** All four sun shadow maps stay at full size. **Goal** Keep shadows visible at mid distance."
+        "- **Done** Ray Reconstruction stays active through short delays. **Goal** Reduce flicker under load."
+        "- **Done** F9 shows render size, output size and upscaler. **Goal** Make it easy to check the active graphics settings."
         ""
-        "### Presets (Home, My presets)"
+        "Enable Test builds to get this update in the launcher."
         ""
-        "- **Done:** Huatweni 8 Stable 30: DLSS Quality, 30 fps cap, no frame generation. **Goal:** A steady 30 in busy streets."
-        "- **Done:** Huatweni 7 Native FPS VRR: native resolution with Auto VRR. **Goal:** Best picture on VRR screens such as 165 Hz."
-        "- **Done:** YouTube1: 1440p, DLSS Quality, 60 fps shown as 120. Made from a community preset for an RTX 3070 8 GB. **Goal:** A good balance of picture and speed."
-        "- All nine presets come with the launcher. Your own presets are kept."
-        ""
-        "### Counter"
-        ""
-        "- **Done:** The detailed fps counter (F9) shows the render size, the output size and the upscaler. **Goal:** See what is really rendered."
-        ""
-        "### Please check"
-        ""
-        "- Shadows ahead of the car, the road under and behind the car with Smooth 120, and textures with Best Look FG and Most Stable. Please note the preset, place and time of day."
-        "- To get test builds inside the launcher, switch on Test builds."
+        "[Launcher and standard engines](https://github.com/Huatweni/HuatwenisLauncher/tree/v$Version) | [Beer RR source](https://github.com/Huatweni/HuatwenisLauncher/tree/beer-rr-$Version)"
         ""
         "## Installation"
         ""
@@ -300,9 +276,6 @@ if ($hasPlugin) {
         "## Changes since 2.1.6"
         ""
         "- Hitting and picking up have separate keys. With empty hands R only picks up, and left click or K hits. Switch: Separate hit and pick up. Reload, Grab person and Pick up can each be moved to another key."
-        "- The opening titles play sfx\bootup.mp3. A missing file means silence."
-        "- A loading screen song, sfx\loadingscreen.mp3, starts with the shader screen and fades out when the world appears. The usual loading sound is muted meanwhile. Switch: Loading screen song."
-        if (!$IncludeSfx) { "- Both sound files are not part of this download. Without them the opening titles are silent and loading keeps its usual sound. To use your own, put bootup.mp3 and loadingscreen.mp3 in the sfx folder next to the launcher." }
         "- Startup and loading volume sets how loud both are. It starts at 15%."
         "- Distant buildings should keep their lit windows at night."
         "- Power lines and thin cables should stay whole with DLSS and FSR."

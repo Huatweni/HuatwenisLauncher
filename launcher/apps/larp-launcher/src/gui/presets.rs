@@ -9,6 +9,31 @@ use std::thread::JoinHandle;
 pub(crate) const PRESETS_TABS: &[&str] = &["Presets"];
 
 const BUILTIN: u32 = 10000; // +0..4
+const RECOMMEND_LABEL: &str = "Recommended for this PC";
+
+#[test]
+fn fresh_install_offers_only_five_choices() {
+    let dir = tempfile::tempdir().unwrap();
+    let users = pre::list(&pre::user_dir(dir.path()));
+    let labels: Vec<_> = std::iter::once(RECOMMEND_LABEL)
+        .chain(BUILTINS.iter().map(|p| p.1))
+        .chain(users.iter().map(|p| p.name.as_str()))
+        .collect();
+    assert_eq!(labels, ["Recommended for this PC", "Low End PC", "Xbox Series S", "Xbox Series X", "PS5 Pro"]);
+}
+
+#[test]
+fn missing_preset_keeps_live_settings_as_custom() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut app = super::smoke::fixture(dir.path(), None, dir.path().join("art"))?;
+    app.cfg.meta.profile = "user:removed".into();
+    let before = app.cfg.clone();
+    app.reload_presets();
+    assert_eq!(app.applied_label(), "Custom");
+    assert_eq!(app.cfg, before);
+    Ok(())
+}
+
 const RECOMMEND: u32 = 10010;
 const UNDO: u32 = 10011;
 const NAME: u32 = 10012;
@@ -22,7 +47,7 @@ const ROWS_PER_PAGE: usize = 4;
 /// The built-in preset an `lmb.toml` profile name stands for, if any.
 pub(crate) fn active_builtin(cfg: &LmbConfig) -> Option<usize> {
     let canonical = LmbConfig::canonical_profile_name(cfg.meta.profile.trim())?;
-    BUILTINS.iter().position(|(k, _, _)| *k == canonical || (*k == "ps5-pro" && canonical == "high-end"))
+    BUILTINS.iter().position(|(k, _, _)| *k == canonical)
 }
 
 #[derive(Default)]
@@ -56,7 +81,7 @@ impl AppState {
     }
 
     fn reload_presets(&mut self) {
-        self.presets.users = pre::catalog(&self.preset_dir());
+        self.presets.users = pre::list(&self.preset_dir());
         self.presets.loaded = true;
         let pages = self.presets.users.len().div_ceil(ROWS_PER_PAGE).max(1);
         self.presets.page = self.presets.page.min(pages - 1);
@@ -243,9 +268,6 @@ impl AppState {
             let confirm = self.presets.confirm == Some(*i);
             self.btn_on(p, base, Rect::new(list.right() - 330., y + 5., 90., 34.), "Apply", Tone::Secondary, SURFACE);
             self.btn_on(p, base + 1, Rect::new(list.right() - 232., y + 5., 90., 34.), "Export", Tone::Ghost, SURFACE);
-            if self.presets.users[*i].bundled {
-                continue;
-            }
             self.btn_on(
                 p,
                 base + 2,
@@ -267,7 +289,7 @@ impl AppState {
         let rw = a.w - left_w - 24.;
         let rec = Rect::new(rx, a.y + 20., rw, 232.);
         self.card(p, rec, false);
-        self.heading(p, rec.x + 20., rec.y + 34., "Recommended for this PC");
+        self.heading(p, rec.x + 20., rec.y + 34., RECOMMEND_LABEL);
         let (key, gpu) = self.recommended_preset();
         let fits = pre::builtin_name(key);
         self.status(p, rec.x + 20., rec.y + 62., if self.presets.probed { Check::Ok } else { Check::Pending });
@@ -367,7 +389,7 @@ impl AppState {
                 match (id - USER) % 4 {
                     0 => self.apply_user_preset(i)?,
                     1 => return Ok(Action::Reveal(self.export_user_preset(i)?)),
-                    2 if self.presets.users.get(i).is_some_and(|p| !p.bundled) => {
+                    2 if i < self.presets.users.len() => {
                         if self.presets.confirm == Some(i) {
                             let key = self.presets.users.get(i).map(|u| u.key.clone()).context("Preset not found")?;
                             pre::delete(&self.preset_dir(), &key)?;

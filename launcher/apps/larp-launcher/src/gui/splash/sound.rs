@@ -49,7 +49,7 @@ fn load(path: &Path) -> Pcm {
     {
         return pcm;
     }
-    synthesize()
+    built_in()
 }
 
 /// The volume setting is shared with the loading screen song, whose file is about 7 dB louder.
@@ -143,97 +143,13 @@ unsafe fn read_all(
     }
 }
 
-const RATE: u32 = 24000;
-/// Brings the built-in sound to the loudness of the usual `bootup.mp3`, so the volume setting
-/// means the same for both.
-const LEVEL: f32 = 1.9;
-
-// White noise in -1..1.
-fn noise(seed: &mut u32) -> f32 {
-    *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-    *seed as i32 as f32 / 2147483648.
-}
-
-// Everything heard while the text types out, at `t` seconds. It fades out under the glare.
-struct Titles {
-    seed: u32,
-    air: f32,
-    floor: f32,
-}
-
-impl Titles {
-    fn sample(&mut self, t: f32, glare: f32) -> f32 {
-        use std::f32::consts::TAU;
-        const TAIL: f32 = 0.4;
-        let step = super::STEP_MS as f32 / 1000.;
-        let white = noise(&mut self.seed);
-        let grow = (t / glare).min(1.);
-        self.air += (0.02 + 0.3 * grow * grow) * (white - self.air);
-        self.floor += 0.03 * (self.air - self.floor);
-        let release = (1. - (t - glare).max(0.) / TAIL).max(0.);
-        if release == 0. {
-            return 0.;
-        }
-
-        // A low drone and a rising breath of air build towards the glare.
-        let drone = (TAU * 55. * t).sin() + 0.6 * (TAU * 82.5 * t).sin();
-        let mut out = 0.024 * grow * drone + 0.11 * grow * grow * (self.air - self.floor);
-
-        // The deep hit under the first letter: a falling boom with a short thud.
-        let hit = t - step;
-        if hit >= 0. {
-            let phase = TAU * (44. * hit + 46. * 0.12 * (1. - (-hit / 0.12).exp()));
-            let attack = (hit / 0.006).min(1.);
-            out += attack * (0.15 * (-hit / 0.38).exp() * phase.sin());
-            out += attack * 0.2 * (-hit / 0.05).exp() * self.floor;
-        }
-
-        // A soft key tick as each letter appears.
-        for (i, c) in super::TITLE.chars().chain(super::VERSION.chars()).enumerate() {
-            let age = t - (i + 1) as f32 * step;
-            if c != ' ' && (0.0..0.03).contains(&age) {
-                let env = (age / 0.001).min(1.) * (-age / 0.006).exp();
-                out += env * (0.022 * (TAU * 2100. * age).sin() + 0.018 * white);
-            }
-        }
-
-        // A quiet chime when the version starts.
-        let chime = t - (super::TITLE.len() + 1) as f32 * step;
-        if chime >= 0. {
-            let tone = (TAU * 659.25 * chime).sin() + 0.6 * (TAU * 987.77 * chime).sin();
-            out += 0.02 * (chime / 0.008).min(1.) * (-chime / 0.3).exp() * tone;
-        }
-        out * release * release
-    }
-}
-
-/// The built-in sound: a deep hit and a rising build as the text types out, then a shimmer with
-/// the first sweep of light.
-fn synthesize() -> Pcm {
-    use std::f32::consts::TAU;
-    let glare = super::glare_start();
-    let glare_frames = (super::GLARE_SECS * RATE as f32) as u32;
-    let glare_from = (glare * RATE as f32) as u32;
-    let mut titles = Titles { seed: 0x5ea1, air: 0., floor: 0. };
-    // The glare: filtered air opens towards the midpoint, over a descending low tone.
-    // Two close bell partials leave a soft beating tail as the light recedes.
-    let mut seed = 0x31a7u32;
-    let (mut air, mut bass) = (0., 0.);
-    let samples = (0..glare_from + glare_frames).map(|i| {
-        let mut sample = titles.sample(i as f32 / RATE as f32, glare);
-        if i >= glare_from {
-            let x = (i - glare_from) as f32 / glare_frames as f32;
-            let phase = TAU * x * super::GLARE_SECS;
-            let window = 0.5 - 0.5 * (TAU * x).cos();
-            air += (0.06 + 0.4 * x) * (noise(&mut seed) - air);
-            bass += 0.055 * (air - bass);
-            let low = (phase * (108. - 38. * x)).sin();
-            let ring = (phase * 1318.5).sin() + (phase * 1321.).sin() + (phase * 1975.5).sin();
-            sample += window * (window * (0.14 * (air - bass) + 0.045 * low) + 0.018 * x * ring);
-        }
-        (sample * LEVEL * 32767.) as i16
-    });
-    Pcm { rate: RATE, channels: 1, samples: samples.collect() }
+/// Original Sound effect in stereo PCM so it also works without Media Foundation.
+fn built_in() -> Pcm {
+    let samples = include_bytes!("startup.pcm")
+        .chunks_exact(2)
+        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    Pcm { rate: 44_100, channels: 2, samples }
 }
 
 /// The samples from `from` on with their volume: a short fade in when starting part way through,
@@ -387,7 +303,7 @@ fn missing_or_broken_files_play_the_built_in_sound() {
     let dir = tempfile::tempdir().unwrap();
     let path = file(dir.path());
     assert!(path.ends_with("sfx/bootup.mp3"));
-    let own = synthesize();
+    let own = built_in();
     let same = |got: Pcm| got.rate == own.rate && got.channels == own.channels && got.samples == own.samples;
     assert!(same(load(&path)), "no file");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -410,23 +326,11 @@ fn a_usable_file_replaces_the_built_in_sound() {
 
 #[test]
 fn built_in_sound_covers_typing_and_glare() {
-    let Pcm { rate, channels, samples } = synthesize();
-    assert_eq!((rate, channels), (RATE, 1));
-    let at = |secs: f32| (secs * RATE as f32) as usize;
-    let glare = super::glare_start();
-    assert_eq!(samples.len(), at(glare) + at(super::GLARE_SECS));
-    assert_eq!(samples[0], 0);
-    let limit = (10_000. * LEVEL) as u16;
-    assert!(samples.iter().all(|s| s.unsigned_abs() < limit), "too loud");
-    let peak = |from: f32, to: f32| {
-        samples[at(from)..at(to)].iter().map(|s| s.unsigned_abs()).max().unwrap() as f32 / LEVEL
-    };
-    assert!(peak(0., 0.3) > 2000., "no opening hit");
-    assert!(peak(0.9, glare) > 1000., "typing part too quiet");
-    assert!(peak(glare + 0.4, glare + 1.1) > 1000., "no glare sound");
-    // No step where the glare takes over.
-    let step = (2500. * LEVEL) as u16;
-    assert!(samples[at(glare) - 240..at(glare) + 240].windows(2).all(|w| w[0].abs_diff(w[1]) < step));
+    let Pcm { rate, channels, samples } = built_in();
+    assert_eq!((rate, channels), (44_100, 2));
+    assert_eq!(samples.len(), rate as usize * channels * 3);
+    assert!(samples.iter().all(|v| v.unsigned_abs() < 20_000));
+    assert!(samples.chunks_exact(rate as usize).all(|s| s.iter().any(|v| v.unsigned_abs() > 100)));
 }
 
 #[test]
@@ -501,11 +405,11 @@ fn bootup_file_fits_the_animation() {
     }
 }
 
-// Compares the built-in sound with the file BOOTUP_MP3 names, for LEVEL. INTRO_WAV writes the
+// Compares the built-in sound with the file BOOTUP_MP3 names. INTRO_WAV writes the
 // built-in sound to a file for listening.
 #[test]
 fn built_in_sound_is_as_loud_as_the_file() {
-    let own = synthesize();
+    let own = built_in();
     if let Some(path) = std::env::var_os("INTRO_WAV") {
         std::fs::write(path, wav(&own)).unwrap();
     }

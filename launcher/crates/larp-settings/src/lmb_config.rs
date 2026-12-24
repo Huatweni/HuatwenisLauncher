@@ -411,17 +411,6 @@ const LEGACY_PRESET_GAME: &[(&str, &str)] = &[
     ("rt_local_shadows", "low"),
 ];
 
-// These command-line trials suggest fixed refresh rates but never change the monitor.
-const PACING_TRIALS: &[(&str, u32, &str)] = &[
-    ("pace-30", 30, "60, 120 or 180 Hz"),
-    ("pace-40", 40, "80 or 160 Hz"),
-    ("pace-45", 45, "90 or 180 Hz"),
-];
-
-fn pacing_trial(name: &str) -> Option<(&'static str, u32, &'static str)> {
-    PACING_TRIALS.iter().copied().find(|(key, _, _)| name.trim().eq_ignore_ascii_case(key))
-}
-
 /// Engine switches for one diagnostic run (flight recorder, slow-submission and audio
 /// profiling): they cost frames, so picking a preset clears them whatever their value.
 /// A copied install kept `LARP_FLIGHT_RECORDER=1` from a test session and an 8 GB card
@@ -539,11 +528,6 @@ impl LmbConfig {
             "vsync_before_auto",
             copy.display.vsync_before_auto,
         );
-        if let Some((_, base, rates)) = pacing_trial(&copy.meta.profile) {
-            if copy.display.frame_rate == base && copy.graphics.frame_generation == "2x" {
-                out.push_str(&format!("# {base} real fps at 2x targets {} shown. Suggested refresh: {rates}.\n", base * 2));
-            }
-        }
         write_u32(&mut out, "frame_rate", copy.display.frame_rate);
         write_bool(&mut out, "adaptive_pacing", copy.display.adaptive_pacing);
         write_bool(&mut out, "vsync", copy.display.vsync);
@@ -798,15 +782,12 @@ impl LmbConfig {
 
     /// Canonicalize profile name from UI/CLI aliases (`"PS5 Pro"`, `"High End PC"`, `"Cinematic"`, etc.).
     pub fn canonical_profile_name(name: &str) -> Option<&'static str> {
-        if let Some((key, _, _)) = pacing_trial(name) {
-            return Some(key);
-        }
         match name.trim().to_ascii_lowercase().as_str() {
             "low-end" | "low-end pc" | "low-end (6 gb)" | "low" => Some("low-end"),
             "series-s" | "series s" | "series s (xss)" | "xss" => Some("series-s"),
             "series-x" | "series x" | "series x (xsx)" | "xsx" => Some("series-x"),
             "ps5-pro" | "ps5 pro" => Some("ps5-pro"),
-            "high-end" | "high-end pc" | "high end pc" | "cinematic" | "ultra" => Some("high-end"),
+            "high-end" | "high-end pc" | "high end pc" | "cinematic" | "ultra" => Some("ps5-pro"),
             "default" | "auto" => Some("ps5-pro"),
             "custom" => Some("custom"),
             _ => None,
@@ -827,7 +808,13 @@ impl LmbConfig {
         }
 
         let leaving_owner = self.meta.profile == "huatweni" || self.meta.profile.starts_with(crate::presets::USER_PREFIX);
-        let previous_trial = pacing_trial(&self.meta.profile);
+        // Retired command-line profiles can still leave a frame cap in old configs.
+        let previous_trial = match self.meta.profile.to_ascii_lowercase().as_str() {
+            "pace-30" => Some(30),
+            "pace-40" => Some(40),
+            "pace-45" => Some(45),
+            _ => None,
+        };
         let was_huatweni = previous_trial.is_some()
             || self.meta.profile.starts_with(crate::presets::USER_PREFIX)
             || ["huatweni", "for-my-love", "console-like"].iter().any(|p| self.meta.profile.eq_ignore_ascii_case(p));
@@ -835,25 +822,10 @@ impl LmbConfig {
         if profile == "custom" {
             return Ok(());
         }
-        if let Some((_, base, _)) = previous_trial {
+        if let Some(base) = previous_trial {
             if self.overrides.get("LARP_FRAME_CAP").is_some_and(|v| v == &(base * 2).to_string()) {
                 self.overrides.remove("LARP_FRAME_CAP");
             }
-        }
-        // Change cadence on the current scene settings without applying a graphics preset.
-        if let Some((_, base, _)) = pacing_trial(profile) {
-            self.display.frame_rate = base;
-            self.display.frame_pacing = "manual".into();
-            self.display.no_tearing = true;
-            self.graphics.frame_generator = "dlss".into();
-            self.graphics.frame_generation = "2x".into();
-            self.graphics.reflex = "boost".into();
-            for key in ["LARP_FRAME_RATE", "LARP_FRAME_PACING", "LARP_FRAME_GENERATOR", "LARP_FRAME_GENERATION", "LARP_REFLEX"] {
-                self.overrides.remove(key);
-            }
-            self.overrides.insert("LARP_FRAME_CAP".into(), (base * 2).to_string());
-            self.dedup_canonical_game_keys();
-            return Ok(());
         }
         if leaving_owner {
             // Do not carry the 3080 settings into another GPU's preset.
@@ -888,62 +860,6 @@ impl LmbConfig {
             self.display.no_tearing = false;
         }
 
-        const HIGH_END_GAME: &[(&str, &str)] = &[
-            ("particle_quality", "ultra"),
-            ("subsurface_scatter_quality", "ultra"),
-            ("tessellation", "ultra"),
-            ("texture_quality", "ultra"),
-            ("volumetrics_quality", "ultra"),
-            ("water_quality", "high"),
-            ("async_compute_enabled", "off"),
-            ("damage_models_enabled", "on"),
-            ("decal_quality", "ultra"),
-            ("deepsurface_quality", "ultra"),
-            ("fur_display_quality", "ultra"),
-            ("hair_gpu_memory_budget", "ultra"),
-            ("hair_simulation_quality", "ultra"),
-            ("tex_lod_scale_global", "4"),
-            ("tex_lod_scale_mat_high", "1"),
-            ("tex_lod_scale_mat_med", "2"),
-            ("tex_lod_scale_mat_low", "2"),
-            ("tex_lod_scale_buildings", "2"),
-            ("tex_lod_scale_objects", "2"),
-            ("tex_lod_scale_hd", "4"),
-            ("tex_lod_scale_orphan_hd", "4"),
-            ("tex_lod_scale_lod", "8"),
-            ("tex_lod_scale_slod1", "16"),
-            ("tex_lod_scale_slod2", "32"),
-            ("tex_lod_scale_slod3", "64"),
-            ("tex_lod_scale_slod4", "128"),
-            ("small_cull_threshold", "4"),
-            ("max_tex_upgrades_per_frame", "40"),
-            ("texture_streaming_quality", "ultra"),
-            ("ped_max_texture_quality", "ultra"),
-            ("ped_prop_max_texture_quality", "ultra"),
-            ("pom_quality", "ultra"),
-            ("shadow_alpha_shadow_quality", "ultra"),
-            ("shadow_grass_shadows", "ultra"),
-            ("shadow_long_shadows", "on"),
-            ("shadow_particle_shadows", "on"),
-            ("ssro_sample_count", "8"),
-            ("vehicle_lod_bias", "-0.5"),
-            ("vehicle_max_texture_quality", "ultra"),
-            ("vehicle_hd_count", "8"),
-            ("volumetrics_lighting_quality", "ultra"),
-            ("volumetrics_raymarch_resolution_unclamped", "on"),
-            ("water_lighting_quality", "ultra"),
-            ("water_simulation_quality", "ultra"),
-            ("water_surface_wave_sim_quality", "ultra"),
-            ("water_tessellation_quality", "ultra"),
-            ("weapon_max_texture_quality", "ultra"),
-            ("vrs_enabled", "off"),
-            ("timecycle_quality", "ultra"),
-            ("manual_mip_bias", "0"),
-            ("bvh_quality", "ultra+"),
-            ("directional_shadow_quality", "ultra"),
-            ("local_shadow_quality", "ultra"),
-            ("shadow_soft_shadows", "ultra"),
-        ];
         const PS5_PRO_GAME: &[(&str, &str)] = &[
             ("lighting_quality", "high"),
             ("particle_quality", "high"),
@@ -994,11 +910,31 @@ impl LmbConfig {
         ];
         // Reset only preset-owned keys. Visual preferences such as motion blur
         // share this table with the preset's quality overrides.
-        for &(key, _) in HIGH_END_GAME.iter().chain(PS5_PRO_GAME).chain(LEGACY_PRESET_GAME) {
+        for &(key, _) in PS5_PRO_GAME.iter().chain(LEGACY_PRESET_GAME) {
             self.graphics.game.remove(key);
         }
-        // Keys the 1.3-1.5 Huatweni and "For my love" presets set and v1.6 leaves to the title.
+        // Clean up keys owned by retired profiles.
         for key in [
+            "manual_mip_bias",
+            "max_tex_upgrades_per_frame",
+            "small_cull_threshold",
+            "ssro_sample_count",
+            "tex_lod_scale_buildings",
+            "tex_lod_scale_global",
+            "tex_lod_scale_hd",
+            "tex_lod_scale_lod",
+            "tex_lod_scale_mat_high",
+            "tex_lod_scale_mat_low",
+            "tex_lod_scale_mat_med",
+            "tex_lod_scale_objects",
+            "tex_lod_scale_orphan_hd",
+            "tex_lod_scale_slod1",
+            "tex_lod_scale_slod2",
+            "tex_lod_scale_slod3",
+            "tex_lod_scale_slod4",
+            "vehicle_lod_bias",
+            "water_tessellation_quality",
+
             "shadow_quality", "sync_interval", "alpha_transmission",
             "world_height_shadow_quality", "reflection_quality", "directional_shadow_quality",
             "local_shadow_quality", "shadow_soft_shadows",
@@ -1068,24 +1004,6 @@ impl LmbConfig {
                 self.graphics.ui_half = "default".into();
                 self.graphics.game.extend(
                     PS5_PRO_GAME
-                        .iter()
-                        .map(|&(key, value)| (key.into(), value.into())),
-                );
-            }
-            "high-end" => {
-                self.meta.console = "series-x".into();
-                self.display.frame_rate = 0;
-                self.graphics.upscaler = "dlss-rr".into();
-                self.graphics.upscaler_mode = "balanced".into();
-                self.graphics.frame_generator = "dlss".into();
-                self.graphics.frame_generation = "2x".into();
-                self.graphics.reflex = "boost".into();
-                self.graphics.low_memory = "auto".into();
-                self.graphics.ui_half = "default".into();
-                // NOTE: Deliberately omits sync_interval = 2 (conflicts with FG 2x)
-                // and omits clamped alpha_transmission = ultra!
-                self.graphics.game.extend(
-                    HIGH_END_GAME
                         .iter()
                         .map(|&(key, value)| (key.into(), value.into())),
                 );
@@ -2190,7 +2108,7 @@ my_list = [\"a\", \"b\"]\n";
     fn high_end_profile_has_no_sync_interval_or_clamped_alpha_transmission() {
         let mut cfg = LmbConfig::default();
         cfg.apply_profile("High End PC").unwrap();
-        assert_eq!(cfg.meta.profile, "high-end");
+        assert_eq!(cfg.meta.profile, "ps5-pro");
         assert_eq!(cfg.graphics.frame_generation, "2x");
         assert!(!cfg.graphics.game.contains_key("sync_interval"));
         assert!(!cfg.graphics.game.contains_key("alpha_transmission"));
@@ -2213,8 +2131,7 @@ my_list = [\"a\", \"b\"]\n";
         }
     }
 
-    const PRESET_NAMES: [&str; 5] =
-        ["low-end", "series-s", "series-x", "ps5-pro", "high-end"];
+    const PRESET_NAMES: [&str; 4] = ["low-end", "series-s", "series-x", "ps5-pro"];
     const PS5_PRO_QUALITY: &str = "\
         lighting_quality=high particle_quality=high subsurface_scatter_quality=high tessellation=high \
         texture_quality=high volumetrics_quality=high water_quality=high async_compute_enabled=off \
@@ -2229,23 +2146,6 @@ my_list = [\"a\", \"b\"]\n";
         rt_directional_shadows=low rt_lod_light_shadows=on rt_dynamic_shadows=on global_illumination_quality=high \
         reflection_quality=high mirror_quality=high directional_shadow_quality=low local_shadow_quality=low \
         shadow_soft_shadows=high directional_screen_space_shadow_quality=2";
-    const HIGH_END_QUALITY: &str = "\
-        particle_quality=ultra subsurface_scatter_quality=ultra tessellation=ultra texture_quality=ultra \
-        volumetrics_quality=ultra water_quality=high async_compute_enabled=off damage_models_enabled=on \
-        decal_quality=ultra deepsurface_quality=ultra fur_display_quality=ultra hair_gpu_memory_budget=ultra \
-        hair_simulation_quality=ultra tex_lod_scale_global=4 tex_lod_scale_mat_high=1 tex_lod_scale_mat_med=2 \
-        tex_lod_scale_mat_low=2 tex_lod_scale_buildings=2 tex_lod_scale_objects=2 tex_lod_scale_hd=4 \
-        tex_lod_scale_orphan_hd=4 tex_lod_scale_lod=8 tex_lod_scale_slod1=16 tex_lod_scale_slod2=32 \
-        tex_lod_scale_slod3=64 tex_lod_scale_slod4=128 small_cull_threshold=4 max_tex_upgrades_per_frame=40 \
-        texture_streaming_quality=ultra ped_max_texture_quality=ultra ped_prop_max_texture_quality=ultra \
-        pom_quality=ultra shadow_alpha_shadow_quality=ultra shadow_grass_shadows=ultra shadow_long_shadows=on \
-        shadow_particle_shadows=on ssro_sample_count=8 vehicle_lod_bias=-0.5 vehicle_max_texture_quality=ultra \
-        vehicle_hd_count=8 volumetrics_lighting_quality=ultra volumetrics_raymarch_resolution_unclamped=on \
-        water_lighting_quality=ultra water_simulation_quality=ultra water_surface_wave_sim_quality=ultra \
-        water_tessellation_quality=ultra weapon_max_texture_quality=ultra vrs_enabled=off timecycle_quality=ultra \
-        manual_mip_bias=0 bvh_quality=ultra+ directional_shadow_quality=ultra local_shadow_quality=ultra \
-        shadow_soft_shadows=ultra";
-
     fn quality(pairs: &str) -> Map<String> {
         pairs
             .split_whitespace()
@@ -2274,7 +2174,6 @@ my_list = [\"a\", \"b\"]\n";
             ("series-s", "series-s 0 dlss balanced 2x on default"),
             ("series-x", "series-x 0 dlss quality 2x boost default"),
             ("ps5-pro", "series-x 0 dlss-rr balanced 2x boost default"),
-            ("high-end", "series-x 0 dlss-rr balanced 2x boost default"),
         ] {
             let mut shipped = shipped.split(' ');
             let mut next = || shipped.next().unwrap();
@@ -2296,7 +2195,6 @@ my_list = [\"a\", \"b\"]\n";
             want.graphics.tree_tessellation_enabled = false;
             want.graphics.game = match name {
                 "ps5-pro" => quality(PS5_PRO_QUALITY),
-                "high-end" => quality(HIGH_END_QUALITY),
                 _ => Map::new(),
             };
             let mut cfg = LmbConfig::default();
@@ -2304,7 +2202,6 @@ my_list = [\"a\", \"b\"]\n";
             assert_eq!(cfg, want, "{name}");
         }
         assert_eq!(quality(PS5_PRO_QUALITY).len(), 46);
-        assert_eq!(quality(HIGH_END_QUALITY).len(), 54);
     }
 
     #[test]
@@ -2523,38 +2420,15 @@ future_ui_flag = \"keep\"\n";
     }
 
     #[test]
-    fn pacing_trials_pair_the_caps_without_resetting_the_scene() {
+    fn retired_trials_are_only_used_to_clean_up_old_settings() {
         let mut cfg = LmbConfig::default();
-        cfg.apply_profile("series-s").unwrap();
-        cfg.graphics.view_distance = "1.50".into();
-        cfg.graphics.game.insert("rt_dynamic_shadows".into(), "on".into());
-        cfg.graphics.reflex = "boost".into();
-        cfg.overrides.insert("LARP_CORES".into(), "tiers".into());
-        let scene = cfg.graphics.clone();
-        for (profile, base, shown, refresh) in [
-            ("pace-30", 30, "60", "180 Hz"),
-            ("pace-40", 40, "80", "160 Hz"),
-            ("pace-45", 45, "90", "180 Hz"),
-        ] {
-            cfg.set_frame_pacing("auto_vrr");
-            cfg.overrides.insert("LARP_FRAME_RATE".into(), "25".into());
-            cfg.overrides.insert("LARP_REFLEX".into(), "off".into());
-            cfg.apply_profile(profile).unwrap();
-            let saved = cfg.serialize();
-            assert!(saved.contains(refresh));
-            cfg = LmbConfig::parse(&saved).unwrap();
-            assert_eq!(cfg.meta.profile, profile);
-            assert_eq!(cfg.display.frame_rate, base);
-            assert_eq!(cfg.display.frame_pacing, "manual");
-            assert_eq!(cfg.overrides["LARP_FRAME_CAP"], shown);
-            assert!(!cfg.overrides.contains_key("LARP_FRAME_RATE"));
-            assert!(!cfg.overrides.contains_key("LARP_REFLEX"));
-            assert_eq!(cfg.graphics, scene);
-            assert_eq!(cfg.overrides["LARP_CORES"], "tiers");
+        for (profile, cap) in [("pace-30", "60"), ("pace-40", "80"), ("pace-45", "90")] {
+            assert!(cfg.apply_profile(profile).is_err());
+            cfg.meta.profile = profile.into();
+            cfg.overrides.insert("LARP_FRAME_CAP".into(), cap.into());
+            cfg.apply_profile("series-s").unwrap();
+            assert!(!cfg.overrides.contains_key("LARP_FRAME_CAP"));
         }
-        cfg.apply_profile("series-s").unwrap();
-        assert!(!cfg.overrides.contains_key("LARP_FRAME_CAP"));
-        assert!(!cfg.display.no_tearing);
     }
 
     #[test]

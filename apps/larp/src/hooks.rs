@@ -6,7 +6,9 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 pub(crate) mod reflection_tiles;
+pub(crate) mod plants;
 pub(crate) mod stream_speed;
+pub(crate) mod texture_hold;
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);

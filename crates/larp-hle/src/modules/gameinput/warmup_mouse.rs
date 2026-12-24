@@ -334,8 +334,10 @@ fn run() {
     let mut since = Instant::now();
     let mut taken: Option<RAWINPUTDEVICE> = None;
     let mut held_since: Option<Instant> = None;
+    let mut prompt = super::start_prompt::Prompt::default();
     loop {
         let warming = blocked();
+        prompt.tick(warming);
         if warming && held_since.is_none() {
             held_since = Some(Instant::now());
             tracing::info!("input: held while shaders compile");

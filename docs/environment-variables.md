@@ -18,6 +18,9 @@ Restart the game after changing these options. The first settings apply logs the
 | `LARP_STREAM_LOOK_AHEAD` | `1.25` | Seconds ahead of the vehicle, up to 4 seconds and 60 metres. Set to `0` to disable. |
 | `LARP_STREAM_BAND_HOLD` | `1` | Keep a detail level a little beyond its switching distance to reduce repeated changes near the boundary. Set to `0` to disable. |
 | `LARP_OBJECT_DISTANCE_LEAST` | `1` | Least value of the game's own factor for the place and the hour on the distances at which objects change their model. The game lowers it in dense areas, so objects changed closer to the player on parts of a drive. The values per kind of object (small ones that stand alone fell from 0.80 to 0.32) do not go below the game's defaults either. Lower values allow more of that, `0` or `title` restores it. |
+| `LARP_PLANT_HOLD` | `20` | Seconds, up to 120. How long the fine textures of trees and plants stay after the game last asked for them. Shorter while card memory runs out. `0` is the game's own choice, which changes them many times a second. |
+| `LARP_TEXTURE_HOLD` | `8` | Most seconds a texture keeps its finer levels after the game stops asking for them. Less while the texture memory is nearly full. Set to `0` for the game's own behaviour. |
+| `LARP_START_HINT` | `1` | Show which key to press when the game waits after shader compilation. Set to `0` to hide it. |
 | `LARP_DETAIL_DISTANCE` | `1` | Set to `0` to disable automatic texture, grass and small object distance adjustments, including 2.1.8 defaults. |
 
 Explicit settings take priority. With both distance switches on, neutral building and object texture scales move from 1 to 1.25, HD and material scales rise by 12.5%, grass distance rises by 6.25% and the small object cutoff falls from 1 to 0.9375. These changes can increase memory use and drawing work. View distance, tree quality and shadow quality remain separate.
@@ -127,8 +130,8 @@ The bundled launchers clear unknown inherited `LARP_*` variables and keep allowl
 | `LARP_WALK_KEY` | key name(s), e.g. `G` | unset (no walk key) | Hold to walk: the left stick is shortened to `LARP_WALK_SCALE`. `walk` in `controls.ini` wins. |
 | `LARP_WALK_SCALE` | `0.1`-`0.95` | `0.4` | Left-stick length while the walk key is held (`walk_scale` in `controls.ini`). |
 | `LARP_LMB_MELEE` | `0`, `1` | `0` | On foot and unarmed, LMB also presses X (melee); never with a weapon. Needs build 1.0.2.1 (`lmb_melee`). |
-| `LARP_LOADING_SONG` | `0`, `1` | `1` | Plays `sfx\loadingscreen.mp3` (launcher folder) from the shader screen until the loading pictures end, with the game's own sound muted meanwhile. No file, no song and no muting. |
-| `LARP_LOADING_SONG_VOLUME` | `0`-`100` | `25` | Volume of that song in percent. The launcher uses it for its startup sound too, and always sets it: to `15` unless you choose another. |
+| `LARP_LOADING_SONG` | `0`, `1` | `1` | Plays music from the shader screen until the world appears. An optional sfx/loadingscreen.mp3 replaces the included music. |
+| `LARP_LOADING_SONG_VOLUME` | `0`-`100` | `15` | Loading music volume in percent. The launcher shares this setting with the startup sound. |
 | `LARP_SPLIT_HIT` | `0`, `1` | `1` | Launcher only, with TrueKeys: at game start R stops punching with empty hands, so it only picks up; left click and K hit. Only the stock arrangement in `truekeys.ini` is changed (copy: `truekeys.ini.before-split`); `0` puts it back. |
 | `LARP_ADS_SENS` | `0.1`-`2.0` | `1.0` | Look sensitivity multiplier while aiming a weapon on foot, stick and direct camera (`ads_sensitivity`). Needs build 1.0.2.1. |
 | `LARP_STICK_DRAG_RANGE` | `50`-`5000` | `400` | Mouse counts from center to a full stick for the puzzle drag keys (`stick_drag_range`; keys `left_stick_drag` / `right_stick_drag`). |
