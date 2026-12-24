@@ -1391,7 +1391,10 @@ impl LmbConfig {
                         self.graphics.weather_fix = b;
                     }
                 }
-                "ui_half" => self.graphics.ui_half = as_string(&val).to_ascii_lowercase(),
+                "ui_half" => self.graphics.ui_half = match as_string(&val).to_ascii_lowercase().as_str() {
+                    "half" | "on" | "1" | "true" => "default".into(),
+                    other => other.into(),
+                },
                 "low_memory" => self.graphics.low_memory = as_string(&val).to_ascii_lowercase(),
                 "prewarm_tier" => self.graphics.prewarm_tier = as_string(&val).to_ascii_lowercase(),
                 "vram_limit" => self.graphics.vram_limit = as_string(&val).to_ascii_lowercase(),
@@ -2531,5 +2534,13 @@ fn ui_preferences_round_trip() {
     for theme in crate::theme::THEMES {
         cfg.ui.ui_theme = theme.id.into();
         assert_eq!(LmbConfig::parse(&cfg.serialize()).unwrap().ui, cfg.ui);
+    }
+}
+
+#[test]
+fn old_half_size_ui_loads_at_default_resolution() {
+    for old in ["half", "ON", "1", "true"] {
+        let cfg = LmbConfig::parse(&format!("[graphics]\nui_half = '{old}'")).unwrap();
+        assert_eq!(cfg.graphics.ui_half, "default");
     }
 }

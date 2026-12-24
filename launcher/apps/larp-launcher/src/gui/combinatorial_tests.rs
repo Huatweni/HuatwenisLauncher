@@ -1040,7 +1040,7 @@ fn fluxer_hdr_peak_1300_and_paper_white_persist_unlocked() -> Result<()> {
         click(&mut a, row_id("hdr"))?;
     }
     show(&mut a, "hdr_tonemap")?;
-    for _ in 0..2 {
+    for _ in 0..ROWS[key("hdr_tonemap")].choices().len() {
         click_part(&mut a, row_id("hdr_tonemap"), Part::StepRight, 0.5)?;
         if a.cfg.display.hdr_tonemap == "renodrt" {
             break;

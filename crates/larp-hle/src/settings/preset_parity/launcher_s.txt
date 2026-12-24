@@ -12,7 +12,6 @@ low-end|graphics|rt_gi_ultra|b:false
 low-end|graphics|rt_ultra|s:off
 low-end|graphics|stream_budget|n:4096
 low-end|graphics|tree_tessellation_enabled|b:false
-low-end|graphics|ui_half|s:half
 low-end|graphics|upscaler|s:dlss
 low-end|graphics|upscaler_mode|s:perf
 low-end|graphics|vram_limit|s:off

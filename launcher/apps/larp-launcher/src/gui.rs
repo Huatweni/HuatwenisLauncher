@@ -142,7 +142,9 @@ const TEST_BUILDS: u32 = 89;
 const UPDATE_CHECK: u32 = 90;
 const OLD_CACHE: u32 = 82;
 const ROW: u32 = 100;
-const TITLE: u32 = 300;
+const TITLE: u32 = 400;
+const MUSIC_START: u32 = 94;
+const MUSIC_LOAD: u32 = 95;
 const RESTORE: u32 = 500;
 const PAGE_SIZE: usize = 7;
 const GUARD: u32 = 600;
@@ -150,13 +152,6 @@ const CRASH: u32 = 700;
 const SAVE_SOURCE: u32 = 800;
 const BACKUP: u32 = 850;
 const NVIDIA_ONLY: [&str; 4] = ["reflex", "dlss_preset", "frame_warp", "streamline"];
-const HDR_DETAIL: [&str; 5] = [
-    "hdr_auto",
-    "hdr_tonemap",
-    "hdr_peak_nits",
-    "hdr_paper_white",
-    "hdr_brightness",
-];
 const RELEASES: &str = "https://github.com/larp-more-better/larp-more-better/releases";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -240,6 +235,7 @@ pub enum Action {
     PickSave,
     /// Ask for a truekeys file to bring keybinds in from.
     ImportKeys,
+    PickMusic(bool),
     /// Ask where to write the keybinds.
     ExportKeys,
     /// Ask for a `.theme.ini` file to import.
@@ -1057,6 +1053,18 @@ impl AppState {
         self.note = format!("Discord status: {}", presence_label(mode));
         Ok(())
     }
+    pub(crate) fn import_music(&mut self, source: &Path, startup: bool) -> Result<()> {
+        let name = if startup { "bootup.mp3" } else { "loadingscreen.mp3" };
+        ensure!(source.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp3"))
+            && source.is_file() && source.metadata()?.len() > 0, "Choose a non-empty MP3 file");
+        let dir = self.root.join("sfx");
+        fs::create_dir_all(&dir)?;
+        let mut staged = tempfile::NamedTempFile::new_in(&dir)?;
+        std::io::copy(&mut fs::File::open(source)?, staged.as_file_mut())?;
+        staged.persist(dir.join(name)).context("Could not save your MP3")?;
+        self.note = format!("Saved sfx/{name} for the next start");
+        Ok(())
+    }
     fn preset(&mut self, i: usize) -> Result<()> {
         self.apply_builtin_preset(i)
     }
@@ -1076,7 +1084,7 @@ impl AppState {
     fn enabled(&self, i: usize) -> bool {
         self.writable()
             && self.launch.is_none()
-            && !(HDR_DETAIL.contains(&ROWS[i].key) && !self.cfg.display.hdr)
+            && !(ROWS[i].key.starts_with("hdr_") && !self.cfg.display.hdr)
     }
     fn warp_conflict(&self) -> bool {
         self.guardrails.iter().any(|guard| guard.id == "fg.warp")
@@ -1191,6 +1199,11 @@ impl AppState {
                     None => current.parse::<i32>().unwrap_or(min) + dir * step,
                 };
                 self.set_row(i, &value.clamp(min, max).to_string())
+            }
+            Kind::Choice(values) if values.len() > 25 && fraction.is_some() => {
+                let position = fraction.unwrap_or_default().clamp(0., 1.);
+                let index = (position * (values.len() - 1) as f32).round() as usize;
+                self.set_row(i, values[index].0)
             }
             Kind::Text => {
                 self.typing = Some((i, current));
@@ -1829,6 +1842,9 @@ impl AppState {
             THEME_CUSTOM | THEME_IMPORT | THEME_FOLDER => return self.theme_action(id),
             THEME_CARD..1800 => self.pick_theme((id - THEME_CARD) as usize)?,
             changelog::CHANGELOG => self.goto(Changelog),
+            MUSIC_START | MUSIC_LOAD if self.page == Page::Audio && self.writable() && self.launch.is_none() => {
+                return Ok(Action::PickMusic(id == MUSIC_START));
+            }
             hotkeys::HK_IMPORT => return Ok(Action::ImportKeys),
             hotkeys::HK_EXPORT => return Ok(Action::ExportKeys),
             hotkeys::HK_GROUP..1400 => self.hk_activate(id)?,
@@ -2288,7 +2304,7 @@ impl AppState {
         if !self.page.list() {
             return false;
         }
-        let ids: Vec<u32> = self
+        let mut ids: Vec<u32> = self
             .items()
             .iter()
             .filter_map(|item| match item {
@@ -2298,6 +2314,9 @@ impl AppState {
                 Item::Head(_) | Item::Themes => None,
             })
             .collect();
+        if self.page == Page::Audio {
+            ids.splice(0..0, [MUSIC_START, MUSIC_LOAD]);
+        }
         let Some(at) = ids
             .iter()
             .position(|id| *id == self.focus || (self.focus == WARP_BYPASS && *id == WARP_FG_OFF))

@@ -1,6 +1,6 @@
-# Huatweni's Launcher 2.1.9-rc.2
+# Huatweni's Launcher 2.1.9-rc.3
 
-This [test build](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v2.1.9-rc.2) targets texture and vegetation pop-in while driving. After shaders compile, a prompt shows when you can press Enter or use Start or A on a controller. The stable installer below is still 2.1.8.
+This [test build](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v2.1.9-rc.3) fixes cropped menus on some 1080p setups and a short break-up of the picture with Ray Reconstruction while moving, and continues the work on texture and vegetation pop-in. After shaders compile, a prompt shows when you can press Enter or use Start or A on a controller. The stable installer below is still 2.1.8.
 
 Startup sound and loading music are included at 15% volume. To replace either sound, put your own **bootup.mp3** or **loadingscreen.mp3** in the **sfx** folder next to the launcher. Updates leave those files alone.
 

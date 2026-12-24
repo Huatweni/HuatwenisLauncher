@@ -7,6 +7,19 @@ pub(crate) const CHANGELOG: u32 = 1070;
 /// (version, date, changes), newest first. The first entry is this build's version.
 pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
     (
+        "2.1.9-rc.3",
+        "24 Dec 2026",
+        &[
+            "Graphics groups the upscaler, frame generator and multiplier together. Settings now includes the F10 graphics, HDR and overlay options.",
+            "Sound lets you choose separate MP3s for startup and loading. Setup and updates preserve your music.",
+            "On RTX 20 and 30 cards the generated pictures of DLSS frame generation are spaced evenly, which stops the flicker between sharp and blocky while moving.",
+            "Bushes, small palms and other small plants show their distant picture from afar instead of missing until you are close.",
+            "Ray Reconstruction keeps the surface data of the current frame when the game releases it early, so the picture should no longer break up for a moment while moving.",
+            "On RTX 20 and 30 cards DLSS frame generation comes first when Frame Warp is also on. Before, FSR generated the frames.",
+            "Older half-resolution menu settings now use the default size to prevent cropped menus and loading screens.",
+        ],
+    ),
+    (
         "2.1.9-rc.2",
         "24 Dec 2026",
         &[

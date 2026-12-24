@@ -394,7 +394,7 @@ fn section_keys(a: &AppState, section: Section) -> Vec<&'static str> {
 }
 
 #[test]
-fn graphics_core_is_three_plain_rows_and_the_rest_lives_in_advanced() -> Result<()> {
+fn graphics_core_groups_upscalers_and_frame_generation() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
     a.hw.vendor = Some(0x10de);
@@ -411,15 +411,15 @@ fn graphics_core_is_three_plain_rows_and_the_rest_lives_in_advanced() -> Result<
             Item::Head(Section::Core),
             Item::Row(key("upscaler")),
             Item::Row(key("upscaler_mode")),
+            Item::Row(key("frame_generator")),
             Item::Row(key("frame_generation")),
-            Item::Head(Section::Visuals),
         ]
     );
     let titles: Vec<_> = section_keys(&a, Section::Core)
         .iter()
         .map(|k| ROWS[key(k)].title)
         .collect();
-    assert_eq!(titles, ["Upscaler", "Upscaling quality", "Frame generation"]);
+    assert_eq!(titles, ["Upscaler", "Upscaling quality", "Frame generator", "Frame generation multiplier", "NVIDIA DLSS backend", "XeSS frame generation", "MFG Unlocker"]);
     let multipliers: Vec<_> = a
         .choices(key("frame_generation"))
         .into_iter()
@@ -444,12 +444,12 @@ fn graphics_core_is_three_plain_rows_and_the_rest_lives_in_advanced() -> Result<
             "ultimate_edition",
             "vice_city_pack",
             "extra_ids",
-            "exposure",
+            "exposure", "upscaler_stabilise", "texture_bias", "taa", "motion_blur_limit",
         ]
     );
     assert_eq!(a.items().last(), Some(&Item::Head(Section::Advanced)));
     assert!(section_keys(&a, Section::Advanced).is_empty());
-    for name in ["frame_generator", "rr_mode", "reflex"] {
+    for name in ["rr_mode", "reflex"] {
         assert!(a.row_activate(key(name), 1, None).is_err(), "{name} reachable while collapsed");
     }
     a.focus = ADV_TOGGLE;
@@ -458,7 +458,7 @@ fn graphics_core_is_three_plain_rows_and_the_rest_lives_in_advanced() -> Result<
     frame(&mut a)?;
     click(&mut a, ADV_TOGGLE)?;
     let advanced = section_keys(&a, Section::Advanced);
-    for name in ["frame_generator", "rr_mode", "reflex"] {
+    for name in ["rr_mode", "reflex"] {
         assert!(advanced.contains(&name), "{name} missing from Advanced");
         assert_eq!(ROWS[key(name)].section, Section::Advanced);
     }
@@ -788,7 +788,7 @@ fn rc1_graphics_rows_use_native_labels_and_choices() {
         ("rr_mode", "Ray Reconstruction quality"),
         ("rt_ultra", "Ray tracing quality"),
         ("rt_gi_ultra", "Ultra ray-traced GI"),
-        ("streamline", "Frame gen backend"),
+        ("streamline", "NVIDIA DLSS backend"),
         ("dlss_preset", "DLSS model preset"),
         ("sharpen_mode", "Sharpening mode"),
     ] {
@@ -800,7 +800,7 @@ fn rc1_graphics_rows_use_native_labels_and_choices() {
     );
     assert_eq!(
         ROWS[key("dlss_preset")].choices(),
-        [("default", "Auto"), ("k", "K"), ("m", "M"), ("l", "L")]
+        [("default", "Auto"), ("k", "K"), ("m", "M"), ("l", "L"), ("j", "J")]
     );
     assert_eq!(ROWS[key("dlss_preset")].label("j"), "J");
     assert_eq!(key("sharpening") + 1, key("sharpen_mode"));
@@ -1396,7 +1396,7 @@ fn disabled_row_click_only_focuses_and_stale_frame_is_rejected() -> Result<()> {
         Ok(())
     })?;
     settings_tab(&mut a, 2)?;
-    let name = HDR_DETAIL[3];
+    let name = "hdr_paper_white";
     show(&mut a, name)?;
     let id = row_id(name);
     let r = a
@@ -1751,5 +1751,23 @@ fn test_releases_are_hidden_until_test_builds_is_on() -> Result<()> {
         heights.push(a.scroll_max);
     }
     assert!(heights[1] > heights[0] && heights[0] == heights[2]);
+    Ok(())
+}
+
+#[test]
+fn sound_pickers_copy_separate_tracks_and_preserve_existing_on_error() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut a = app(dir.path())?;
+    a.goto(Page::Audio);
+    frame(&mut a)?;
+    let src = dir.path().join("song.MP3");
+    for (id, startup, name) in [(MUSIC_START, true, "bootup.mp3"), (MUSIC_LOAD, false, "loadingscreen.mp3")] {
+        assert_eq!(click(&mut a, id)?, Action::PickMusic(startup));
+        fs::write(&src, name)?;
+        a.import_music(&src, startup)?;
+        fs::write(&src, [])?;
+        assert!(a.import_music(&src, startup).is_err());
+        assert_eq!(fs::read_to_string(dir.path().join("sfx").join(name))?, name);
+    }
     Ok(())
 }

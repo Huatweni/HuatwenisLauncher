@@ -64,6 +64,7 @@ pub mod dlss;
 pub mod dlssfg;
 mod present_queue;
 mod gbuffer;
+mod guidekeep;
 mod rrdecode;
 pub mod rrhit;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.

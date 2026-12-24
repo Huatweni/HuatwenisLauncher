@@ -17256,7 +17256,13 @@ impl HostList {
             if refine && crate::barriers::elides_deep_read_barrier(texture) {
                 continue;
             }
-            entries.push((copies[at].clone(), texture.sub, crate::barriers::stated_layout(texture.layout), texture.sync[1]));
+            let stated = crate::barriers::stated_layout(texture.layout);
+            if stated != crate::barriers::LAYOUT_KEEP
+                && crate::barriers::subresource_in_range(copies[at].shape(), texture.sub, 0)
+            {
+                copies[at].note_recorded_layout0(stated);
+            }
+            entries.push((copies[at].clone(), texture.sub, stated, texture.sync[1]));
         }
         base_idx
     }
@@ -22939,6 +22945,9 @@ impl Host {
         let p = presenter.as_mut()?;
         if (p.width, p.height, p.format) != (width, height, format) {
             self.resize_presenter(p, width, height, format, frame)?;
+        }
+        if let Some(plane) = over.first() {
+            crate::ui_half::report((plane.2, plane.3), (width, height));
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.

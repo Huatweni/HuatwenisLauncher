@@ -15,6 +15,31 @@
 //! are taken at once, as the title does, and none is asked for that the title
 //! did not ask for itself. While the card is past its memory budget the time
 //! is short or nothing. `LARP_PLANT_HOLD`: seconds, `0` for the title's own.
+//!
+//! These textures are the flat pictures that stand for a tree or plant from a
+//! distance on. Two of the title's settings make them come late, and both are
+//! set here in the title's own variables, which its step reads each frame:
+//!
+//! - With the lowest `tree_quality` (what a Series S has) a kind under 3 m
+//!   ([`at::LEAST_SIZE`]) gets no texture until a plant of it stands near,
+//!   also where the card has just drawn it: in the same flight 24 of the 166
+//!   kinds in view in a frame had none, so bushes and small palms were not
+//!   there from a distance and appeared close by. The other qualities have no
+//!   such limit, and none is kept here. The coarsest level is a few KB.
+//!   `LARP_PLANT_SMALL=0`: as the title has it.
+//! - The finer levels are asked for at [`at::BIAS`] over the level the screen
+//!   can show; the title takes one off that from `imposter_quality` high on.
+//!   Here half a level at the lower ones too, so each level comes at about 1.4
+//!   times the distance, before it can be seen to be missing. (Once asked for they are
+//!   there in 0.06 to 0.12 s: loading was not what was late.) While the card or
+//!   the title's streaming pool is short the title's own counts.
+//!   `LARP_PLANT_EARLY`: levels, 0 to 2, `0` for the title's own.
+//!
+//! The picture gives way to the model at a distance of the kind's own, times a
+//! factor `tree_quality` sets ([`at::MODELS`]: 1, 1, 1.5, 2). It is the title's
+//! own unless `LARP_PLANT_DISTANCE` gives a least factor, 1 to 2: 1.25 took 2 to
+//! 3 ms a frame in the first seconds of a flight and could not be told apart in
+//! its picture. It goes back to the title's, slowly, while memory is short.
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -35,6 +60,16 @@ mod at {
     pub(super) const SET: usize = 0x38;
     pub(super) const LEVEL: usize = 0x28;
     pub(super) const USERS: usize = 0x30;
+    /// The size (f32, metres) from which a kind has textures without one of it
+    /// near: 3 at the lowest `tree_quality`, 0 at the others.
+    pub(super) const LEAST_SIZE: usize = 0x767_6558;
+    /// Added to the level wanted of a kind (f32, 0 the finest): 0, 0, -1, -1
+    /// by `imposter_quality`. Its two readers are this step and its like for
+    /// the plants near by.
+    pub(super) const BIAS: usize = 0x767_6648;
+    /// The factor (f32) on the distance up to which a plant is its model, read
+    /// once a frame by title+0xDC5580.
+    pub(super) const MODELS: usize = 0x68B_D138;
 }
 
 /// How long a level stays after it was last asked for, in ms.
@@ -45,8 +80,20 @@ const SHORT: u64 = 3_000;
 const MOST: usize = 16_384;
 const NONE: u8 = 4;
 
+/// How many levels early the finer ones are asked for.
+const EARLY: f32 = 0.5;
+/// The least factor on the distance of the models when it is only switched on,
+/// and its change in a second.
+const FARTHER: f32 = 1.25;
+const FARTHER_RATE: f32 = 0.05;
+/// The part of the title's streaming pool in use from which on it is short, and
+/// up to which it has to fall to be so no more.
+const POOL_SHORT: f32 = 0.93;
+const POOL_FREE: f32 = 0.85;
+
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static HELD: OnceLock<u64> = OnceLock::new();
+static AHEAD: OnceLock<Ahead> = OnceLock::new();
 static STATE: Mutex<State> = Mutex::new(State::new());
 
 /// 0 for no texture, 1 to 4 from the coarsest level to the finest.
@@ -83,8 +130,59 @@ impl Kept {
     }
 }
 
+/// What is asked for beyond the title's, and where its pool's figures are.
+struct Ahead {
+    /// Levels, 0 the title's own.
+    early: f32,
+    small: bool,
+    /// The least factor on the models' distance, 1 the title's own.
+    farther: f32,
+    /// `used` and `budget` (u64), 0 where not known.
+    pool: (usize, usize),
+}
+
+/// One of the title's settings, held at another value: the title's own is
+/// what is there and was not put there by us.
+#[derive(Clone, Copy, Default)]
+struct Setting {
+    own: f32,
+    put: Option<f32>,
+}
+
+impl Setting {
+    /// The value to write in place of `there`, if another.
+    fn step(&mut self, there: f32, want: impl Fn(f32) -> f32) -> Option<f32> {
+        if self.put.is_none_or(|p| p.to_bits() != there.to_bits()) {
+            self.own = there;
+        }
+        let to = want(self.own);
+        self.put = Some(to);
+        (to.to_bits() != there.to_bits()).then_some(to)
+    }
+}
+
+/// The bias for the title's `own`: `early` levels less, but not past the least
+/// the title has itself.
+fn bias(own: f32, early: f32, short: bool) -> f32 {
+    if short || early <= 0.0 { own } else { own.min((own - early).max(-early.max(1.0))) }
+}
+
+/// Whether the pool is short, where it `was` or was not a frame before.
+fn pool_short(was: bool, used: u64, budget: u64) -> bool {
+    budget != 0 && used as f32 / budget as f32 >= if was { POOL_FREE } else { POOL_SHORT }
+}
+
 struct State {
     start: Option<Instant>,
+    short: bool,
+    /// Frames of those counted in which it was.
+    shorts: u32,
+    least: Setting,
+    bias: Setting,
+    models: Setting,
+    /// The factor asked for now, and when it was last changed.
+    farther: f32,
+    moved: Option<Instant>,
     kinds: Vec<Kept>,
     said: u64,
     frames: u32,
@@ -95,16 +193,16 @@ struct State {
 
 impl State {
     const fn new() -> State {
-        State { start: None, kinds: Vec::new(), said: 0, frames: 0, title: 0, made: 0 }
+        State { start: None, short: false, shorts: 0, least: Setting { own: 0.0, put: None }, bias: Setting { own: 0.0, put: None }, models: Setting { own: 0.0, put: None }, farther: 1.0, moved: None, kinds: Vec::new(), said: 0, frames: 0, title: 0, made: 0 }
     }
 }
 
 /// The time to hold a level for with the card's memory as it is.
-fn time(hold: u64, pressure: u32, past_target: bool) -> u64 {
+fn time(hold: u64, pressure: u32, short: bool) -> u64 {
     match pressure {
         3.. => 0,
         2 => hold.min(SHORT),
-        _ if past_target => hold.min(SHORT),
+        _ if short => hold.min(SHORT),
         _ => hold,
     }
 }
@@ -118,10 +216,63 @@ fn parse(value: Option<&str>) -> u64 {
     }
 }
 
+/// `LARP_PLANT_EARLY`: levels.
+fn parse_early(value: Option<&str>) -> f32 {
+    match value.map(str::trim) {
+        None | Some("" | "on" | "true") => EARLY,
+        Some("off" | "false" | "title") => 0.0,
+        Some(v) => v.parse::<f32>().ok().filter(|v| v.is_finite()).map_or(EARLY, |v| v.clamp(0.0, 2.0)),
+    }
+}
+
+/// `LARP_PLANT_DISTANCE`: the least factor, 1 (the title's own) unless given.
+fn parse_farther(value: Option<&str>) -> f32 {
+    match value.map(str::trim) {
+        Some("on" | "true") => FARTHER,
+        v => v.and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).map_or(1.0, |v| v.clamp(1.0, 2.0)),
+    }
+}
+
+/// The title's settings for its next step, and whether memory is short.
+fn settings(state: &mut State, base: usize, ahead: &Ahead) {
+    if ahead.pool.0 != 0 {
+        // SAFETY: the title's globals in its mapped image, aligned.
+        let (used, budget) = unsafe { ((ahead.pool.0 as *const u64).read_volatile(), (ahead.pool.1 as *const u64).read_volatile()) };
+        state.short = pool_short(state.short, used, budget);
+    }
+    state.shorts += u32::from(state.short);
+    let short = state.short || cardmem::pressure_level() >= 2;
+    // SAFETY (both): the title's f32 settings, aligned, read by the step that
+    // calls this and, a stale value being as good, by what runs beside it.
+    let hold = |setting: &mut Setting, rva: usize, want: &dyn Fn(f32) -> f32| {
+        let at = (base + rva) as *mut f32;
+        if let Some(to) = setting.step(unsafe { at.read_volatile() }, want) {
+            unsafe { at.write_volatile(to) };
+        }
+    };
+    if ahead.small {
+        hold(&mut state.least, at::LEAST_SIZE, &|own| own.min(0.0));
+    }
+    if ahead.early > 0.0 {
+        hold(&mut state.bias, at::BIAS, &|own| bias(own, ahead.early, short));
+    }
+    if ahead.farther > 1.0 {
+        let now = Instant::now();
+        let dt = state.moved.replace(now).map_or(0.0, |t| (now - t).as_secs_f32().min(0.25));
+        let to = if short { 1.0 } else { ahead.farther };
+        state.farther += (to - state.farther).clamp(-FARTHER_RATE * dt, FARTHER_RATE * dt);
+        let farther = state.farther;
+        hold(&mut state.models, at::MODELS, &|own| own.max(farther));
+    }
+}
+
 /// In place of the step's call of the function that puts the levels in place.
 extern "system" fn commit() {
     let base = BASE.load(Relaxed);
     if let Ok(mut state) = STATE.try_lock() {
+        if let Some(ahead) = AHEAD.get() {
+            settings(&mut state, base, ahead);
+        }
         // SAFETY: the title's globals in its mapped image, aligned; the thread
         // that calls this has just written the levels and reads them next.
         let (count, sets) = unsafe {
@@ -141,7 +292,7 @@ extern "system" fn commit() {
 
 fn levels(state: &mut State, sets: usize, count: usize) {
     let now = state.start.get_or_insert_with(Instant::now).elapsed().as_millis() as u64;
-    let hold = time(HELD.get().copied().unwrap_or(0), cardmem::pressure_level(), cardmem::past_target());
+    let hold = time(HELD.get().copied().unwrap_or(0), cardmem::pressure_level(), state.short || cardmem::past_target());
     state.kinds.resize(count, Kept::default());
     let (mut title, mut made) = (0, 0);
     let mut held = 0;
@@ -185,16 +336,21 @@ fn levels(state: &mut State, sets: usize, count: usize) {
             tracing::info!(
                 "plants: the last {} frames: the game wanted to change the texture level of a kind {} times, {} were made; \
                  {held} of {count} kept finer than it asks now (for {} s); without textures {}, by level 0-3: {:?} \
-                 (LARP_PLANT_HOLD=0: the game's own)",
+                 (LARP_PLANT_HOLD=0: the game's own); asked for {} levels early (LARP_PLANT_EARLY), small ones {} \
+                 (LARP_PLANT_SMALL), short of streaming memory in {} frames; models up to at least {:.2} times their distance (LARP_PLANT_DISTANCE)",
                 state.frames,
                 state.title,
                 state.made,
                 hold / 1000,
                 by[0],
-                &by[1..]
+                &by[1..],
+                state.bias.put.map_or(0.0, |put| state.bias.own - put),
+                if state.least.put.is_some() { "from afar" } else { "as the game has them" },
+                state.shorts,
+                state.farther,
             );
         }
-        (state.said, state.frames, state.title, state.made) = (now, 0, 0, 0);
+        (state.said, state.frames, state.title, state.made, state.shorts) = (now, 0, 0, 0, 0);
     }
 }
 
@@ -203,8 +359,11 @@ fn levels(state: &mut State, sets: usize, count: usize) {
 pub(crate) fn install(hash: &str, base: usize) {
     let var = |name: &str| std::env::var(name).ok();
     let hold = parse(var("LARP_PLANT_HOLD").as_deref());
-    if hold == 0 || var("LARP_DRIVING_DETAIL").is_some_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")) {
-        tracing::info!("plants: texture levels are the game's own (LARP_PLANT_HOLD, LARP_DRIVING_DETAIL)");
+    let early = parse_early(var("LARP_PLANT_EARLY").as_deref());
+    let small = !var("LARP_PLANT_SMALL").is_some_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no" | "title"));
+    let farther = parse_farther(var("LARP_PLANT_DISTANCE").as_deref());
+    if hold == 0 && early <= 0.0 && !small && farther <= 1.0 || var("LARP_DRIVING_DETAIL").is_some_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")) {
+        tracing::info!("plants: texture levels are the game's own (LARP_PLANT_HOLD, LARP_PLANT_EARLY, LARP_PLANT_SMALL, LARP_PLANT_DISTANCE, LARP_DRIVING_DETAIL)");
         return;
     }
     if hash != super::RETAIL_BUILD {
@@ -212,11 +371,18 @@ pub(crate) fn install(hash: &str, base: usize) {
         return;
     }
     let _ = HELD.set(hold);
+    let pool = larp_game::hooks::hooks(hash).and_then(|h| h.mip_counts).map_or((0, 0), |m| (base + m.used, base + m.budget));
+    let _ = AHEAD.set(Ahead { early, small, farther, pool });
     BASE.store(base, Relaxed);
     // SAFETY: the exact image, mapped at `base`, no title thread yet; the
     // call's five bytes are compared before they are changed.
     match unsafe { larp_loader::call_site(base + at::CALL, &at::CALL_CODE, commit as *const () as usize) } {
-        Ok(()) => tracing::info!("plants: fine textures of trees and plants stay for {} s (LARP_PLANT_HOLD=0: the game's own)", hold / 1000),
+        Ok(()) => tracing::info!(
+            "plants: fine textures of trees and plants stay for {} s (LARP_PLANT_HOLD), are asked for {early} levels early \
+             (LARP_PLANT_EARLY){}, models up to at least {farther} times their distance (LARP_PLANT_DISTANCE) (0: the game's own)",
+            hold / 1000,
+            if small { ", small ones have theirs from afar (LARP_PLANT_SMALL)" } else { "" }
+        ),
         Err(e) => tracing::warn!("plants: texture levels stay the game's own: {e}"),
     }
 }
@@ -263,6 +429,32 @@ mod tests {
             assert_eq!(parse(text), ms, "{text:?}");
         }
         assert_eq!([rank(4), rank(0), rank(3), rank(200)], [0, 1, 4, 0]);
+    }
+
+    #[test]
+    fn finer_levels_are_asked_for_early_while_there_is_memory() {
+        assert_eq!([bias(0.0, 1.0, false), bias(-1.0, 1.0, false), bias(0.0, 0.5, false), bias(-1.0, 0.5, false)], [-1.0, -1.0, -0.5, -1.0]);
+        assert_eq!([bias(0.0, 1.0, true), bias(-1.0, 1.0, true), bias(0.0, 0.0, false), bias(0.0, 2.0, false)], [0.0, -1.0, 0.0, -2.0]);
+        for (text, levels) in [(None, EARLY), (Some("0"), 0.0), (Some("off"), 0.0), (Some("0.5"), 0.5), (Some("9"), 2.0), (Some("x"), EARLY)] {
+            assert_eq!(parse_early(text), levels, "{text:?}");
+        }
+        for (text, factor) in [(None, 1.0), (Some("on"), FARTHER), (Some("0"), 1.0), (Some("off"), 1.0), (Some("1.5"), 1.5), (Some("9"), 2.0), (Some("x"), 1.0)] {
+            assert_eq!(parse_farther(text), factor, "{text:?}");
+        }
+        // Short from 93% on, until under 85%; unknown is not short.
+        assert_eq!([pool_short(false, 92, 100), pool_short(false, 93, 100), pool_short(true, 86, 100), pool_short(true, 84, 100), pool_short(true, 9, 0)], [false, true, true, false, false]);
+    }
+
+    #[test]
+    fn a_setting_goes_back_to_the_titles_and_follows_it() {
+        let mut s = Setting::default();
+        assert_eq!(s.step(3.0, |own| own.min(0.0)), Some(0.0));
+        assert_eq!(s.step(0.0, |own| own.min(0.0)), None);
+        assert_eq!(s.own, 3.0);
+        assert_eq!(s.step(0.0, |own| own), Some(3.0));
+        // The title sets it anew (a menu): that is its own now.
+        assert_eq!(s.step(5.0, |own| own - 1.0), Some(4.0));
+        assert_eq!((s.step(4.0, |own| own - 1.0), s.own), (None, 5.0));
     }
 
     #[test]
