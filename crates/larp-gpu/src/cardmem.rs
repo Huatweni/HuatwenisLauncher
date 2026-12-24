@@ -711,7 +711,7 @@ pub(crate) fn figures() -> Option<Figures> {
 /// `Target::TextureDetail`): how many levels below the title's choice every
 /// streamed texture is asked for, 0 to 2. The title's own band choice is
 /// replaced whole by one that takes this many bands off its answer
-/// (`apps/larp` `hooks.rs` `stream_band`); the title then drops the
+/// (`apps/larp` `hooks/stream_speed.rs`); the title then drops the
 /// levels through its own jobs and sets its own views. Textures loaded
 /// whole with their resource have no bands and keep every level.
 static TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
@@ -922,6 +922,11 @@ fn look_for_pressure(state: LookState, near_target: bool, alias_draining: bool) 
 }
 
 pub(crate) fn pressure_tick(frame: u64) {
+    if let Some(step) = ON_FRAME.get()
+        && ON_FRAME_LAST.swap(frame, Relaxed) != frame
+    {
+        step();
+    }
     pressure_tick_with(
         pressure_on(),
         frame,
@@ -1392,8 +1397,24 @@ pub(crate) fn headroom() -> Headroom {
 
 static LOOK_PRESSURE_NEAR_TARGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// What is done once for each frame of the title's, as it begins, beside the
+/// pressure's step (`apps/larp` `hooks/stream_speed.rs`), and the frame it was
+/// last done for.
+static ON_FRAME: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+static ON_FRAME_LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Sets what is done once for each frame of the title's; the first stays.
+pub fn on_frame(step: fn()) {
+    let _ = ON_FRAME.set(step);
+}
+
+/// Whether the card's use was past the layer's target at the last look.
+pub fn past_target() -> bool {
+    matches!(look_state(), LookState::PastTarget | LookState::PastBudget)
+}
+
 /// Current streaming pressure level (`0..=MOST_PRESSURE`), lock-free.
-pub(crate) fn pressure_level() -> u32 {
+pub fn pressure_level() -> u32 {
     PRESSURE_LEVEL.load(Relaxed)
 }
 

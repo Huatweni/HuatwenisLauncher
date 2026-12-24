@@ -35,8 +35,12 @@ const GUIDE_SLOTS: [usize; 3] = [0, 1, 2];
 
 /// Frames a G-buffer seen stays good for the upscaling (its targets are the
 /// same textures from frame to frame; this drops a set the title stopped
-/// binding: a menu, a load).
-pub(crate) const FRESH_FRAMES: u64 = 1;
+/// binding: a menu, a load). The count is of frames the title has begun, and
+/// its main thread begins them ahead of the threads that record: with the card
+/// busy the scene's own set is 2 frames old at its upscaling. With 1 here ray
+/// reconstruction gave way to Super Resolution for that one frame, both
+/// histories began again and the picture went pixelated and back.
+pub(crate) const FRESH_FRAMES: u64 = 4;
 
 /// Whether a render target set (eight colour formats, then depth's) is the
 /// title's G-buffer: RGBA8 (sRGB or not) in slots 0 to 3 and 5, RG16F in
@@ -299,7 +303,7 @@ pub(crate) fn guide_discard_flagged(slot: usize, layout: [u32; 2], flags: u32, l
 }
 
 /// Frames the largest G-buffer seen is kept over smaller ones ([`targets_bound`]).
-const REPLACED_AFTER: u64 = 2;
+const REPLACED_AFTER: u64 = FRESH_FRAMES + 1;
 
 /// Smaller G-buffer binds passed over for the scene's own ([`targets_bound`]).
 static SMALLER_PASSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -389,6 +393,8 @@ mod tests {
         assert!(usable(100, 100, [1707, 960], [1707, 960]).is_ok());
         assert!(usable(100, 100 + FRESH_FRAMES, [2560, 1440], [1707, 960]).is_ok());
         assert!(usable(100, 101 + FRESH_FRAMES, [2560, 1440], [1707, 960]).is_err());
+        // The main thread begins two frames ahead of the recording when the card is busy.
+        assert!(usable(100, 102, [2560, 1440], [1707, 960]).is_ok());
         assert!(usable(100, 100, [1280, 720], [1707, 960]).is_err());
     }
 
@@ -461,8 +467,8 @@ mod tests {
         assert_eq!(pick(&[probe, mirror, resolve, last], 100, render), Ok(2));
         assert_eq!(pick(&[probe, last], 100, render), Ok(1));
         assert!(pick(&[probe], 100, render).is_err());
-        assert!(pick(&[at(98, [2560, 1440], false)], 100, render).is_err());
-        assert!(pick(&[resolve, at(98, [2560, 1440], true)], 100, render).is_err());
+        assert!(pick(&[at(99 - FRESH_FRAMES, [2560, 1440], false)], 100, render).is_err());
+        assert!(pick(&[resolve, at(99 - FRESH_FRAMES, [2560, 1440], true)], 100, render).is_err());
         assert!(pick(&[resolve, at(100, [1280, 720], true)], 100, render).is_err());
     }
 

@@ -270,6 +270,15 @@ enum QuadN {
     MadeStage,
 }
 
+static MASKED_DRAWS: AtomicU64 = AtomicU64::new(0);
+static WHOLE_DRAWS: AtomicU64 = AtomicU64::new(0);
+
+/// Lifetime counts for draws requesting a quad mask (variant used, base fallback).
+/// A fallback can also mean incompatible geometry or failed shader translation.
+pub fn quad_draws() -> (u64, u64) {
+    (MASKED_DRAWS.load(Ordering::Relaxed), WHOLE_DRAWS.load(Ordering::Relaxed))
+}
+
 #[cfg(feature = "diagnostics")]
 static QUAD: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
 
@@ -720,7 +729,9 @@ pub(crate) struct State {
     target_views: Vec<crate::descriptor::RtvRecord>,
     depth_view: Option<crate::descriptor::RtvRecord>,
     viewports: Vec<D3D12_VIEWPORT>,
+    viewports_set: bool,
     scissors: Vec<RECT>,
+    scissors_set: bool,
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
@@ -5142,7 +5153,9 @@ impl State {
             target_views,
             depth_view,
             viewports,
+            viewports_set,
             scissors,
+            scissors_set,
             blend,
             stencil,
             depth_bounds,
@@ -5236,7 +5249,9 @@ impl State {
         target_views.reuse();
         *depth_view = None;
         viewports.reuse();
+        *viewports_set = false;
         scissors.reuse();
+        *scissors_set = false;
         *blend = None;
         *stencil = None;
         *depth_bounds = None;
@@ -5479,12 +5494,14 @@ impl State {
             Some(v) if v.rects == p.rects && v.mesh == p.mesh && v.rect_mesh_sig.is_some() == p.rect_mesh_sig.is_some() => {
                 #[cfg(feature = "diagnostics")]
                 quad_count(QuadN::Variant, 1);
+                MASKED_DRAWS.fetch_add(1, Ordering::Relaxed);
                 self.quad_bits = pixels;
                 v
             }
             _ => {
                 #[cfg(feature = "diagnostics")]
                 quad_count(QuadN::Whole, 1);
+                WHOLE_DRAWS.fetch_add(1, Ordering::Relaxed);
                 p
             }
         }
@@ -5694,7 +5711,9 @@ impl State {
         let mut rtv_keys = [v2_bind::OmTargetKey::default(); v2_bind::MAX_RTVS];
         let mut cacheable = true;
         let mut halves: [usize; 2] = [0, 0];
-        let watch_gbuffer = crate::gbuffer::watching();
+        let watch_rr = crate::gbuffer::watching();
+        let measure_scene = self.target_views.len() >= 6 && crate::dlss::hud::need_scene();
+        let watch_gbuffer = watch_rr || measure_scene;
         let mut gbuffer = ([0u32; 9], [0usize; 8]);
         for record in &self.target_views {
             let Some((texture, bounds)) = crate::resource::host_resource_with_bounds(record.resource) else {
@@ -5774,7 +5793,12 @@ impl State {
         });
         if watch_gbuffer {
             gbuffer.0[8] = u32::from(self.depth != 0);
-            crate::gbuffer::targets_bound(&gbuffer.0, &gbuffer.1, self.depth);
+            if measure_scene && crate::gbuffer::is_gbuffer(&gbuffer.0) {
+                crate::dlss::hud::scene(gbuffer.1[0]);
+            }
+            if watch_rr {
+                crate::gbuffer::targets_bound(&gbuffer.0, &gbuffer.1, self.depth);
+            }
         }
         self.half_target = crate::ui_half::rescales(halves);
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
@@ -5808,6 +5832,7 @@ impl State {
             return false;
         }
         self.viewports.clear();
+        self.viewports_set = true;
         self.viewports.extend_from_slice(viewports);
         true
     }
@@ -5823,6 +5848,7 @@ impl State {
             return false;
         }
         self.scissors.clear();
+        self.scissors_set = true;
         self.scissors.extend_from_slice(rects);
         true
     }
@@ -5951,10 +5977,10 @@ impl State {
                 fast.set_om_empty();
             }
         }
-        if !self.viewports.is_empty() {
+        if self.viewports_set {
             crate::draw::viewports(list, &self.viewports);
         }
-        if !self.scissors.is_empty() {
+        if self.scissors_set {
             crate::draw::scissors(list, &self.scissors);
         }
         if let Some(factor) = self.blend {
@@ -16367,6 +16393,17 @@ fn cbv_snapshot_len(declared: u64) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn explicit_empty_raster_state_survives_until_clear() {
+        let mut state = super::State::default();
+        assert!(!state.viewports_set && !state.scissors_set);
+        state.cache_viewports(&[]);
+        state.cache_scissors(&[]);
+        assert!(state.viewports_set && state.scissors_set);
+        state.clear();
+        assert!(!state.viewports_set && !state.scissors_set);
+    }
+
     #[test]
     fn a_cbv_snapshot_reads_no_further_than_its_declared_view() {
         assert_eq!(super::cbv_snapshot_len(0), None);

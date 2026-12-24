@@ -58,6 +58,7 @@ use crate::object::This;
 
 #[path = "dlss/mask_combine.rs"]
 mod mask_combine;
+pub(crate) mod hud;
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
@@ -727,6 +728,7 @@ fn teardown_rr_globals() {
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
+    hud::clear();
     crate::slotfree::frame_reset();
     crate::gbuffer::clear();
     crate::rrhit::invalidate();
@@ -1782,6 +1784,7 @@ fn parse_negate_jitter(value: Option<&str>) -> bool {
 /// The title's mode pick went through the detour: `picked` is what the
 /// title's function gave, `answered` what the title is told.
 pub fn mode_picked(picked: u32, answered: u32) {
+    hud::mode(answered);
     const TAA2_MODE: u32 = 6;
     const FIDELITYFX_MODE: u32 = 7;
     if answered != FIDELITYFX_MODE && EFFECTIVE_SCALE.swap(SCALE_NOT_TAKEN, Relaxed) != SCALE_NOT_TAKEN {
@@ -2274,6 +2277,7 @@ fn sr_recreate_notice(recreate: SrRecreate) {
 
 /// A context the title made.
 struct Context {
+    upscaler: u32,
     flags: u32,
     max_render: [u32; 2],
     max_upscale: [u32; 2],
@@ -2441,6 +2445,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         _ => (None, None, FFX_OK),
     };
     let ctx = Context {
+        upscaler,
         flags: read(desc, 0x10),
         max_render: [read(desc, 0x14), read(desc, 0x18)],
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
@@ -2518,6 +2523,7 @@ fn sync_live_max_sizes(contexts: &[(usize, [u32; 2], [u32; 2], bool)]) {
     LIVE_MAX_RENDER_DIMS.store(pack_dims(mr), std::sync::atomic::Ordering::Release);
     LIVE_MAX_OUTPUT_DIMS.store(pack_dims(mo), std::sync::atomic::Ordering::Release);
     if contexts.is_empty() {
+        hud::clear();
         LAST_DISPATCH_OUTPUT_DIMS.store(0, std::sync::atomic::Ordering::Release);
         LAST_DISPATCH_RENDER_DIMS.store(0, std::sync::atomic::Ordering::Release);
     }
@@ -3437,7 +3443,11 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
     record_dispatched_sizes(render, upscale);
     crate::list::with_state(title_list, |list, _| crate::barriers::flush(list));
     if let Some(fsr) = &ctx.fsr {
-        return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list, if force_reset { reset_req } else { 0 });
+        let code = crate::fsr::dispatch(fsr, ctx.flags, desc, title_list, if force_reset { reset_req } else { 0 });
+        if code == FFX_OK {
+            hud::dispatched(ctx.upscaler, render, upscale);
+        }
+        return code;
     }
     if let Some(xess) = &ctx.xess {
         let mut code = FFX_ERROR;
@@ -3502,6 +3512,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
             SKIPPED.fetch_add(1, Relaxed);
         }
         if code == FFX_OK {
+            hud::dispatched(XESS, render, upscale);
             EVALUATED.fetch_add(1, Relaxed);
             if reset {
                 RESETS.fetch_add(1, Relaxed);
@@ -4116,6 +4127,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
         let raw_result = if raw_eval.raw { reconstructed.map(|rr| rr && raw_hit_recorded) } else { reconstructed };
         let counts_as_fallback = raw_exit.report(raw_result);
         if let Some((rr, reset)) = evaluated {
+            hud::dispatched(if rr { DLSS_RR } else { DLSS }, render, upscale);
             if active_rr && (rr || counts_as_fallback) {
                 note_rr_evaluated(rr);
             }

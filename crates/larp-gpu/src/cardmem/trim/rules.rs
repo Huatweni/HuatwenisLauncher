@@ -223,6 +223,37 @@ pub(crate) fn goal(load: &Load, tier: Tier) -> u64 {
     }
 }
 
+/// `load` without the kept mip textures, for the goals below `Critical` on a
+/// roomy budget (`enabled`: `LARP_KEPT_ROOM`): they fill room nothing else
+/// uses and give it up by themselves at the reserve (`crate::mips`
+/// `Store::trim`). Counted as pressure they were dropped here after 20 s with
+/// a gigabyte free: of 1,771 dropped in 150 s of play 792 came back within 30 s.
+pub(crate) fn without_cache(load: Load, tier: Tier, enabled: bool) -> Load {
+    if enabled && matches!(tier, Tier::Steady | Tier::Warm) && roomy(load.budget) {
+        return Load { used: load.used.saturating_sub(load.kept), ..load };
+    }
+    load
+}
+
+#[test]
+fn a_cache_in_free_room_is_no_pressure_until_critical_or_on_a_small_card() {
+    const MIB: u64 = 1 << 20;
+    let load = Load { used: 7_171 * MIB, kept: 900 * MIB, budget: 8_395 * MIB };
+    let at = tier(&load, Tier::Calm);
+    assert_eq!(at, Tier::Warm);
+    assert!(goal(&load, at) > 400 * MIB);
+    assert_eq!(goal(&without_cache(load, at, true), at), 0);
+    assert_eq!(without_cache(load, at, false), load);
+    // What is not cache is trimmed as before.
+    let full = Load { kept: 100 * MIB, ..load };
+    assert_eq!(goal(&without_cache(full, at, true), at), goal(&full, at) - 100 * MIB);
+    for tier in [Tier::Calm, Tier::Critical, Tier::Over] {
+        assert_eq!(without_cache(load, tier, true), load);
+    }
+    let small = Load { used: 5_900 * MIB, kept: 500 * MIB, budget: 7_000 * MIB };
+    assert_eq!(without_cache(small, Tier::Warm, true), small);
+}
+
 /// Coordinated VRAM trim sources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]

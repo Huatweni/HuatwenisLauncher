@@ -1,5 +1,11 @@
 # Credits and Build Lineage
 
+## Driving and rendering fixes
+
+Thanks to the GPL contributors listed below. The 2.1.9 test series adapts the speed rule, rain and sky matching, water history isolation and Ultra GI restoration (#5188 and #5189) from VODKA 0.9.2. The full-resolution water dispatch follows Nerr f73e22b through aqu1nex #533. Rain builds on Enlil and @kGierek (#1652 and #2326) and [KetcappDev's MIT-licensed work](https://github.com/KetcappDev/Larp-Universal-Rain-Fix).
+
+LarpCity v1.4-rc.3 contributed the empty viewport and scissor fix (#354), HUD transition handling (#152) and idle texture recovery (#576 and #640). Pina Colada v36 informed sun shadow controls and the road material correction. Crash guards and title fixes draw on GimzzyLarp #154, Palmline and PengVIn 0.3.1. The optional tiled strand buffer adapts Pina Colada v32 and VODKA #4261. The road and tiled hair changes are separate from test1.
+
 ## Pina Colada
 
 Thanks to [Pina Colada](https://github.com/tobias77jo-pixel/pinacolada) and its upstream contributors (GPL-3.0). Version 2.1.5 adapts mesh pipeline work, video memory reservation and streaming priority from v2.PINA.32 (GimzzyLarp #164 and #155, larp-more-better #623).

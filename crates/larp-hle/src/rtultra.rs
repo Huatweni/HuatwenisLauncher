@@ -506,11 +506,28 @@ unsafe fn write_q3_row(base: usize, reset_clamp: bool) {
     }
 }
 
+/// Whether another hook of ours stands at the reset's entry and calls [`before_reset`].
+static RESET_CALLED: AtomicBool = AtomicBool::new(false);
+
+/// Leaves the reset's entry to a hook of ours that calls [`before_reset`] each time: an entry takes
+/// one hook. Call before [`install`].
+pub fn leave_reset_hook() {
+    RESET_CALLED.store(true, Relaxed);
+}
+
 unsafe extern "C" fn on_sr_reset(_regs: *mut larp_loader::callhook::Regs) {
-    if crate::rrtitle::armed() {
-        return unsafe { on_sr_reset_armed(BASE.load(Relaxed)) };
-    }
+    before_reset();
+}
+
+/// What the title's reflection setup (`SR_RESET`) needs done before it runs.
+pub fn before_reset() {
     let base = BASE.load(Relaxed);
+    if base == 0 {
+        return;
+    }
+    if crate::rrtitle::armed() {
+        return unsafe { on_sr_reset_armed(base) };
+    }
     unsafe {
         guard_q3(base);
         if q3_ready() {
@@ -569,7 +586,11 @@ pub fn install(base: usize) -> bool {
     if upscale != 1 {
         tracing::warn!(upscale, "RT Ultra: SR_UPSCALE is not retail 1; leaving upscale switch alone");
     }
-    let reset = unsafe { larp_loader::callhook::hook_entry(base + SR_RESET, &SR_RESET_ENTRY, on_sr_reset) };
+    let reset = if RESET_CALLED.load(Relaxed) {
+        Ok(())
+    } else {
+        unsafe { larp_loader::callhook::hook_entry(base + SR_RESET, &SR_RESET_ENTRY, on_sr_reset) }
+    };
     let destroy = unsafe { larp_loader::callhook::hook_entry(base + SR_DESTROY, &SR_DESTROY_ENTRY, on_sr_destroy) };
     let frame_update =
         unsafe { larp_loader::callhook::hook_entry(base + SR_FRAME_UPDATE, &SR_FRAME_UPDATE_ENTRY, on_sr_frame_update) };

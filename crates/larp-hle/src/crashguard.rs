@@ -14,8 +14,13 @@
 //! base `0x140000000`; the image's BLAKE3 hash is checked, and the bytes of
 //! each site before anything is written.
 
-/// The first 16 hex digits of the supported build's BLAKE3 hash.
-const KNOWN_BUILD: &str = "b99f876b74d4a77f";
+mod csm;
+mod gamefixes;
+mod model_check;
+mod title_guards;
+
+/// BLAKE3 of the retail image checked against each guard's instruction bytes.
+const KNOWN_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 /// `mov rax, [r15]` / `call [rax+0x28]`, in the loop that passes state on.
 const PASS_ON: usize = 0x00da_b0ee;
@@ -59,10 +64,17 @@ fn guard_enabled(raw: Option<&str>) -> bool {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
-    if !guard_enabled(std::env::var("LARP_CHILD_GUARD").ok().as_deref()) {
+    if !blake3_hex.eq_ignore_ascii_case(KNOWN_BUILD) {
         return;
     }
-    if !blake3_hex.to_ascii_lowercase().starts_with(KNOWN_BUILD) {
+    // SizeOfImage in the verified PE. Each guard checks its sites independently.
+    model_check::install(blake3_hex, base);
+    gamefixes::install(blake3_hex, base);
+    title_guards::install(blake3_hex, base, 0xB06_D000);
+    csm::csm_tuning(blake3_hex, base);
+    // SAFETY: the exact mapped retail image, before any title thread runs.
+    unsafe { csm::title_fixes(blake3_hex, base, 0xB06_D000) };
+    if !guard_enabled(std::env::var("LARP_CHILD_GUARD").ok().as_deref()) {
         return;
     }
     // SAFETY: the caller's promise; `call_stub` checks the bytes of each site

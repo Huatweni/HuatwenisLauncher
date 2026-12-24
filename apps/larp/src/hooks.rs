@@ -5,6 +5,9 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+pub(crate) mod reflection_tiles;
+pub(crate) mod stream_speed;
+
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
@@ -3188,6 +3191,12 @@ pub fn latest_camera() -> Option<larp_hle::dlssfg::Camera> {
     if let Some(cam) = *LAST_CAMERA.lock().unwrap_or_else(|e| e.into_inner()) {
         return Some(cam);
     }
+    live_camera()
+}
+
+/// The title's camera now, read from its viewport records. [`camera`] runs
+/// only with frame generation, so without it [`latest_camera`] stands still.
+pub fn live_camera() -> Option<larp_hle::dlssfg::Camera> {
     let &(v, base, _) = VIEWPORTS.get()?;
     if base == 0 {
         return None;
@@ -3476,6 +3485,10 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Replaces the title's band choice of streamed textures in the image at
+/// `base` ([`stream_speed::band_entry`]), if it is a build we have it for: the
+/// texture detail of the menu then takes effect. Call before the title runs.
+///
 /// In place of `tex_stream_band_from_thresholds(d2, thresholds, n, scale)`:
 /// the title's band (`larp_game::hooks` `Hooks::stream_band` has its
 /// rule), less the levels the texture detail or the streaming pressure
@@ -3492,24 +3505,6 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 /// range of entities streamed at all. The title drops the
 /// levels through its own jobs and sets its own views; a texture whose
 /// class has fewer levels is capped by the title after this, as before.
-extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
-    let x = d2 * scale;
-    // With none the title reads nothing (the pointer need not be one).
-    let i = if n == 0 {
-        0
-    } else {
-        // SAFETY: the title's `n` thresholds, as the function it replaces
-        // reads them.
-        let thresholds = unsafe { std::slice::from_raw_parts(thresholds, n as usize) };
-        thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
-    };
-    let band = 3u32.saturating_sub(i as u32);
-    band.saturating_sub(larp_hle::cardmem::band_drop(band))
-}
-
-/// Replaces the title's band choice of streamed textures in the image at
-/// `base` ([`stream_band`]), if it is a build we have it for: the texture
-/// detail of the menu then takes effect. Call before the title runs.
 pub fn stream_band_choice(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "the texture detail option does nothing";
     let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_band) else {
@@ -3518,7 +3513,7 @@ pub fn stream_band_choice(blake3_hex: &str, base: usize) {
     };
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entry compared by
     // the call; the replacement has the function's signature and no title code runs yet.
-    match unsafe { larp_loader::replace(base + f.rva, f.entry, stream_band as *const () as usize) } {
+    match unsafe { larp_loader::replace(base + f.rva, f.entry, stream_speed::band_entry as *const () as usize) } {
         Ok(()) => {
             larp_hle::cardmem::texture_drop_placed();
             tracing::debug!("hook: tex_stream_band_from_thresholds at title+{:#x} replaced (texture detail)", f.rva);

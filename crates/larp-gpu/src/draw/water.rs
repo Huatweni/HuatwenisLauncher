@@ -1,3 +1,11 @@
+//! Full-resolution temporal resolve from the Beer path (Nerr f73e22b via aqu1nex #533).
+//! The title can leave the half-resolution record empty when only the full one was written.
+fn enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_WATER_RESOLVE").as_deref() != Ok("0"));
+    *ENABLED
+}
+
 use super::*;
 
 const RESOLVE: &str = "9a33a94e28209a2f";
@@ -66,7 +74,7 @@ impl State {
         span: (u64, u64),
     ) -> Option<FullRecord> {
         let stage = pipeline.stages.first()?;
-        if !stage.shader.hash.eq_ignore_ascii_case(RESOLVE) {
+        if !stage.shader.hash.eq_ignore_ascii_case(RESOLVE) || !enabled() {
             return None;
         }
         let &Root::Table(table) = self.roots_ref(true).get(1)? else {

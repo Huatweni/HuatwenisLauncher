@@ -177,6 +177,41 @@ struct HudlessTextures {
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
 
+fn unleased<T>(textures: &[Arc<T>]) -> bool {
+    textures.iter().all(|t| Arc::strong_count(t) == 1)
+}
+
+/// Called by the host sweep. Pending, submitted and tagged frames, plus
+/// recording and in-flight lists, each own an Arc while they need a copy.
+pub(crate) fn reclaim_idle_textures() {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("LARP_IDLE_TEXTURE_RECLAIM").as_deref() != Ok("0")
+    });
+    if !*ON {
+        return;
+    }
+    crate::sharpen::reclaim_idle();
+    if wanted() {
+        return;
+    }
+    let Ok(mut slot) = HUD_TEXTURES.try_lock() else { return };
+    if slot.as_ref().is_some_and(|ring| unleased(&ring.textures)) && !wanted() {
+        let old = slot.take();
+        drop(slot);
+        crate::host::retire(old);
+    }
+}
+
+#[test]
+fn idle_capture_keeps_every_leased_texture() {
+    let ring = [Arc::new(1), Arc::new(2)];
+    let recording = ring[1].clone();
+    assert!(!unleased(&ring));
+    drop(recording);
+    assert!(unleased(&ring));
+}
+
+
 // Since the last line about it (every ten seconds): copies recorded,
 // presents tagged with one, presents with frame generation on that had
 // none, composite draws, those after a copy in their list, draws of other
