@@ -1515,6 +1515,63 @@ fn sleep_enabled() -> bool {
     })
 }
 
+/// Whether the sleep is left out while an unlocker's DLSS frame generation runs: not where
+/// `LARP_REFLEX_SLEEP` asks for it by name (`1`, `on`, `always`).
+fn parse_sleep_yields(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes" | "always"))
+}
+
+fn sleep_yields() -> bool {
+    #[cfg(test)]
+    if testing::SLEEP_ENABLED.get().is_some() {
+        return false;
+    }
+    static YIELDS: OnceLock<bool> = OnceLock::new();
+    *YIELDS.get_or_init(|| parse_sleep_yields(std::env::var("LARP_REFLEX_SLEEP").ok().as_deref()))
+}
+
+/// The most frames DLSS generates for each of the title's on a card of this family with nothing
+/// unlocked.
+const fn native_most(arch: crate::mfg::Arch) -> u32 {
+    match arch {
+        crate::mfg::Arch::Blackwell => 5,
+        crate::mfg::Arch::Ada => 1,
+        crate::mfg::Arch::AmpereTuring | crate::mfg::Arch::Other => 0,
+    }
+}
+
+/// Whether the driver's sleep is left out for the generated frames' sake. Adapted from Tequila
+/// 0.6.0 (GPL-3.0-or-later), whose rule it is.
+///
+/// Generated frames are shown halfway between two of the title's, by the time the last ones took.
+/// With frame generation unlocked on a card without it the driver's sleep makes those times jump:
+/// at 2x on an RTX 3080 by 3 to 5 ms from one frame to the next (95th percentile 8 to 15 ms), and
+/// without it by 0.1 to 0.2 ms (0.5 ms), at 35 instead of 31 of the title's frames a second. Each
+/// picture shown at the wrong moment is seen as a second, shifted one. The markers and the low
+/// latency mode stay. A frame limit is the sleep's to hold, and what a card generates by itself
+/// keeps it.
+const fn leaves_sleep_out(yields: bool, limited: bool, dlss_generates: bool, unlocker: bool, generated_each: u32, native: u32) -> bool {
+    yields && !limited && dlss_generates && unlocker && generated_each > native
+}
+
+fn sleep_left_out(limited: bool) -> bool {
+    // Streamline's generation is counted by `slfg`: `dlssfg::running` knows the layer's own only.
+    if limited || !sleep_yields() || !crate::slfg::is_on() {
+        return false;
+    }
+    let unlocker = crate::mfg::external_loaded() || crate::mfg::gate_patched();
+    let out = leaves_sleep_out(true, false, true, unlocker, crate::dlssfg::asked_count(), native_most(crate::mfg::arch()));
+    if out {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "Reflex: no sleep before the game tick while unlocked DLSS frame generation runs, for even frame times; the markers go on (LARP_REFLEX_SLEEP=1 keeps the sleep)"
+            );
+        });
+    }
+    out
+}
+
 fn say_unpaced_boot() {
     if crate::pacing::boot_said() || given_mode().is_none() {
         return;
@@ -1574,7 +1631,8 @@ fn sleep_before_tick(api: &Api, frame: u64) -> Option<u64> {
         arm_after_sleep(paced, None);
         return None;
     }
-    let sleeps = if paced { DRIVER_SLEEPS.load(Relaxed) && !floor_took_over() } else { sleep_enabled() };
+    let sleeps = if paced { DRIVER_SLEEPS.load(Relaxed) && !floor_took_over() } else { sleep_enabled() }
+        && !(api.streamline && sleep_left_out(cap_pacing));
     let Some(backend) = sleeps.then(call_backend).flatten() else {
         arm_after_sleep(paced, None);
         return None;
@@ -2286,6 +2344,22 @@ mod tests {
             reflex_can_limit: true,
             title_interval_ns: 1_000_000_000 / 1000,
         }
+    }
+
+    #[test]
+    fn unlocked_frame_generation_runs_without_the_drivers_sleep() {
+        use crate::mfg::Arch;
+        let (ampere, ada, blackwell) = (native_most(Arch::AmpereTuring), native_most(Arch::Ada), native_most(Arch::Blackwell));
+        assert!(leaves_sleep_out(true, false, true, true, 1, ampere), "2x on an RTX 30");
+        assert!(leaves_sleep_out(true, false, true, true, 3, ada), "4x on an RTX 40");
+        assert!(!leaves_sleep_out(true, false, true, true, 1, ada), "what the card does by itself");
+        assert!(!leaves_sleep_out(true, false, true, true, 3, blackwell));
+        assert!(!leaves_sleep_out(true, false, true, false, 1, ampere), "no unlocker");
+        assert!(!leaves_sleep_out(true, false, false, true, 1, ampere), "another generator, or none");
+        assert!(!leaves_sleep_out(true, true, true, true, 1, ampere), "the sleep holds a frame limit");
+        assert!(!leaves_sleep_out(false, false, true, true, 1, ampere), "asked for by name");
+        assert!(parse_sleep_yields(None) && parse_sleep_yields(Some("auto")));
+        assert!(!parse_sleep_yields(Some(" 1 ")) && !parse_sleep_yields(Some("On")));
     }
 
     fn on(backend: u8, interval_us: u32) -> Setting {

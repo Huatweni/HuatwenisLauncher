@@ -1353,7 +1353,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
 /// upscaler starts frame generation anew only where the picture really breaks ([`kept_reset`]).
 fn keeps_history() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    crate::perf_flags::env_bool(&ON, "LARP_FG_KEEP_HISTORY", "frame generation keeps its history over resets without a cut")
+    crate::perf_flags::env_bool_default_off(&ON, "LARP_FG_KEEP_HISTORY", "frame generation keeps its history over resets without a cut")
 }
 
 /// The frame and camera of the last dispatch whose inputs were copied.
@@ -5711,6 +5711,13 @@ mod kept_history_tests {
         to_world[2] = [sin, 0.0, cos, 0.0];
         to_world[3] = [x, 0.0, 0.0, 1.0];
         View { to_world, from_world: unit, to_clip: unit, from_clip: unit, near: 0.05, far: 10_000.0, fov, aspect: 16.0 / 9.0 }
+    }
+
+    #[test]
+    fn every_reset_reaches_frame_generation_unless_kept_history_is_asked_for() {
+        if std::env::var_os("LARP_FG_KEEP_HISTORY").is_none() {
+            assert!(!super::keeps_history());
+        }
     }
 
     #[test]

@@ -18,8 +18,8 @@ use super::overlay::{chosen, linked, linked_value, takes};
 use super::{State, extra, look, menu, state};
 
 /// Options whose value nothing in the title reads: kept in the files, not offered.
-pub(super) const WITHOUT_READER: [&str; 4] =
-    ["desired_fps", "graphics_quality_preset", "texture_quality", "sharpen_intensity"];
+pub(super) const WITHOUT_READER: [&str; 5] =
+    ["desired_fps", "graphics_quality_preset", "texture_quality", "sharpen_intensity", "grass_lod"];
 /// Start options the window has under another name, or that are not a value to choose.
 const NOT_SHOWN: [&str; 3] = ["perf_overlay", "panel_shown", "graphics_preset"];
 const CONSOLE: &str = "console";
@@ -69,6 +69,27 @@ const SWITCHES: &[Switch] = &[
         help: "How much farther trees, palms and bushes keep their finer 3D model. Among many plants 3\u{d7} costs about a tenth of the frame rate more and Full about a third.",
         values: &[("0", "Game's own"), ("1.5", "1.5\u{d7}"), ("2", "2\u{d7}"), ("3", "3\u{d7}"), ("full", "Full")],
         default: "1.5",
+    },
+    Switch {
+        var: "LARP_GRASS_DISTANCE",
+        label: "Grass distance",
+        help: "How far away grass, small plants and leaves on the ground are there. 1.6\u{d7} is the distance of a Series X. Where there is much grass, 2\u{d7} costs about 3 ms a picture and 3\u{d7} about 6.",
+        values: &[("0", "Game's own"), ("1.6", "1.6\u{d7}"), ("2", "2\u{d7}"), ("3", "3\u{d7}")],
+        default: "1.6",
+    },
+    Switch {
+        var: "LARP_OBJECT_ALONE",
+        label: "Small objects",
+        help: "How far away small things without a distant model are there: fountains, benches, signs. Other small things come as early as on a Series X. Goes back while card memory is short.",
+        values: &[("0", "Game's own"), ("1.5", "1.5\u{d7}"), ("2", "2\u{d7}"), ("3", "3\u{d7}")],
+        default: "2",
+    },
+    Switch {
+        var: "LARP_CSM_REACH",
+        label: "Sun shadow distance",
+        help: "How far away the sun's shadows are drawn. With the game's own, shaded places in the distance are light at sunset and go dark as you come closer.",
+        values: &[("0", "Game's own"), ("240", "240 m"), ("320", "320 m"), ("480", "480 m")],
+        default: "320",
     },
     Switch {
         var: "LARP_MIP_FADE",

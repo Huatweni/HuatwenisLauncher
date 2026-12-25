@@ -420,9 +420,16 @@ const LEGACY_PRESET_OVERRIDES: &[(&str, &str)] = &[
     ("LARP_CORES", "tiers"),
     ("LARP_CARD_CLOCK", "1"),
 ];
-/// What the Low End preset sets there: trees change closer than elsewhere and
-/// cost less. Leaving it clears them.
-const LOW_END_OVERRIDES: &[(&str, &str)] = &[("LARP_PLANT_DISTANCE", "1.5"), ("LARP_PLANT_MODELS", "0")];
+/// What the Low End preset sets there: trees and small objects change closer
+/// than elsewhere, grass and the sun's shadows keep the game's own distance.
+/// Leaving it clears them.
+const LOW_END_OVERRIDES: &[(&str, &str)] = &[
+    ("LARP_PLANT_DISTANCE", "1.5"),
+    ("LARP_PLANT_MODELS", "0"),
+    ("LARP_GRASS_DISTANCE", "0"),
+    ("LARP_OBJECT_ALONE", "1.5"),
+    ("LARP_CSM_REACH", "0"),
+];
 /// Game settings older presets set; switching preset resets them to the title's defaults.
 const LEGACY_PRESET_GAME: &[(&str, &str)] = &[
     ("directional_screen_space_shadow_quality", "0"),
@@ -2278,7 +2285,7 @@ my_list = [\"a\", \"b\"]\n";
                 _ => Map::new(),
             };
             if name == "low-end" {
-                want.overrides = quality("LARP_PLANT_DISTANCE=1.5 LARP_PLANT_MODELS=0");
+                want.overrides = quality("LARP_PLANT_DISTANCE=1.5 LARP_PLANT_MODELS=0 LARP_GRASS_DISTANCE=0 LARP_OBJECT_ALONE=1.5 LARP_CSM_REACH=0");
             }
             let mut cfg = LmbConfig::default();
             cfg.apply_profile(name).unwrap();

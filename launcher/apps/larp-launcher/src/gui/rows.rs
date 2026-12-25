@@ -88,7 +88,7 @@ pub(crate) const LAYOUT: &[(Page, Section, &[&str])] = &[
     ),
     (Page::Upscaling, Section::InputDelay, &["reflex", "frame_warp"]),
     (Page::Graphics, Section::RayTracing, &["rt_ultra", "rt_gi_ultra"]),
-    (Page::Graphics, Section::Distance, &["view_distance", "plant_distance", "plant_models", "crowd_density", "traffic_density"]),
+    (Page::Graphics, Section::Distance, &["view_distance", "plant_distance", "plant_models", "grass_distance", "object_alone", "shadow_reach", "crowd_density", "traffic_density"]),
     (
         Page::Graphics,
         Section::Textures,
@@ -355,6 +355,10 @@ fn set_own_key(c: &mut LmbConfig, i: usize, v: &str) {
 /// The engine's own `LARP_PLANT_DISTANCE` and `LARP_PLANT_MODELS` (`apps/larp/src/hooks/plants.rs`).
 const PLANT_DISTANCE: &str = "3";
 const PLANT_MODELS: &str = "1.5";
+/// The engine's own `LARP_GRASS_DISTANCE`, `LARP_OBJECT_ALONE` and `LARP_CSM_REACH`.
+const GRASS_DISTANCE: &str = "1.6";
+const OBJECT_ALONE: &str = "2";
+const SHADOW_REACH: &str = "320";
 
 /// Rows stored in `[graphics.game]`, as the F10 menu keeps them: the default takes the key out.
 fn game_get(c: &LmbConfig, key: &str, default: &str) -> String {
@@ -688,6 +692,30 @@ pub(crate) const ROWS: &[Row] = &[
         kind: Kind::Choice(&[("0", "Game's own"), ("1.5", "1.5×"), ("2", "2×"), ("3", "3×"), ("full", "Full")]),
         get: |c| ov_get(c, "LARP_PLANT_MODELS", PLANT_MODELS),
         set: |c, v| ov_set(c, "LARP_PLANT_MODELS", PLANT_MODELS, v),
+    },
+    Row {
+        key: "grass_distance",
+        title: "Grass distance",
+        help: "How far away grass, small plants and leaves on the ground are there. 1.6× is the distance of a Series X. Where there is much grass, 2× costs about 3 ms a picture and 3× about 6. Restart the game.",
+        kind: Kind::Choice(&[("0", "Game's own"), ("1.6", "1.6×"), ("2", "2×"), ("3", "3×")]),
+        get: |c| ov_get(c, "LARP_GRASS_DISTANCE", GRASS_DISTANCE),
+        set: |c, v| ov_set(c, "LARP_GRASS_DISTANCE", GRASS_DISTANCE, v),
+    },
+    Row {
+        key: "object_alone",
+        title: "Small objects",
+        help: "How far away small things without a distant model are there: fountains, benches, signs. Other small things come as early as on a Series X. Goes back while card memory is short. Restart the game.",
+        kind: Kind::Choice(&[("0", "Game's own"), ("1.5", "1.5×"), ("2", "2×"), ("3", "3×")]),
+        get: |c| ov_get(c, "LARP_OBJECT_ALONE", OBJECT_ALONE),
+        set: |c, v| ov_set(c, "LARP_OBJECT_ALONE", OBJECT_ALONE, v),
+    },
+    Row {
+        key: "shadow_reach",
+        title: "Sun shadow distance",
+        help: "How far away the sun's shadows are drawn. With the game's own, shaded places in the distance are light at sunset and go dark as you come closer. Restart the game.",
+        kind: Kind::Choice(&[("0", "Game's own"), ("240", "240 m"), ("320", "320 m"), ("480", "480 m")]),
+        get: |c| ov_get(c, "LARP_CSM_REACH", SHADOW_REACH),
+        set: |c, v| ov_set(c, "LARP_CSM_REACH", SHADOW_REACH, v),
     },
     Row {
         key: "driving_detail",
@@ -1658,7 +1686,6 @@ pub(crate) const ROWS: &[Row] = &[
     game_row!("deepsurface_quality"),
     game_row!("directional_screen_space_shadow_quality"),
     game_row!("fur_display_quality"),
-    game_row!("grass_lod"),
     game_row!("hair_gpu_memory_budget"),
     game_row!("hair_simulation_quality"),
     game_row!("lod_scale"),

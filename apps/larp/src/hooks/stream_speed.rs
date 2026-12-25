@@ -25,6 +25,17 @@
 //!   rises. Beside it the place has a value of its own for each kind of object
 //!   in three sets; the one of small objects that stand alone fell from 0.80 to
 //!   0.32 in the same flight. None goes below the title's default for it.
+//! - Small objects that stand alone (fountains, benches, signs: what has no
+//!   coarse model of its own for the distance) are drawn [`Alone`] times as
+//!   far as the title has them: they are the ones that are not there at all
+//!   and then appear. With them the other kinds of things a Series S shows
+//!   later than a Series X ([`at::OBJECTS_X`]) come as early as there.
+//! - Grass, small plants and litter on the ground stand in groups with a
+//!   factor of their own ([`at::GRASS`], 0.5 on a Series S, 0.8 on a Series
+//!   X), which the function that answers how far such a group is drawn
+//!   (title+0x4EDF480) multiplies with the common one. It is [`Alone::GRASS`] times as
+//!   much here. The title's setting `grass_lod`, which every port changes, has
+//!   no reader: from 0.25 to 8 the same lawn looked the same.
 
 use std::cell::Cell;
 use std::sync::OnceLock;
@@ -73,6 +84,15 @@ mod at {
         (0xAB4_A25C, 0xA15_E0F4),
         (0xAB4_A260, 0xA15_E0FC),
     ];
+    /// The defaults a Series X has for the kinds from the eighth on, in the
+    /// same order (title+0x5EFEEE0; a Series S has 0.3 to 0.8 of the first six,
+    /// 0.4 to 0.7 of most others).
+    pub(super) const OBJECTS_X: [f32; 14] = [0.5, 0.9, 0.8, 0.8, 0.8, 0.8, 1.0, 0.8, 0.8, 0.6, 0.5, 0.5, 0.85, 1.0];
+    /// Of those the distances of objects that stand alone.
+    pub(super) const OBJECTS_ALONE: usize = 0xAB4_A214;
+    /// The title's default factor (f32) for groups of grass and small plants,
+    /// put there once and read by [`OBJECTS_STEP`] only.
+    pub(super) const GRASS: usize = 0xA15_E090;
     pub const DEMOTE: usize = 0x4FC_AB50;
     pub const DEMOTE_ENTRY: &[u8] = &[0x38, 0xD1, 0x77, 0x03, 0x89, 0xC8, 0xC3, 0x80, 0x3D, 0xBF, 0xCC, 0x90, 0x04, 0x01];
     /// The band of a drawable's nearest mesh (twelve arguments, one caller).
@@ -146,6 +166,10 @@ struct Title {
     base: usize,
     /// The least object distance factor asked for ([`Objects`]).
     objects: f32,
+    /// How many times as far grass and small plants are drawn ([`Alone`]).
+    grass: f32,
+    /// How many times as far objects that stand alone are drawn ([`Alone`]).
+    alone: f32,
     motion: usize,
     starved: usize,
     pressure: usize,
@@ -565,6 +589,54 @@ impl Objects {
     }
 }
 
+/// How many times as far as the title has it an object that stands alone is
+/// drawn (`LARP_OBJECT_ALONE`, 1 to 4; `1`, `0` or `title`: as the title has it),
+/// and the same for grass and small plants (`LARP_GRASS_DISTANCE`).
+/// While the card is past its memory budget both go back to 1, slowly.
+struct Alone;
+
+static ALONE: AtomicU32 = AtomicU32::new(0x3F80_0000);
+static GRASS: AtomicU32 = AtomicU32::new(0x3F80_0000);
+
+impl Alone {
+    const FARTHER: f32 = 2.0;
+    /// Of grass: a Series S so has the distance of a Series X. On two lawns
+    /// (RTX 3080, 1440p) twice took 2.5 and 3 ms a frame more than once, four
+    /// times 8 and 9.
+    const GRASS: f32 = 1.6;
+    const MOST: f32 = 4.0;
+
+    fn parse(value: Option<&str>, farther: f32) -> f32 {
+        match value.map(str::trim) {
+            None | Some("" | "on" | "true") => farther,
+            Some("title" | "off" | "false") => 1.0,
+            Some(v) => v.parse::<f32>().ok().filter(|v| v.is_finite()).map_or(farther, |v| v.clamp(1.0, Self::MOST)),
+        }
+    }
+
+    fn step(was: f32, asked: f32, level: u32, dt: f32) -> f32 {
+        let to = if level >= 3 { 1.0 } else { asked };
+        was + (to - was).clamp(-Objects::RATE * dt, Objects::RATE * dt)
+    }
+
+    /// What stands in the place's stead: `held` is the value [`Objects::kind`]
+    /// gives it, where exactly 1 is the title's word for its `default`.
+    fn held(held: f32, default: f32, farther: f32) -> f32 {
+        let own = if held == 1.0 { default } else { held };
+        if farther > 1.0 && own > 0.05 && own < 100.0 { own * farther } else { held }
+    }
+
+    /// How many times its `default` a Series X has for the kind at `index` of
+    /// [`at::OBJECTS_KINDS`], never less than once; in full from twice as far on.
+    fn like_series_x(index: usize, default: f32, farther: f32) -> f32 {
+        let Some(&x) = index.checked_sub(7).and_then(|i| at::OBJECTS_X.get(i)) else { return 1.0 };
+        if !(default > 0.05 && default < x) {
+            return 1.0;
+        }
+        1.0 + (x / default - 1.0) * (farther - 1.0).clamp(0.0, 1.0)
+    }
+}
+
 /// In place of the title's one call of the function that makes the object
 /// distances of the frame: the same with the held values in their place.
 extern "system" fn objects_step() {
@@ -582,16 +654,19 @@ extern "system" fn objects_step() {
     let place = read(at::OBJECTS_PLACE);
     OBJECTS_TITLE.store(place.to_bits(), Relaxed);
     let mut part = 1.0f32;
-    let kinds = at::OBJECTS_KINDS.iter().map(|&(rva, default)| {
+    let farther = f32::from_bits(ALONE.load(Relaxed));
+    let kinds = at::OBJECTS_KINDS.iter().enumerate().map(|(index, &(rva, default))| {
         let (value, default) = (read(rva), read(default));
+        let farther = if rva == at::OBJECTS_ALONE { farther } else { Alone::like_series_x(index, default, farther) };
+        let alone = |held: f32| Alone::held(held, default, farther);
         // Exactly 1 is the title's word for the default.
         if value == 1.0 {
-            return (rva, value, value);
+            return (rva, value, alone(value));
         }
         if value > 0.05 && default > 0.05 {
             part = part.min(value / default);
         }
-        (rva, value, Objects::kind(value, default, least))
+        (rva, value, alone(Objects::kind(value, default, least)))
     });
     for (own, (rva, value, held)) in own.iter_mut().zip(std::iter::once((at::OBJECTS_PLACE, place, Objects::held(place, least))).chain(kinds)) {
         if held > value {
@@ -601,7 +676,17 @@ extern "system" fn objects_step() {
         }
     }
     OBJECTS_KIND.store(part.to_bits(), Relaxed);
+    let grass = read(at::GRASS);
+    let farther = Alone::held(grass, grass, f32::from_bits(GRASS.load(Relaxed)));
+    if farther != grass {
+        // SAFETY: as above; the step is this value's only reader.
+        unsafe { at(at::GRASS).write_volatile(farther) };
+    }
     step();
+    if farther != grass {
+        // SAFETY: as above; the title's own is back before it goes on.
+        unsafe { at(at::GRASS).write_volatile(grass) };
+    }
     for (rva, value) in own.into_iter().flatten() {
         // SAFETY: as above; what the title put there is back before it goes on.
         unsafe { at(rva).write_volatile(value) };
@@ -747,6 +832,10 @@ fn frame() {
     w.kind = w.kind.min(f32::from_bits(OBJECTS_KIND.load(Relaxed)));
     let least = f32::from_bits(OBJECTS_LEAST.load(Relaxed));
     OBJECTS_LEAST.store(Objects::step(least, title.objects, level, dt).to_bits(), Relaxed);
+    let alone = f32::from_bits(ALONE.load(Relaxed));
+    ALONE.store(Alone::step(alone, title.alone, level, dt).to_bits(), Relaxed);
+    let grass = f32::from_bits(GRASS.load(Relaxed));
+    GRASS.store(Alone::step(grass, title.grass, level, dt).to_bits(), Relaxed);
     if (now - w.said).as_secs() < 30 {
         return;
     }
@@ -825,9 +914,15 @@ pub(crate) fn install(hash: &str, base: usize) {
     let hold = var("LARP_STREAM_BAND_HOLD").is_none_or(|v| v.trim() != "0");
     let objects = Objects::parse(var("LARP_OBJECT_DISTANCE_LEAST").as_deref());
     OBJECTS_LEAST.store(objects.to_bits(), Relaxed);
+    let alone = Alone::parse(var("LARP_OBJECT_ALONE").as_deref(), Alone::FARTHER);
+    ALONE.store(alone.to_bits(), Relaxed);
+    let grass = Alone::parse(var("LARP_GRASS_DISTANCE").as_deref(), Alone::GRASS);
+    GRASS.store(grass.to_bits(), Relaxed);
     let title = Title {
         base,
         objects,
+        alone,
+        grass,
         motion: base + m.motion,
         starved: base + m.starved,
         pressure: base + m.pressure,
@@ -838,7 +933,7 @@ pub(crate) fn install(hash: &str, base: usize) {
         hold,
     };
     let _ = TITLE.set(title);
-    if objects > 0.0 {
+    if objects > 0.0 || alone > 1.0 || grass > 1.0 {
         // SAFETY: the exact image, mapped at `base`, no title thread yet; the
         // call's five bytes are compared before they are changed.
         match unsafe {
@@ -867,6 +962,42 @@ mod tests {
     use super::*;
 
     const T: [f32; 3] = [100.0, 400.0, 1600.0];
+
+    #[test]
+    fn kinds_a_series_s_shows_late_come_as_on_a_series_x() {
+        // 0.3 there, 0.5 here; a place's own part stays a part.
+        assert!((Alone::held(1.0, 0.3, Alone::like_series_x(7, 0.3, 2.0)) - 0.5).abs() < 1e-6);
+        assert!((Alone::held(0.15, 0.3, Alone::like_series_x(7, 0.3, 4.0)) - 0.25).abs() < 1e-6);
+        assert!((Alone::like_series_x(9, 0.4, 1.5) - 1.5).abs() < 1e-6);
+        // As the title has it, a Series X's own, the larger kinds, none.
+        for (index, default, farther) in [(7, 0.3, 1.0), (7, 0.5, 2.0), (0, 0.5, 2.0), (6, 0.5, 2.0), (21, 0.5, 2.0), (7, 0.0, 2.0)] {
+            assert_eq!(Alone::like_series_x(index, default, farther), 1.0);
+        }
+    }
+
+    #[test]
+    fn objects_that_stand_alone_are_drawn_farther_and_come_back_slowly_when_memory_is_short() {
+        // Exactly 1 stands for the title's default.
+        assert_eq!(Alone::held(1.0, 0.8, 2.0), 1.6);
+        assert_eq!(Alone::held(0.8, 0.8, 2.0), 1.6);
+        assert_eq!(Alone::held(1.0, 1.0, 1.0), 1.0);
+        assert_eq!(Alone::held(0.0, 1.0, 2.0), 0.0);
+        // Grass: its default on a Series S, and as the title has it.
+        assert_eq!(Alone::held(0.5, 0.5, 2.0), 1.0);
+        assert_eq!(Alone::held(0.5, 0.5, 1.0), 0.5);
+        for (text, farther) in [(None, Alone::FARTHER), (Some("0"), 1.0), (Some("title"), 1.0), (Some("1.5"), 1.5), (Some("9"), Alone::MOST), (Some("x"), Alone::FARTHER)] {
+            assert_eq!(Alone::parse(text, Alone::FARTHER), farther);
+        }
+        let mut now = 2.0;
+        for _ in 0..10 {
+            now = Alone::step(now, 2.0, 3, 0.1);
+        }
+        assert!((now - 1.95).abs() < 1e-4);
+        for _ in 0..1000 {
+            now = Alone::step(now, 2.0, 3, 0.1);
+        }
+        assert!((now - 1.0).abs() < 1e-4);
+    }
 
     #[test]
     fn object_distances_never_shrink_with_the_place_and_let_go_slowly_when_memory_is_short() {

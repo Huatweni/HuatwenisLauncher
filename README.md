@@ -8,7 +8,7 @@ Huatweni's Launcher combines **LMB (larp-more-better)** and **VODKA** in one Win
 
 Close the game, open the version menu at the bottom left and choose **Check for updates**. If your update feed is disabled, run the installer over your existing folder. Back up your settings and mods first.
 
-Version 2.2.0 keeps detail for longer while driving, makes trees change less visibly up close and steadies DLSS frame generation on RTX 20 and 30 cards. The [test build 2.2.1-rc.1](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v2.2.1-rc.1) keeps trees as 3D models three times as far, brings an F10 window with tabs and keeps saves in your Windows user folder.
+Version 2.2.0 keeps detail for longer while driving, makes trees change less visibly up close and steadies DLSS frame generation on RTX 20 and 30 cards. The [test build 2.2.1-rc.2](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v2.2.1-rc.2) keeps trees as 3D models three times as far, shows grass and small objects from farther away, brings an F10 window with tabs and keeps saves in your Windows user folder.
 
 ## Install and play
 

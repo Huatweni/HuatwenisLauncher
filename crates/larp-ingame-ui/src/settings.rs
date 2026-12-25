@@ -1042,6 +1042,7 @@ pub const LAYOUT: &[(Tab, &[Section])] = &[
         ("Ray tracing", &[S(SettingId::RtQuality), S(SettingId::RtGiUltra)]),
         ("Distance and streets", &[
             X("LARP_LOD_SCALE_DEFAULT"), X("LARP_PLANT_DISTANCE"), X("LARP_PLANT_MODELS"), A("LARP_PLANT_FADE"),
+            X("LARP_GRASS_DISTANCE"), X("LARP_OBJECT_ALONE"), X("LARP_CSM_REACH"),
             X("crowd_density"), X("traffic_density"),
         ]),
         ("Textures and memory", &[

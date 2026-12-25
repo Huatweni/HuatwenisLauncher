@@ -257,6 +257,21 @@ if ($hasPlugin) {
     ""
     "$channel."
     ""
+    if ($Version -eq '2.2.1-rc.2') {
+        "## Changes since 2.2.1-rc.1"
+        ""
+        "- Grass, small plants and leaves on the ground appear from farther away. Grass distance sets how far."
+        "- Fountains and other single objects appear from farther away. A new option, Small objects, sets how far."
+        "- At sunrise and sunset, areas in the shade stay dark in the distance instead of turning dark when you come close. A new option, Sun shadow distance, sets how far."
+        "- Trees change their models less often while the space for textures is short."
+        "- DLSS frame generation together with Reflex no longer leaves strong ghosting."
+        "- If you use Low End, choose it once more in the launcher to keep the shorter, lighter distances."
+        ""
+        "[Launcher and standard engines](https://github.com/Huatweni/HuatwenisLauncher/tree/v$Version) | [Beer RR source](https://github.com/Huatweni/HuatwenisLauncher/tree/beer-rr-$Version)"
+        ""
+        "## Installation"
+        ""
+    }
     if ($Version -eq '2.2.1-rc.1') {
         "## Changes since 2.2.0"
         ""

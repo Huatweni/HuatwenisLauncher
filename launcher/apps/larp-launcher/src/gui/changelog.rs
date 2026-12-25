@@ -7,6 +7,18 @@ pub(crate) const CHANGELOG: u32 = 1070;
 /// (version, date, changes), newest first. The first entry is this build's version.
 pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
     (
+        "2.2.1-rc.2",
+        "25 Dec 2026",
+        &[
+            "Grass, small plants and leaves on the ground appear from farther away. Grass distance sets how far.",
+            "Fountains and other single objects appear from farther away. A new option, Small objects, sets how far.",
+            "At sunrise and sunset, areas in the shade stay dark in the distance instead of turning dark when you come close. A new option, Sun shadow distance, sets how far.",
+            "Trees change their models less often while the space for textures is short.",
+            "DLSS frame generation together with Reflex no longer leaves strong ghosting.",
+            "If you use Low End, choose it once more in the launcher to keep the shorter, lighter distances.",
+        ],
+    ),
+    (
         "2.2.1-rc.1",
         "25 Dec 2026",
         &[
