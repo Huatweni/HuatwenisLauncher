@@ -60,7 +60,20 @@ foreach ($name in $xessHashes.Keys) {
     if ($hash -ne $xessHashes[$name]) { throw "Intel XeSS SDK 3.0.2 hash mismatch for $name" }
     $runtimeFiles += $name
 }
-# Both sounds are embedded. Never package personal overrides.
+# The two songs the launcher copies to sfx when they are missing there (gui/music.rs). They are not in
+# git. Exactly these files: personal songs are never packaged.
+$musicHashes = [ordered]@{
+    'bin/music/bootup.mp3' = '946BFE399ED3EE1397811F28372DCE9E851C528A4E52396C6A83958F9CA51F76'
+    'bin/music/loadingscreen.mp3' = '464CF56988D37ABB56C21A7A4C854E8146B6A5A94D2F718032B61D2DFE95D3B6'
+}
+foreach ($name in $musicHashes.Keys) {
+    $hash = (Get-FileHash -LiteralPath (Join-Path $root $name) -Algorithm SHA256).Hash
+    if ($hash -ne $musicHashes[$name]) { throw "Song hash mismatch for $name" }
+    $entries += $name
+}
+foreach ($name in ($entries + $runtimeFiles)) {
+    if ($name -match '\.(mp3|wav|ogg|flac|m4a)$' -and !$musicHashes.Contains($name)) { throw "Unexpected audio file: $name" }
+}
 # Hard exclusions: never ship user data, game files, logs, settings or private config.
 $forbidden = '(^|/)(data|game|logs|sfx|personal-presets|settings-backup|saves|screenshots|bug_pictures|research|keybinds)/|\.log$|\.lock$|(^|/)lmb\.toml$|\.(pak|rpf|xvd|xcrd)$|HANDOFF'
 foreach ($name in $runtimeFiles) {
@@ -242,23 +255,18 @@ if ($hasPlugin) {
     ""
     "$channel."
     ""
-    if ($Version -eq '2.1.9-rc.4') {
-        "## Changes since rc.3"
+    if ($Version -eq '2.1.9-rc.5') {
+        "## Changes since rc.4"
         ""
-        "- **Done** Trees and larger plants change from their distant picture to the 3D model softly over 25 metres instead of 5. **Goal** No sudden switch of trees while you drive past them."
-        "- **Done** Street lamps in the distance light the ground and the mist again in the standard engines. **Goal** The road no longer goes dark under lamps that are far away."
-        "- **Done** On NVIDIA cards a faster program draws the sun shadows with the same picture. It saves about half a millisecond per frame on an RTX 3080 at 1440p. **Goal** A little more headroom for smooth frames."
-        "- **Done** The game's list of visible objects can no longer overflow in very crowded views. **Goal** Fewer crashes in busy places."
-        "- **Done** Large ray-traced reflection passes run in parts. **Goal** No missing tiles in reflections at 1440p and above."
-        "- **Done** The launcher's own frame generation waits until the picture it uses is finished. **Goal** No generated pictures from half-drawn frames."
-        "- **Done** Table copies are told apart by what they show, and memory requests wait for Windows to make room. **Goal** Fewer wrong textures and fewer failed starts when memory is short."
-        "- **Done** VODKA has been discontinued. The credits now open with a tribute to everyone who worked on it. **Goal** Say thank you to the people this launcher builds on."
+        "- The startup sound and the loading song come with the download and play by themselves, at 15% volume. The song is Inner Light by Elderbrook and Bob Moses."
+        "- Your own bootup.mp3 and loadingscreen.mp3 in the sfx folder stay as they are."
+        "- Both engines are unchanged. Updating from rc.4 requires no shader rebuild."
         ""
-        "The first start after this update prepares shaders again, so it takes longer once."
+        "The recordings belong to their owners and are not covered by the GPL. See CREDITS.md."
         ""
         "Enable Test builds to get this update in the launcher."
         ""
-        "[Launcher and standard engines](https://github.com/Huatweni/HuatwenisLauncher/tree/v$Version) | [Beer RR source](https://github.com/Huatweni/HuatwenisLauncher/tree/beer-rr-$Version)"
+        "[Launcher and standard engines](https://github.com/Huatweni/HuatwenisLauncher/tree/v$Version) | [Beer RR source](https://github.com/Huatweni/HuatwenisLauncher/tree/beer-rr-2.1.9-rc.4)"
         ""
         "## Installation"
         ""

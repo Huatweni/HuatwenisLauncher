@@ -1754,6 +1754,45 @@ fn test_releases_are_hidden_until_test_builds_is_on() -> Result<()> {
     Ok(())
 }
 
+/// A real start puts the shipped songs in place before the opening titles, and keeps the player's.
+#[test]
+fn starting_the_launcher_supplies_the_songs() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    fs::create_dir_all(d.path().join("bin/music"))?;
+    fs::create_dir_all(d.path().join("sfx"))?;
+    fs::write(d.path().join("bin/music/bootup.mp3"), "shipped")?;
+    fs::write(d.path().join("bin/music/loadingscreen.mp3"), "shipped")?;
+    fs::write(d.path().join("sfx/loadingscreen.mp3"), "mine")?;
+    let _app = AppState::open(d.path(), d.path().join("art"), false)?;
+    assert_eq!(fs::read_to_string(d.path().join("sfx/bootup.mp3"))?, "shipped");
+    assert_eq!(fs::read_to_string(d.path().join("sfx/loadingscreen.mp3"))?, "mine");
+    Ok(())
+}
+
+/// Every version can be scrolled to and drawn, however long the list gets.
+#[test]
+fn the_whole_changelog_can_be_drawn() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.save_now("Test builds", |c| {
+        c.ui.test_builds = true;
+        Ok(())
+    })?;
+    a.goto(Page::Changelog);
+    frame(&mut a)?;
+    let max = a.scroll_max;
+    assert!(max > 0.);
+    let mut at = 0.;
+    while at < max {
+        a.scroll = at;
+        frame(&mut a)?;
+        assert!(a.packet.quads().len() > 100, "nothing drawn at {at}");
+        at += 600.;
+    }
+    a.scroll = max;
+    frame(&mut a)
+}
+
 #[test]
 fn sound_pickers_copy_separate_tracks_and_preserve_existing_on_error() -> Result<()> {
     let dir = tempfile::tempdir()?;

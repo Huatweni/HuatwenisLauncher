@@ -49,6 +49,12 @@ On 22 December 2026 we adapted #537, #239 and the Streamline token cache from #3
 
 Thanks to [VODKA](https://git.gtahub.st/skuza/vodka) and its contributors (GPL-3.0-or-later). Version 2.1.7 adapts from v0.9.1 (`b97d1a94`) and v0.9.2 (`330ec304`): realtime texture requests in submission order by @nvdw1 (#3791), the shared frame deadline and wait for buffer copies, the low memory fallback by @twinsticks (#19) and the reuse of decompression buffers by eyyun (LarpCity #1544).
 
+## Music
+
+The startup sound and the loading song are taken from **Inner Light** by **Elderbrook and Bob Moses**. The startup sound is a three second cut from the instrumental version. Thank you for the music.
+
+The two files, `bin/music/bootup.mp3` and `bin/music/loadingscreen.mp3`, are only in the downloads and not in this source code. The recordings and the song belong to their owners. They are not covered by the GPL, and nobody receives a licence to them through this project.
+
 ## Huatweni's Menu
 
 Huatweni's Menu ships with the launcher. It is a renamed and themed build of Kerosene 0.13.0 by ACDevkit and the Kerosene contributors (MIT). It is loaded with ViceHook by Ethan Aldrich. Its Body Shape feature builds on work by KLVS and Z-ROX. License and third-party notices are included with the download.

@@ -41,6 +41,7 @@ mod presets;
 mod system;
 mod bench;
 mod mods;
+mod music;
 pub mod smoke;
 #[cfg(test)]
 mod tests;
@@ -620,6 +621,9 @@ impl AppState {
         };
         s.load_user_themes();
         s.load_config();
+        if !smoke {
+            music::supply(&s.root);
+        }
         if !smoke && !s.cfg.ui.skip_splash {
             s.splash = Some(splash::Splash::default());
         }

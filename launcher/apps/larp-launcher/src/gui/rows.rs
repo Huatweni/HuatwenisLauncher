@@ -940,7 +940,7 @@ pub(crate) const ROWS: &[Row] = &[
     Row {
         key: "intro_sound",
         title: "Startup sound",
-        help: "Plays the built-in sound with the opening titles. To replace it, put your own bootup.mp3 in the sfx folder next to the launcher.",
+        help: "Plays bootup.mp3 from the sfx folder with the opening titles. Put your own file there to replace it. Updates keep it.",
         section: Section::Audio,
         kind: Kind::Toggle,
         get: |c| flag(c.ui.intro_sound),
@@ -949,7 +949,7 @@ pub(crate) const ROWS: &[Row] = &[
     Row {
         key: "loading_song",
         title: "Loading screen song",
-        help: "Plays built-in music while loading. Put loadingscreen.mp3 in the sfx folder to use your own song.",
+        help: "Plays loadingscreen.mp3 from the sfx folder while loading. Put your own song there to replace it. Updates keep it.",
         section: Section::Audio,
         kind: Kind::Toggle,
         get: |c| if ov_get(c, "LARP_LOADING_SONG", "1") == "0" { "off".into() } else { "on".into() },

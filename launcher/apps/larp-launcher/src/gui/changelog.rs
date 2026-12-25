@@ -7,6 +7,15 @@ pub(crate) const CHANGELOG: u32 = 1070;
 /// (version, date, changes), newest first. The first entry is this build's version.
 pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
     (
+        "2.1.9-rc.5",
+        "25 Dec 2026",
+        &[
+            "The startup sound and the loading song now come with the download and play by themselves. The song is Inner Light by Elderbrook and Bob Moses.",
+            "Your own MP3 files in the sfx folder stay as they are.",
+            "Both engines are unchanged. Updating from 2.1.9-rc.4 requires no shader rebuild.",
+        ],
+    ),
+    (
         "2.1.9-rc.4",
         "25 Dec 2026",
         &[
@@ -484,6 +493,10 @@ impl AppState {
             let top = first - self.scroll + row_h[..i / 2].iter().map(|h| h + gap).sum::<f32>();
             let latest = i == 0;
             let r = Rect::new(cx, top, w, row_h[i / 2]);
+            // The whole list has more letters than one frame can hold: draw what can be seen.
+            if r.bottom() < first - 4. || top > bottom {
+                continue;
+            }
             p.rect(r, PANEL.alpha(0.92), 16.);
             p.border(r, if latest { CYAN.alpha(0.7) } else { LINE }, if latest { 1.5 } else { 1. }, 16., None);
             if latest {
