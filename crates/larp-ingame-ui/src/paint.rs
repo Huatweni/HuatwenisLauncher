@@ -25,7 +25,7 @@ pub const HUD_MARGIN: f32 = 28.0;
 pub const HUD_COMPACT_H: f32 = 48.0;
 pub const HUD_EXPANDED_W: f32 = 340.0;
 /// The detailed HUD at its tallest (every VRAM line); fewer lines make it shorter.
-pub const HUD_EXPANDED_H: f32 = 304.0 + 16.0 * VRAM_PARTS as f32;
+pub const HUD_EXPANDED_H: f32 = 324.0 + 16.0 * VRAM_PARTS as f32;
 pub const SPARK_MS_RANGE: f32 = 25.0;
 pub const VRAM_AMBER: f32 = 0.85;
 pub const VRAM_CORAL: f32 = 0.93;
@@ -1178,7 +1178,7 @@ const HUD_BIG: TypeToken = TypeToken { size: 20.0, line: 24.0, semibold: true };
 
 /// The detailed HUD's height for the VRAM lines it lists.
 fn expanded_height(st: &PerfStatus) -> f32 {
-    304.0 + 16.0 * st.vram_parts_n.min(VRAM_PARTS) as f32
+    324.0 + 16.0 * st.vram_parts_n.min(VRAM_PARTS) as f32
 }
 
 fn version_text(st: &PerfStatus) -> Line<24> {
@@ -1294,7 +1294,7 @@ fn hud(p: &mut Painter, v: &View) {
     let expanded_alpha = ((morph - 0.35) / 0.65).clamp(0.0, 1.0) * vis;
     if expanded_alpha > VISIBLE {
         p.set_opacity(expanded_alpha);
-        expanded_hud(p, v, Rect::new(r.x, r.y, HUD_EXPANDED_W, expanded_height(&v.status)), &c);
+        expanded_hud(p, v, Rect::new(r.x, r.y, HUD_EXPANDED_W, expanded_height(&v.status)));
     }
     p.pop_clip();
     p.set_opacity(1.0);
@@ -1316,7 +1316,15 @@ fn meter(p: &mut Painter, x: f32, y: f32, w: f32, label: &str, pct: Option<f32>)
     }
 }
 
-fn expanded_hud(p: &mut Painter, v: &View, r: Rect, c: &Chips) {
+fn resolutions(st: &PerfStatus) -> Line<64> {
+    let [w, h] = st.output;
+    match st.render {
+        Some([rw, rh]) => Line::format(format_args!("Render {rw}x{rh}  ->  Output {w}x{h}")),
+        None => Line::format(format_args!("Render --  ->  Output {w}x{h}")),
+    }
+}
+
+fn expanded_hud(p: &mut Painter, v: &View, r: Rect) {
     let x = r.x + 16.0;
     let inner = r.w - 32.0;
     let right = x + inner;
@@ -1350,7 +1358,15 @@ fn expanded_hud(p: &mut Painter, v: &View, r: Rect, c: &Chips) {
         let note: Line<40> = Line::format(format_args!("Native · {:.1} ms", s.frame_ms));
         big(p, x, fps.as_str(), "FPS", note.as_str(), true);
     }
-    draw_chips(p, c, x, r.y + 97.0);
+    let detail = chips(&PerfStatus { upscaler: st.live_upscaler, ..*st });
+    draw_chips(p, &detail, x, r.y + 97.0);
+    let line = resolutions(st);
+    let y = r.y + 133.0;
+    let used = p.text(line.as_str(), x, y, HUD_SMALL, vd::TEXT_PRIMARY, true);
+    if !st.quality.is_empty() && used + 6.0 + p.measure(st.quality, HUD_SMALL, false) <= inner {
+        p.text_right(st.quality, right, y, HUD_SMALL, vd::TEXT_SECONDARY, false);
+    }
+    let r = Rect::new(r.x, r.y + 20.0, r.w, r.h - 20.0);
 
     sparkline(p, v, Rect::new(x, r.y + 123.0, inner, 44.0));
 
@@ -2383,6 +2399,14 @@ mod tests {
             assert_eq!(counter_rect(1920.0, 0.0, w, 32.0, true).right(), 1920.0 - HUD_MARGIN);
             assert_eq!(counter_rect(1920.0, 0.0, w, 32.0, false).x, HUD_MARGIN);
         }
+    }
+
+    #[test]
+    fn detailed_resolution_waits_for_a_render_sample() {
+        let mut st = PerfStatus { output: [2560, 1440], ..PerfStatus::default() };
+        assert_eq!(resolutions(&st).as_str(), "Render --  ->  Output 2560x1440");
+        st.render = Some([1488, 832]);
+        assert_eq!(resolutions(&st).as_str(), "Render 1488x832  ->  Output 2560x1440");
     }
 
     #[test]

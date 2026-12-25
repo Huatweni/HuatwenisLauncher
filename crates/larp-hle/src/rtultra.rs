@@ -415,8 +415,22 @@ unsafe fn write_q3_row(base: usize, reset_clamp: bool) {
     }
 }
 
-unsafe extern "C" fn on_sr_reset(_regs: *mut larp_loader::callhook::Regs) {
+/// Whether another hook of ours stands at the reset's entry and calls [`before_reset`].
+static RESET_CALLED: AtomicBool = AtomicBool::new(false);
+
+/// Leaves the reset's entry to a hook of ours that calls [`before_reset`] each time: an entry takes
+/// one hook. Call before [`install`].
+pub fn leave_reset_hook() {
+    RESET_CALLED.store(true, Relaxed);
+}
+
+/// What the title's reflection setup (`SR_RESET`) needs done before it runs.
+pub fn before_reset() {
     let base = BASE.load(Relaxed);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: the title's globals in its mapped image, as [`install`] was given it.
     unsafe {
         guard_q3(base);
         if Q3_READY.load(Relaxed) {
@@ -424,6 +438,10 @@ unsafe extern "C" fn on_sr_reset(_regs: *mut larp_loader::callhook::Regs) {
         }
         sync_upscale(base);
     }
+}
+
+unsafe extern "C" fn on_sr_reset(_regs: *mut larp_loader::callhook::Regs) {
+    before_reset();
 }
 
 unsafe extern "C" fn on_sr_destroy(_regs: *mut larp_loader::callhook::Regs) {
@@ -457,7 +475,11 @@ pub fn install(base: usize) {
     if upscale != 1 {
         tracing::warn!(upscale, "RT Ultra: SR_UPSCALE is not retail 1; leaving upscale switch alone");
     }
-    let reset = unsafe { larp_loader::callhook::hook_entry(base + SR_RESET, &SR_RESET_ENTRY, on_sr_reset) };
+    let reset = if RESET_CALLED.load(Relaxed) {
+        Ok(())
+    } else {
+        unsafe { larp_loader::callhook::hook_entry(base + SR_RESET, &SR_RESET_ENTRY, on_sr_reset) }
+    };
     let destroy = unsafe { larp_loader::callhook::hook_entry(base + SR_DESTROY, &SR_DESTROY_ENTRY, on_sr_destroy) };
     if let Err(e) = &reset {
         tracing::warn!("RT Ultra: SR_RESET hook not placed ({e}); guards apply per-frame only");

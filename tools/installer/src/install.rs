@@ -29,7 +29,7 @@ const BUSY_CHECK: &[&str] = &[
 fn is_user_path(rel: &str) -> bool {
     let rel = rel.replace('\\', "/");
     let first = rel.split('/').next().unwrap_or("").to_ascii_lowercase();
-    matches!(first.as_str(), "data" | "lmb.toml" | "settings-backup" | "logs" | "cache" | "keybinds" | "screenshots" | "game-dir.txt")
+    matches!(first.as_str(), "sfx" | "data" | "lmb.toml" | "settings-backup" | "logs" | "cache" | "keybinds" | "screenshots" | "game-dir.txt")
 }
 
 /// Shipped files that hold user choices: written only when missing.
@@ -582,6 +582,7 @@ mod tests {
     #[test]
     fn user_paths() {
         assert!(is_user_path("lmb.toml"));
+        assert!(is_user_path("SFX/bootup.mp3"));
         assert!(is_user_path("data/saves/x"));
         assert!(is_user_path("settings-backup\\a"));
         assert!(!is_user_path("bin/larp.exe"));

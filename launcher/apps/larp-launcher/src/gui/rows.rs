@@ -1,4 +1,4 @@
-use larp_settings::lmb_config::LmbConfig;
+use larp_settings::lmb_config::{LmbConfig, TomlValue};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Section {
@@ -16,7 +16,7 @@ pub(crate) enum Section {
 impl Section {
     pub(crate) fn title(self) -> &'static str {
         match self {
-            Section::Core => "Core",
+            Section::Core => "Upscaling & frame generation",
             Section::Visuals => "Visuals & Add-ons",
             Section::Advanced => "Advanced & Experimental",
             Section::Display => "Display",
@@ -139,7 +139,7 @@ fn ov_set(c: &mut LmbConfig, key: &str, default: &str, v: &str) {
     }
 }
 
-/// Volume of the startup sound and the loading screen song in percent. The engine reads the
+/// Volume of the bootup sound and the loading screen music in percent. The engine reads the
 /// same override for the song.
 pub(crate) fn music_volume(c: &LmbConfig) -> u8 {
     ov_get(c, "LARP_LOADING_SONG_VOLUME", larp_launcher::frontier::MUSIC_VOLUME).parse().unwrap_or(15).min(100)
@@ -156,6 +156,71 @@ const SENSITIVITY: &[(&str, &str)] = &[
 
 const AUTO_ON_OFF: &[(&str, &str)] = &[("auto", "Auto"), ("on", "On"), ("off", "Off")];
 
+// Share F10 labels and exact choice strings without linking the engine into the launcher.
+#[allow(dead_code)]
+#[path = "../../../../../crates/larp-game/src/settings.rs"]
+mod engine;
+
+const fn definition(key: &str) -> &'static engine::Setting {
+    let mut i = 0;
+    while i < engine::SETTINGS.len() {
+        let def = &engine::SETTINGS[i];
+        if def.key.len() == key.len() {
+            let mut j = 0;
+            while j < key.len() && def.key.as_bytes()[j] == key.as_bytes()[j] {
+                j += 1;
+            }
+            if j == key.len() {
+                return def;
+            }
+        }
+        i += 1;
+    }
+    panic!("Unknown F10 key")
+}
+
+macro_rules! game_row {
+    ($section:ident, $key:literal) => {{
+        const DEF: &engine::Setting = definition($key);
+        const VALUES: [(&str, &str); DEF.choices.len() + 1] = {
+            let mut values = [("default", "Default"); DEF.choices.len() + 1];
+            let mut i = 0;
+            while i < DEF.choices.len() {
+                let text = DEF.choices[i].text;
+                values[i + 1] = (text, text);
+                i += 1;
+            }
+            values
+        };
+        Row {
+            key: $key,
+            title: DEF.label,
+            help: DEF.about,
+            section: Section::$section,
+            kind: Kind::Choice(&VALUES),
+            get: |c| c.graphics.game.get($key).cloned().unwrap_or_else(|| "default".into()),
+            set: |c, v| {
+                if v == "default" {
+                    c.graphics.game.remove($key);
+                } else {
+                    c.graphics.game.insert($key.into(), v.into());
+                }
+            },
+        }
+    }};
+}
+
+fn ui_value(c: &LmbConfig, key: &str, fallback: &str) -> String {
+    match c.extra_keys.get("ui").and_then(|m| m.get(key)) {
+        Some(TomlValue::Str(v)) => v.clone(),
+        _ => fallback.into(),
+    }
+}
+
+fn set_ui_value(c: &mut LmbConfig, key: &str, value: &str) {
+    c.extra_keys.entry("ui".into()).or_default().insert(key.into(), TomlValue::Str(value.into()));
+}
+
 pub(crate) const ROWS: &[Row] = &[
     Row {
         key: "upscaler",
@@ -164,10 +229,10 @@ pub(crate) const ROWS: &[Row] = &[
         section: Section::Core,
         kind: Kind::Choice(&[
             ("off", "Off"),
-            ("dlss", "DLSS"),
+            ("dlss", "NVIDIA DLSS"),
             ("dlss-rr", "DLSS RR"),
-            ("fsr", "FSR"),
-            ("xess", "XeSS"),
+            ("fsr", "AMD FSR"),
+            ("xess", "Intel XeSS"),
             ("dittosr", "DittoSR"),
         ]),
         get: |c| c.graphics.upscaler.clone(),
@@ -190,6 +255,66 @@ pub(crate) const ROWS: &[Row] = &[
         set: |c, v| c.graphics.upscaler_mode = v.into(),
     },
     Row {
+        key: "frame_generator",
+        title: "Frame generator",
+        help: "Choose NVIDIA DLSS, AMD FSR or Intel XeSS, then select a multiplier below.",
+        section: Section::Core,
+        kind: Kind::Choice(&[
+            ("off", "Off"),
+            ("dlss", "NVIDIA DLSS"),
+            ("skodar", "Skodar"),
+            ("mvfg", "MVFG"),
+            ("ditto", "Ditto"),
+            ("xess", "Intel XeSS"),
+            ("fsr", "AMD FSR"),
+        ]),
+        get: |c| c.graphics.frame_generator.clone(),
+        set: |c, v| c.graphics.frame_generator = v.into(),
+    },
+    Row {
+        key: "frame_generation",
+        title: "Frame generation multiplier",
+        help: "Adds extra frames for smoother motion. Higher multipliers can add input delay.",
+        section: Section::Core,
+        kind: Kind::Choice(&[
+            ("off", "Off"),
+            ("2x", "2×"),
+            ("3x", "3×"),
+            ("4x", "4×"),
+            ("5x", "5×"),
+            ("6x", "6×"),
+        ]),
+        get: |c| c.graphics.frame_generation.clone(),
+        set: |c, v| c.graphics.frame_generation = v.into(),
+    },
+    Row {
+        key: "streamline",
+        title: "NVIDIA DLSS backend",
+        help: "Choose Streamline or NGX for DLSS frame generation on the next launch. Skodar can override this choice.",
+        section: Section::Core,
+        kind: Kind::Choice(&[("off", "NVIDIA NGX"), ("on", "NVIDIA Streamline")]),
+        get: |c| c.graphics.streamline.clone(),
+        set: |c, v| c.graphics.streamline = v.into(),
+    },
+    Row {
+        key: "xess_fg",
+        title: "XeSS frame generation",
+        help: "Auto turns it on when the frame generator is XeSS. 3× and 4× need Intel Arc.",
+        section: Section::Core,
+        kind: Kind::Choice(AUTO_ON_OFF),
+        get: |c| c.graphics.xess_fg.clone(),
+        set: |c, v| c.graphics.xess_fg = v.into(),
+    },
+    Row {
+        key: "mfg_unlocker",
+        title: "MFG Unlocker",
+        help: "Lets RTX 20, 30 and 40 cards use 3× and higher. Auto keeps it off with Skodar and Frame Warp.",
+        section: Section::Core,
+        kind: Kind::Choice(AUTO_ON_OFF),
+        get: |c| c.graphics.mfg_unlocker.clone(),
+        set: |c, v| c.graphics.mfg_unlocker = v.into(),
+    },
+    Row {
         key: "rr_raw",
         title: "Beer RR (crisp reflections)",
         help: "Experimental. Sharper reflections from a separate engine. Turns on DLSS RR and Crisp ray tracing. The first start compiles its own shaders.",
@@ -207,41 +332,12 @@ pub(crate) const ROWS: &[Row] = &[
             ("perf", "Performance"),
             ("balanced", "Balanced"),
             ("quality", "Quality"),
+            ("native", "Native"),
+            ("ultra-perf", "Ultra Performance"),
             ("default", "Default"),
         ]),
         get: |c| c.graphics.rr_mode.clone(),
         set: |c, v| c.graphics.rr_mode = v.into(),
-    },
-    Row {
-        key: "frame_generator",
-        title: "Frame gen technology",
-        help: "Chooses which technology draws extra frames. Switching to or from Skodar applies on the next start.",
-        section: Section::Advanced,
-        kind: Kind::Choice(&[
-            ("off", "Off"),
-            ("dlss", "DLSS"),
-            ("skodar", "Skodar"),
-            ("xess", "XeSS"),
-            ("fsr", "FSR"),
-        ]),
-        get: |c| c.graphics.frame_generator.clone(),
-        set: |c, v| c.graphics.frame_generator = v.into(),
-    },
-    Row {
-        key: "frame_generation",
-        title: "Frame generation",
-        help: "Adds extra frames for smoother motion. Higher multipliers can add input delay.",
-        section: Section::Core,
-        kind: Kind::Choice(&[
-            ("off", "Off"),
-            ("2x", "2×"),
-            ("3x", "3×"),
-            ("4x", "4×"),
-            ("5x", "5×"),
-            ("6x", "6×"),
-        ]),
-        get: |c| c.graphics.frame_generation.clone(),
-        set: |c, v| c.graphics.frame_generation = v.into(),
     },
     Row {
         key: "reflex",
@@ -352,6 +448,24 @@ pub(crate) const ROWS: &[Row] = &[
         set: |c, v| c.graphics.view_distance = v.into(),
     },
     Row {
+        key: "driving_detail",
+        title: "Detail while driving",
+        help: "Request detail ahead of the car. Above 100 km/h, small objects can still gain detail and larger ones can reach full detail. Restart the game.",
+        section: Section::Visuals,
+        kind: Kind::Toggle,
+        get: |c| if ov_get(c, "LARP_DRIVING_DETAIL", "1") == "0" { "off".into() } else { "on".into() },
+        set: |c, v| ov_set(c, "LARP_DRIVING_DETAIL", "1", if v == "on" { "1" } else { "0" }),
+    },
+    Row {
+        key: "mip_fade",
+        title: "Fade in detail",
+        help: "Blend in finer textures over 0.30 to 0.45 seconds when first requested. Coarser levels switch immediately. Restart the game.",
+        section: Section::Visuals,
+        kind: Kind::Toggle,
+        get: |c| if ov_get(c, "LARP_MIP_FADE", "1") == "0" { "off".into() } else { "on".into() },
+        set: |c, v| ov_set(c, "LARP_MIP_FADE", "1", if v == "on" { "1" } else { "0" }),
+    },
+    Row {
         key: "crowd_density",
         title: "Crowd density",
         help: "How many people walk the streets. Fewer people cost less CPU and GPU time. Also live in F10.",
@@ -420,7 +534,7 @@ pub(crate) const ROWS: &[Row] = &[
         title: "DLSS model preset",
         help: "Auto uses K. On RTX 40/50, Performance uses M and Ultra Performance uses L.",
         section: Section::Advanced,
-        kind: Kind::Choice(&[("default", "Auto"), ("k", "K"), ("m", "M"), ("l", "L")]),
+        kind: Kind::Choice(&[("default", "Auto"), ("k", "K"), ("m", "M"), ("l", "L"), ("j", "J")]),
         get: |c| match c.graphics.dlss_preset.as_str() {
             "" | "auto" | "0" => "default".into(),
             preset => preset.into(),
@@ -455,38 +569,11 @@ pub(crate) const ROWS: &[Row] = &[
     Row {
         key: "frame_warp",
         title: "Reflex 2 Frame Warp (Exp.)",
-        help: "Experimental. Warps the view with late input. Normally needs frame generation off.",
+        help: "Adjusts the view using the latest input. On RTX 20 and 30 cards, DLSS frame generation through Streamline turns Frame Warp off by default.",
         section: Section::Advanced,
         kind: Kind::Choice(&[("off", "Off"), ("on", "On")]),
         get: |c| c.graphics.frame_warp.clone(),
         set: |c, v| c.graphics.frame_warp = v.into(),
-    },
-    Row {
-        key: "streamline",
-        title: "Frame gen backend",
-        help: "How DLSS frame generation runs, from the next start: NVIDIA Streamline, or NVIDIA's NGX directly. Skodar and Frame Warp take priority over both.",
-        section: Section::Advanced,
-        kind: Kind::Choice(&[("off", "NVIDIA NGX"), ("on", "NVIDIA Streamline")]),
-        get: |c| c.graphics.streamline.clone(),
-        set: |c, v| c.graphics.streamline = v.into(),
-    },
-    Row {
-        key: "mfg_unlocker",
-        title: "MFG Unlocker",
-        help: "Lets RTX 20, 30 and 40 cards use 3× and higher. Auto keeps it off with Skodar and Frame Warp.",
-        section: Section::Advanced,
-        kind: Kind::Choice(AUTO_ON_OFF),
-        get: |c| c.graphics.mfg_unlocker.clone(),
-        set: |c, v| c.graphics.mfg_unlocker = v.into(),
-    },
-    Row {
-        key: "xess_fg",
-        title: "XeSS frame generation",
-        help: "Auto turns it on when the frame generator is XeSS. 3× and 4× need Intel Arc.",
-        section: Section::Advanced,
-        kind: Kind::Choice(AUTO_ON_OFF),
-        get: |c| c.graphics.xess_fg.clone(),
-        set: |c, v| c.graphics.xess_fg = v.into(),
     },
     Row {
         key: "low_memory",
@@ -513,6 +600,8 @@ pub(crate) const ROWS: &[Row] = &[
         section: Section::Advanced,
         kind: Kind::Choice(&[
             ("off", "Off"),
+            ("50", "50%"), ("55", "55%"), ("60", "60%"),
+            ("65", "65%"), ("70", "70%"), ("75", "75%"),
             ("80", "80%"),
             ("85", "85%"),
             ("90", "90%"),
@@ -533,9 +622,9 @@ pub(crate) const ROWS: &[Row] = &[
     Row {
         key: "ui_half",
         title: "HUD / UI resolution",
-        help: "Half uses less video memory but can make text and menus softer.",
+        help: "Use the default interface resolution or force full resolution.",
         section: Section::Advanced,
-        kind: Kind::Choice(&[("default", "Default"), ("half", "Half"), ("off", "Full")]),
+        kind: Kind::Choice(&[("default", "Default"), ("off", "Full")]),
         get: |c| c.graphics.ui_half.clone(),
         set: |c, v| c.graphics.ui_half = v.into(),
     },
@@ -652,7 +741,7 @@ pub(crate) const ROWS: &[Row] = &[
         title: "HDR tone mapping",
         help: "RenoDRT keeps highlight color; Game uses the original curve.",
         section: Section::Hdr,
-        kind: Kind::Choice(&[("renodrt", "RenoDRT"), ("game", "Game")]),
+        kind: Kind::Choice(&[("renodrt", "RenoDRT"), ("game", "Game"), ("off", "Off"), ("aces", "ACES"), ("dice", "DICE"), ("reinhard", "Reinhard"), ("renodx", "RenoDX"), ("psychov", "PsychoV")]),
         get: |c| c.display.hdr_tonemap.clone(),
         set: |c, v| c.display.hdr_tonemap = v.into(),
     },
@@ -662,9 +751,9 @@ pub(crate) const ROWS: &[Row] = &[
         help: "Set to your screen's peak brightness.",
         section: Section::Hdr,
         kind: Kind::Slider {
-            min: 400,
-            max: 4000,
-            step: 100,
+            min: 0,
+            max: 10000,
+            step: 25,
             unit: " nits",
         },
         get: |c| c.display.hdr_peak_nits.to_string(),
@@ -677,8 +766,8 @@ pub(crate) const ROWS: &[Row] = &[
         section: Section::Hdr,
         kind: Kind::Slider {
             min: 80,
-            max: 600,
-            step: 10,
+            max: 500,
+            step: 1,
             unit: " nits",
         },
         get: |c| c.display.hdr_paper_white.to_string(),
@@ -849,6 +938,33 @@ pub(crate) const ROWS: &[Row] = &[
         set: |c, v| c.controls.ds_trigger_rumble = on(v),
     },
     Row {
+        key: "intro_sound",
+        title: "Bootup sound",
+        help: "What plays with the opening titles. Music is bootup.mp3 from the sfx folder, which you can replace. SFX is the original sound of the title animation.",
+        section: Section::Audio,
+        kind: Kind::Choice(&[("music", "Music"), ("sfx", "SFX"), ("off", "Off")]),
+        get: |c| c.ui.intro_sound.clone(),
+        set: |c, v| c.ui.intro_sound = v.into(),
+    },
+    Row {
+        key: "loading_song",
+        title: "Loading screen music",
+        help: "Plays loadingscreen.mp3 from the sfx folder while loading. You can replace that file. When off, you hear the game's own loading sound.",
+        section: Section::Audio,
+        kind: Kind::Toggle,
+        get: |c| if ov_get(c, "LARP_LOADING_SONG", "1") == "0" { "off".into() } else { "on".into() },
+        set: |c, v| ov_set(c, "LARP_LOADING_SONG", "1", if v == "on" { "1" } else { "0" }),
+    },
+    Row {
+        key: "music_volume",
+        title: "Bootup and loading volume",
+        help: "How loud the bootup sound and the loading screen music are.",
+        section: Section::Audio,
+        kind: Kind::Slider { min: 5, max: 100, step: 5, unit: "%" },
+        get: |c| music_volume(c).to_string(),
+        set: |c, v| ov_set(c, "LARP_LOADING_SONG_VOLUME", larp_launcher::frontier::MUSIC_VOLUME, v),
+    },
+    Row {
         key: "game_volume",
         title: "Game volume",
         help: "The whole game's sound, before Windows' own volume. Above 100% makes a quiet game louder; very loud scenes are kept from clipping into noise.",
@@ -993,33 +1109,6 @@ pub(crate) const ROWS: &[Row] = &[
         set: |c, v| c.ui.skip_splash = on(v),
     },
     Row {
-        key: "intro_sound",
-        title: "Startup sound",
-        help: "Plays the built-in sound with the opening titles. To replace it, put your own bootup.mp3 in the sfx folder next to the launcher.",
-        section: Section::Overlay,
-        kind: Kind::Toggle,
-        get: |c| flag(c.ui.intro_sound),
-        set: |c, v| c.ui.intro_sound = on(v),
-    },
-    Row {
-        key: "loading_song",
-        title: "Loading screen song",
-        help: "Plays sfx\\loadingscreen.mp3 while shaders compile and the game loads. The game's own sound is muted until then.",
-        section: Section::Overlay,
-        kind: Kind::Toggle,
-        get: |c| if ov_get(c, "LARP_LOADING_SONG", "1") == "0" { "off".into() } else { "on".into() },
-        set: |c, v| ov_set(c, "LARP_LOADING_SONG", "1", if v == "on" { "1" } else { "0" }),
-    },
-    Row {
-        key: "music_volume",
-        title: "Startup and loading volume",
-        help: "How loud the startup sound and the loading screen song are.",
-        section: Section::Overlay,
-        kind: Kind::Slider { min: 5, max: 100, step: 5, unit: "%" },
-        get: |c| music_volume(c).to_string(),
-        set: |c, v| ov_set(c, "LARP_LOADING_SONG_VOLUME", larp_launcher::frontier::MUSIC_VOLUME, v),
-    },
-    Row {
         key: "reduce_motion",
         title: "Reduce motion",
         help: "Turns off launcher animations.",
@@ -1033,7 +1122,11 @@ pub(crate) const ROWS: &[Row] = &[
         title: "Exposure",
         help: "Brightens or darkens the whole picture (engine exposure offset).",
         section: Section::Visuals,
-        kind: Kind::Choice(&[("-1.0", "-1.0"), ("-0.5", "-0.5"), ("0.0", "Default"), ("0.5", "+0.5"), ("1.0", "+1.0")]),
+        kind: Kind::Choice(&[
+            ("-2.0", "-2.0"), ("-1.5", "-1.5"), ("-1.0", "-1.0"), ("-0.75", "-0.75"),
+            ("-0.5", "-0.5"), ("-0.25", "-0.25"), ("0.0", "Default"), ("0.25", "+0.25"),
+            ("0.5", "+0.5"), ("0.75", "+0.75"), ("1.0", "+1.0"), ("1.5", "+1.5"), ("2.0", "+2.0"),
+        ]),
         get: |c| ov_get(c, "LARP_EXPOSURE", "0.0"),
         set: |c, v| ov_set(c, "LARP_EXPOSURE", "0.0", v),
     },
@@ -1078,7 +1171,7 @@ pub(crate) const ROWS: &[Row] = &[
         title: "Mouse sensitivity",
         help: "Camera speed with a mouse.",
         section: Section::Controls,
-        kind: Kind::Choice(SENSITIVITY),
+        kind: Kind::Choice(&[("0.25", "0.25x"), ("0.5", "0.5x"), ("0.75", "0.75x"), ("1.0", "1x"), ("1.25", "1.25x"), ("1.5", "1.5x"), ("2.0", "2x"), ("3.0", "3x")]),
         get: |c| ov_get(c, "LARP_MOUSE_SENS", "1.0"),
         set: |c, v| ov_set(c, "LARP_MOUSE_SENS", "1.0", v),
     },
@@ -1158,6 +1251,268 @@ pub(crate) const ROWS: &[Row] = &[
         get: |c| ov_get(c, "LARP_LANGUAGE", "auto"),
         set: |c, v| ov_set(c, "LARP_LANGUAGE", "auto", v),
     },
+    Row {
+        key: "tree_tessellation_enabled",
+        title: "Tree tessellation",
+        help: "Can cause tree flicker and high GPU load. Restart required.",
+        section: Section::Advanced,
+        kind: Kind::Toggle,
+        get: |c| flag(c.graphics.tree_tessellation_enabled),
+        set: |c, v| c.graphics.tree_tessellation_enabled = on(v),
+    },
+    Row {
+        key: "stretch",
+        title: "Stretch image",
+        help: "Fill the window even when its aspect ratio differs.",
+        section: Section::Display,
+        kind: Kind::Toggle,
+        get: |c| flag(c.display.stretch),
+        set: |c, v| c.display.stretch = on(v),
+    },
+    Row {
+        key: "advisor",
+        title: "Startup advisor",
+        help: "Show startup hardware and driver advice.",
+        section: Section::Overlay,
+        kind: Kind::Toggle,
+        get: |c| flag(c.ui.advisor),
+        set: |c, v| c.ui.advisor = on(v),
+    },
+    Row {
+        key: "console",
+        title: "Console profile",
+        help: "Select the base console for the next start.",
+        section: Section::Display,
+        kind: Kind::Choice(&[("series-s", "Series S"), ("series-x", "Series X")]),
+        get: |c| c.meta.console.clone(),
+        set: |c, v| c.meta.console = v.into(),
+    },
+    Row {
+        key: "panel_corner",
+        title: "Counter position",
+        help: "Corner for the performance counter.",
+        section: Section::Overlay,
+        kind: Kind::Choice(&[("top-left", "Top Left"), ("top-right", "Top Right"), ("bottom-left", "Bottom Left"), ("bottom-right", "Bottom Right")]),
+        get: |c| c.ui.panel_corner.clone(),
+        set: |c, v| c.ui.panel_corner = v.into(),
+    },
+    Row {
+        key: "panel_color",
+        title: "Counter background",
+        help: "Background color of the performance counter.",
+        section: Section::Overlay,
+        kind: Kind::Choice(&[("black", "Black"), ("plum", "Plum"), ("graphite", "Graphite"), ("navy", "Navy"), ("petrol", "Petrol"), ("forest", "Forest"), ("wine", "Wine"), ("violet", "Violet"), ("brown", "Brown"), ("midnight", "Midnight")]),
+        get: |c| c.ui.panel_color.clone(),
+        set: |c, v| c.ui.panel_color = v.into(),
+    },
+    Row {
+        key: "stream_budget",
+        title: "Streaming budget",
+        help: "Leave on Default for automatic memory management.",
+        section: Section::Advanced,
+        kind: Kind::Choice(&[("0", "Default"), ("2000", "2000 MB"), ("3000", "3000 MB"), ("4000", "4000 MB"), ("5000", "5000 MB"), ("6000", "6000 MB")]),
+        get: |c| c.graphics.stream_budget.to_string(),
+        set: |c, v| c.graphics.stream_budget = num(v),
+    },
+    Row {
+        key: "card_budget",
+        title: "Video memory budget",
+        help: "Leave on Default for automatic memory management.",
+        section: Section::Advanced,
+        kind: Kind::Choice(&[("0", "Default"), ("4096", "4096 MB"), ("6144", "6144 MB"), ("8192", "8192 MB"), ("10240", "10240 MB"), ("12288", "12288 MB")]),
+        get: |c| c.graphics.card_budget.to_string(),
+        set: |c, v| c.graphics.card_budget = num(v),
+    },
+    Row {
+        key: "panel_scale",
+        title: "Counter scale",
+        help: "Counter scale for the in-game performance overlay.",
+        section: Section::Overlay,
+        kind: Kind::Choice(&[("50", "50%"), ("60", "60%"), ("70", "70%"), ("80", "80%"), ("90", "90%"), ("100", "100%"), ("110", "110%"), ("120", "120%"), ("130", "130%"), ("140", "140%"), ("150", "150%")]),
+        get: |c| c.ui.panel_scale.to_string(),
+        set: |c, v| c.ui.panel_scale = num(v),
+    },
+    Row {
+        key: "panel_opacity",
+        title: "Counter opacity",
+        help: "Counter opacity for the in-game performance overlay.",
+        section: Section::Overlay,
+        kind: Kind::Choice(&[("0", "0%"), ("25", "25%"), ("50", "50%"), ("75", "75%"), ("100", "100%")]),
+        get: |c| c.ui.panel_opacity.to_string(),
+        set: |c, v| c.ui.panel_opacity = num(v),
+    },
+    Row {
+        key: "style",
+        title: "Full menu style",
+        help: "Appearance of the full F10 menu.",
+        section: Section::Overlay,
+        kind: Kind::Choice(&[("new", "New"), ("classic", "Classic")]),
+        get: |c| ui_value(c, "style", "new"),
+        set: |c, v| set_ui_value(c, "style", v),
+    },
+    Row {
+        key: "text",
+        title: "Full menu text size",
+        help: "Text size in the full F10 menu.",
+        section: Section::Overlay,
+        kind: Kind::Choice(&[("small", "Small"), ("medium", "Medium"), ("large", "Large"), ("xlarge", "Extra large")]),
+        get: |c| ui_value(c, "text", "small"),
+        set: |c, v| set_ui_value(c, "text", v),
+    },
+    Row {
+        key: "see",
+        title: "Full menu transparency",
+        help: "How much of the picture shows through the menu.",
+        section: Section::Overlay,
+        kind: Kind::Choice(&[("20", "20%"), ("30", "30%"), ("40", "40%"), ("50", "50%"), ("60", "60%"), ("70", "70%"), ("80", "80%"), ("0", "0%"), ("10", "10%")]),
+        get: |c| ui_value(c, "see", "20"),
+        set: |c, v| set_ui_value(c, "see", v),
+    },
+    Row {
+        key: "panel_small_detail",
+        title: "Compact counter details",
+        help: "Show frame time and 1% lows.",
+        section: Section::Overlay,
+        kind: Kind::Choice(&[("1", "On"), ("0", "Off")]),
+        get: |c| ui_value(c, "panel_small_detail", "1"),
+        set: |c, v| set_ui_value(c, "panel_small_detail", v),
+    },
+    Row {
+        key: "overlay_hint",
+        title: "F10 startup hint",
+        help: "Show the menu shortcut when starting.",
+        section: Section::Overlay,
+        kind: Kind::Choice(&[("1", "On"), ("0", "Off")]),
+        get: |c| ui_value(c, "overlay_hint", "1"),
+        set: |c, v| set_ui_value(c, "overlay_hint", v),
+    },
+    Row {
+        key: "controls",
+        title: "Input device",
+        help: "Choose automatic detection, mouse and keyboard or gamepad.",
+        section: Section::Controls,
+        kind: Kind::Choice(&[("auto", "Auto"), ("mnk", "Mouse and keyboard"), ("pad", "Gamepad")]),
+        get: |c| ui_value(c, "controls", "auto"),
+        set: |c, v| set_ui_value(c, "controls", v),
+    },
+    Row {
+        key: "wheel_invert",
+        title: "Invert mouse wheel",
+        help: "Reverse mouse wheel scrolling.",
+        section: Section::Controls,
+        kind: Kind::Toggle,
+        get: |c| flag(matches!(c.extra_keys.get("controls").and_then(|m| m.get("wheel_invert")), Some(TomlValue::Bool(true)))),
+        set: |c, v| { c.extra_keys.entry("controls".into()).or_default().insert("wheel_invert".into(), TomlValue::Bool(on(v))); },
+    },
+    game_row!(Advanced, "rr_preset"),
+    game_row!(Visuals, "upscaler_stabilise"),
+    game_row!(Visuals, "texture_bias"),
+    game_row!(Advanced, "nvapi_cvv"),
+    game_row!(Hdr, "hdr_vignette"),
+    game_row!(Hdr, "hdr_black_floor"),
+    game_row!(Hdr, "hdr_exposure"),
+    game_row!(Hdr, "hdr_highlights"),
+    game_row!(Hdr, "hdr_shadows"),
+    game_row!(Hdr, "hdr_contrast"),
+    game_row!(Hdr, "hdr_saturation"),
+    game_row!(Hdr, "hdr_highlight_saturation"),
+    game_row!(Hdr, "hdr_blowout"),
+    game_row!(Hdr, "hdr_hue_correction"),
+    game_row!(Hdr, "hdr_grade_strength"),
+    game_row!(Hdr, "hdr_white_clip"),
+    game_row!(Hdr, "hdr_gamma_correction"),
+    game_row!(Hdr, "hdr_hue_processor"),
+    game_row!(Hdr, "hdr_per_channel"),
+    game_row!(Hdr, "hdr_blowout_restoration"),
+    game_row!(Hdr, "hdr_saturation_correction"),
+    game_row!(Hdr, "hdr_grade_hue_correction"),
+    game_row!(Hdr, "hdr_renodx_upgrade"),
+    game_row!(Hdr, "hdr_dither"),
+    game_row!(Display, "scaling_mode"),
+    game_row!(Visuals, "taa"),
+    game_row!(Visuals, "motion_blur_limit"),
+    game_row!(Display, "gamma"),
+    game_row!(Display, "sync_interval"),
+    game_row!(Display, "desired_fps"),
+    game_row!(Advanced, "directional_shadow_quality"),
+    game_row!(Advanced, "global_illumination_quality"),
+    game_row!(Advanced, "graphics_quality_preset"),
+    game_row!(Advanced, "lighting_quality"),
+    game_row!(Advanced, "local_shadow_quality"),
+    game_row!(Advanced, "mirror_quality"),
+    game_row!(Advanced, "particle_quality"),
+    game_row!(Advanced, "reflection_quality"),
+    game_row!(Advanced, "subsurface_scatter_quality"),
+    game_row!(Advanced, "tessellation"),
+    game_row!(Advanced, "texture_quality"),
+    game_row!(Advanced, "volumetrics_quality"),
+    game_row!(Advanced, "water_quality"),
+    game_row!(Advanced, "async_compute_enabled"),
+    game_row!(Advanced, "alpha_transmission"),
+    game_row!(Advanced, "bvh_quality"),
+    game_row!(Advanced, "damage_models_enabled"),
+    game_row!(Advanced, "decal_quality"),
+    game_row!(Advanced, "decoration_resolution_shift"),
+    game_row!(Advanced, "deepsurface_quality"),
+    game_row!(Advanced, "directional_screen_space_shadow_quality"),
+    game_row!(Advanced, "fur_display_quality"),
+    game_row!(Advanced, "grass_lod"),
+    game_row!(Advanced, "hair_gpu_memory_budget"),
+    game_row!(Advanced, "hair_simulation_quality"),
+    game_row!(Advanced, "lod_scale"),
+    game_row!(Advanced, "tex_lod_scale_global"),
+    game_row!(Advanced, "tex_lod_scale_mat_high"),
+    game_row!(Advanced, "tex_lod_scale_mat_med"),
+    game_row!(Advanced, "tex_lod_scale_mat_low"),
+    game_row!(Advanced, "tex_lod_scale_buildings"),
+    game_row!(Advanced, "tex_lod_scale_objects"),
+    game_row!(Advanced, "tex_lod_scale_hd"),
+    game_row!(Advanced, "tex_lod_scale_orphan_hd"),
+    game_row!(Advanced, "tex_lod_scale_lod"),
+    game_row!(Advanced, "tex_lod_scale_slod1"),
+    game_row!(Advanced, "tex_lod_scale_slod2"),
+    game_row!(Advanced, "tex_lod_scale_slod3"),
+    game_row!(Advanced, "tex_lod_scale_slod4"),
+    game_row!(Advanced, "small_cull_threshold"),
+    game_row!(Advanced, "max_tex_upgrades_per_frame"),
+    game_row!(Advanced, "texture_streaming_quality"),
+    game_row!(Advanced, "lens_flares_screen_res_div_exponent"),
+    game_row!(Advanced, "ped_max_texture_quality"),
+    game_row!(Advanced, "ped_prop_max_texture_quality"),
+    game_row!(Advanced, "pom_quality"),
+    game_row!(Advanced, "rt_directional_shadows"),
+    game_row!(Advanced, "rt_local_shadows"),
+    game_row!(Advanced, "rt_lod_light_shadows"),
+    game_row!(Advanced, "rt_dynamic_shadows"),
+    game_row!(Advanced, "shadow_alpha_shadow_quality"),
+    game_row!(Advanced, "shadow_alpha_tinted_shadows"),
+    game_row!(Advanced, "shadow_grass_shadows"),
+    game_row!(Advanced, "shadow_long_shadows"),
+    game_row!(Advanced, "shadow_particle_shadows"),
+    game_row!(Advanced, "shadow_soft_shadows"),
+    game_row!(Advanced, "sharpen_intensity"),
+    game_row!(Advanced, "ssro_sample_count"),
+    game_row!(Advanced, "transfer_queues_enabled"),
+    game_row!(Advanced, "tree_quality"),
+    game_row!(Advanced, "imposter_quality"),
+    game_row!(Advanced, "vehicle_lod_bias"),
+    game_row!(Advanced, "vehicle_max_texture_quality"),
+    game_row!(Advanced, "vehicle_hd_count"),
+    game_row!(Advanced, "volumetrics_lighting_quality"),
+    game_row!(Advanced, "volumetrics_raymarch_resolution_unclamped"),
+    game_row!(Advanced, "water_lighting_quality"),
+    game_row!(Advanced, "water_reflection_res_x"),
+    game_row!(Advanced, "water_reflection_res_y"),
+    game_row!(Advanced, "water_reflection_ssr"),
+    game_row!(Advanced, "water_simulation_quality"),
+    game_row!(Advanced, "water_surface_wave_sim_quality"),
+    game_row!(Advanced, "water_tessellation_quality"),
+    game_row!(Advanced, "weapon_max_texture_quality"),
+    game_row!(Advanced, "world_height_shadow_quality"),
+    game_row!(Advanced, "map_msaa"),
+    game_row!(Advanced, "vrs_enabled"),
+    game_row!(Advanced, "timecycle_quality"),
+    game_row!(Advanced, "manual_mip_bias"),
 ];
 
 pub(crate) fn index(key: &str) -> usize {
@@ -1217,10 +1572,91 @@ pub(crate) fn valid_extra_ids(raw: &str) -> bool {
 
 /// Crowd and traffic density choices (the engine's `crowd_density` / `traffic_density`).
 const DENSITY: &[(&str, &str)] = &[
-    ("25%", "25%"),
-    ("50%", "50%"),
-    ("75%", "75%"),
+    ("0%", "0%"), ("10%", "10%"), ("25%", "25%"), ("40%", "40%"),
+    ("50%", "50%"), ("65%", "65%"), ("75%", "75%"), ("85%", "85%"),
     ("100%", "100% (game)"),
     ("125%", "125%"),
     ("150%", "150%"),
 ];
+
+#[test]
+fn every_f10_setting_has_a_launcher_control() {
+    fn check(key: &str) {
+        let launcher = match key {
+            "hdr_game_nits" => "hdr_paper_white",
+            "upscaler_sharpening" => "sharpening",
+            "motion_blur_scale" => "motion_blur",
+            "display_mode" => "window_mode",
+            "fg_backend" => "streamline",
+            "sensitivity" => "mouse_sens",
+            "invert_y" => "mouse_invert_y",
+            // These are live actions. Before launch use the initial HUD and Home presets.
+            "panel_shown" => "perf_overlay",
+            "graphics_preset" => {
+                assert!(!super::PRESETS.is_empty());
+                return;
+            }
+            k => k,
+        };
+        assert!(ROWS.iter().any(|r| r.key == launcher), "Missing F10 setting {key}");
+    }
+    assert!(ROWS.len() <= (super::TITLE - super::ROW) as usize);
+    for def in engine::SETTINGS {
+        check(def.key);
+    }
+    let starts = include_str!("../../../../../crates/larp-hle/src/settings/extra.rs")
+        .split_once("const STARTS:").unwrap().1.split_once("];").unwrap().0;
+    for field in starts.split("key: ").skip(1) {
+        check(field.split('"').nth(1).unwrap());
+    }
+    let quick = include_str!("../../../../../crates/larp-ingame-ui/src/settings.rs")
+        .split_once("pub enum SettingId {").unwrap().1.split_once('}').unwrap().0;
+    for id in quick.split(',').map(str::trim).filter(|id| !id.is_empty()) {
+        check(match id {
+            "Upscaler" | "RayReconstruction" => "upscaler",
+            "UpscaleQuality" => "upscaler_mode",
+            "DlssPreset" => "dlss_preset",
+            "RrMode" => "rr_mode",
+            "FrameGen" => "frame_generation",
+            "StreamlineFg" => "streamline",
+            "Reflex" => "reflex",
+            "RtQuality" => "rt_ultra",
+            "Refresh" => "frame_rate",
+            "Hdr" => "hdr",
+            "HdrPeak" => "hdr_peak_nits",
+            "Sharpening" => "sharpening",
+            "TextureDetail" => "texture_detail",
+            "MotionBlur" => "motion_blur",
+            "PerfHud" => "perf_overlay",
+            "Prompts" => "prompts",
+            "ReduceMotion" => "reduce_motion",
+            "BootHint" => "overlay_hint",
+            "MenuStyle" => "overlay_style",
+            "PadChord" => "pad_chord",
+            "FrameWarp" => "frame_warp",
+            "DlssNr" => continue, // UNLISTED in the engine
+            "HdrPaperWhite" => "hdr_paper_white",
+            "KbmEnabled" => "kbm_enabled",
+            "KeyboardDriving" => "keyboard_driving",
+            "HeatHaze" => "heatwave",
+            "DepthOfField" => "depth_of_field",
+            "Vignette" => "vignette",
+            "Resolution" => "resolution",
+            "AdaptivePacing" => "adaptive_pacing",
+            "Vsync" => "vsync",
+            "RtGiUltra" => "rt_gi_ultra",
+            "ControlPreset" => "preset",
+            "FirstPerson" => "first_person",
+            "TouchpadMap" => "ds_touchpad_map",
+            "PadFirstPerson" => "pad_first_person",
+            "WindowMode" => "window_mode",
+            "HdrBrightness" => "hdr_brightness",
+            "SharpenMode" => "sharpen_mode",
+            "DsTriggers" => "ds_triggers",
+            "DsHaptics" => "ds_haptics",
+            "FirstPersonFov" => "first_person_fov",
+            "Stabilise" => "upscaler_stabilise",
+            _ => panic!("Map new F10 quick setting {id}"),
+        });
+    }
+}

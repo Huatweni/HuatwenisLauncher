@@ -58,6 +58,7 @@ use crate::object::This;
 
 #[path = "dlss/mask_combine.rs"]
 mod mask_combine;
+pub(crate) mod hud;
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
@@ -500,6 +501,7 @@ fn teardown_rr_globals() {
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
+    hud::clear();
     crate::slotfree::frame_reset();
     crate::gbuffer::clear();
     crate::rrhit::invalidate();
@@ -1546,6 +1548,7 @@ fn parse_negate_jitter(value: Option<&str>) -> bool {
 /// The title's mode pick went through the detour: `picked` is what the
 /// title's function gave, `answered` what the title is told.
 pub fn mode_picked(picked: u32, answered: u32) {
+    hud::mode(answered);
     const TAA2_MODE: u32 = 6;
     const FIDELITYFX_MODE: u32 = 7;
     if answered != FIDELITYFX_MODE && EFFECTIVE_SCALE.swap(SCALE_NOT_TAKEN, Relaxed) != SCALE_NOT_TAKEN {
@@ -1972,6 +1975,7 @@ fn sr_recreate_notice(recreate: SrRecreate) {
 
 /// A context the title made.
 struct Context {
+    upscaler: u32,
     flags: u32,
     max_render: [u32; 2],
     max_upscale: [u32; 2],
@@ -2115,6 +2119,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         _ => (None, None, FFX_OK),
     };
     let ctx = Context {
+        upscaler,
         flags: read(desc, 0x10),
         max_render: [read(desc, 0x14), read(desc, 0x18)],
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
@@ -2183,6 +2188,7 @@ fn sync_live_max_sizes(contexts: &[(usize, [u32; 2], [u32; 2], bool)]) {
     LIVE_MAX_RENDER_DIMS.store(pack_dims(mr), std::sync::atomic::Ordering::Release);
     LIVE_MAX_OUTPUT_DIMS.store(pack_dims(mo), std::sync::atomic::Ordering::Release);
     if contexts.is_empty() {
+        hud::clear();
         LAST_DISPATCH_OUTPUT_DIMS.store(0, std::sync::atomic::Ordering::Release);
         LAST_DISPATCH_RENDER_DIMS.store(0, std::sync::atomic::Ordering::Release);
     }
@@ -2861,7 +2867,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     record_dispatched_sizes(render, upscale);
     crate::list::with_state(title_list, |list, _| crate::barriers::flush(list));
     if let Some(fsr) = &ctx.fsr {
-        return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
+        let code = crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
+        if code == FFX_OK {
+            hud::dispatched(ctx.upscaler, render, upscale);
+        }
+        return code;
     }
     if let Some(xess) = &ctx.xess {
         let mut code = FFX_ERROR;
@@ -2911,6 +2921,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             SKIPPED.fetch_add(1, Relaxed);
         }
         if code == FFX_OK {
+            hud::dispatched(XESS, render, upscale);
             EVALUATED.fetch_add(1, Relaxed);
             if reset {
                 RESETS.fetch_add(1, Relaxed);
@@ -3080,12 +3091,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             Some((guides, _)) => plan_rr_guides(list, guides.targets),
             None => Ok(GuidePlan::default()),
         };
-        let try_rr = active_rr && guides_fit && guide_plan.is_ok();
+        let last_guides = if active_rr && guide_plan.is_err() && !reset {
+            crate::rrdecode::last(list, render)
+        } else {
+            None
+        };
+        let try_rr = active_rr && guides_fit && (guide_plan.is_ok() || last_guides.is_some());
         let rr_why = active_rr
             .then(|| {
                 rr_reason.or_else(|| {
                     if guides_fit {
-                        guide_plan.is_err().then_some(RR_GUIDE_UNDEFINED)
+                        (guide_plan.is_err() && last_guides.is_none()).then_some(RR_GUIDE_UNDEFINED)
                     } else {
                         Some("a guide is missing or smaller than the scene")
                     }
@@ -3250,9 +3266,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             let feature = feature?;
             hold_feature_on_list(list, feature.clone());
-            let guides = if rr {
+            let guides = if rr && last_guides.is_some() {
+                last_guides.clone()
+            } else if rr {
                 let (guides, camera) = rr_inputs.as_ref()?;
-                let resolved_guides = rr_host_textures?.map(|t| t.inspect(|tex| list.keep(*tex)));
+                let mut resolved_guides = rr_host_textures?.map(|t| t.inspect(|tex| list.keep(*tex)));
+                for (guide, kept) in resolved_guides.iter_mut().zip(&guide_plan.as_ref().ok()?.kept) {
+                    if let Some(kept) = kept {
+                        *guide = Some(kept.as_ref());
+                    }
+                }
                 let [Some(albedo), Some(normals), Some(specular)] = resolved_guides else {
                     return None;
                 };
@@ -3355,6 +3378,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         drop(restore_mask);
         crate::flicker::upscaled(active_rr, evaluated.map(|(rr, _)| rr), rr_why);
         if let Some((rr, reset)) = evaluated {
+            hud::dispatched(if rr { DLSS_RR } else { DLSS }, render, upscale);
             if active_rr {
                 note_rr_evaluated(rr);
             }
@@ -3513,22 +3537,42 @@ fn plan_guide_steps(guides: &[Option<(usize, bool, Option<u32>)>]) -> Result<Vec
 #[derive(Default)]
 struct GuidePlan {
     textures: Vec<(ID3D12Resource, u32)>,
+    /// Our copies of the targets the title had released before this dispatch (`crate::guidekeep`).
+    kept: [Option<Arc<ID3D12Resource>>; 3],
 }
 
 fn plan_rr_guides(list: &crate::host::HostList, targets: [This; 3]) -> Result<GuidePlan, GuideUndefined> {
     crate::gbuffer::guides_planned();
+    let mut slot = 0..;
     let copies = targets.map(|target| {
+        let slot = slot.next().unwrap_or(0);
         if target.is_null() {
             return None;
         }
         let placed_alias = crate::resource::alias_of(target).is_some();
         let copy = crate::resource::host_copy(target)?;
-        let layout = list.layout_of_now(&copy, 0);
+        let mut layout = list.layout_of_now(&copy, 0);
+        if !placed_alias && layout == Some(crate::barriers::LAYOUT_UNDEFINED) {
+            layout = crate::guidekeep::alive(slot, copy.recorded_layout0()).or(layout);
+        } else if let Some(layout) = layout {
+            crate::guidekeep::read_in(slot, layout);
+        }
         Some((copy, placed_alias, layout))
     });
-    let keys = copies
+    let mut kept: [Option<Arc<ID3D12Resource>>; 3] = [None, None, None];
+    for (slot, copy) in copies.iter().enumerate() {
+        if let Some((_, false, Some(crate::barriers::LAYOUT_UNDEFINED))) = copy {
+            kept[slot] = crate::guidekeep::take(list, slot);
+        }
+    }
+    let mut keys = copies
         .each_ref()
         .map(|c| c.as_ref().map(|(copy, alias, layout)| (copy.texture.as_raw() as usize, *alias, *layout)));
+    for (key, kept) in keys.iter_mut().zip(&kept) {
+        if let Some(kept) = kept {
+            *key = Some((kept.as_raw() as usize, false, Some(crate::barriers::LAYOUT_COPY_DEST)));
+        }
+    }
     let steps = plan_guide_steps(&keys).inspect_err(|undefined| {
         static SEEN: AtomicU64 = AtomicU64::new(0);
         let seen = SEEN.fetch_add(1, Relaxed);
@@ -3548,9 +3592,12 @@ fn plan_rr_guides(list: &crate::host::HostList, targets: [This; 3]) -> Result<Gu
     })?;
     let textures = steps
         .into_iter()
-        .filter_map(|step| copies[step.at].as_ref().map(|(copy, _, _)| (copy.texture.clone(), step.before)))
+        .filter_map(|step| match &kept[step.at] {
+            Some(kept) => Some((kept.as_ref().clone(), step.before)),
+            None => copies[step.at].as_ref().map(|(copy, _, _)| (copy.texture.clone(), step.before)),
+        })
         .collect();
-    Ok(GuidePlan { textures })
+    Ok(GuidePlan { textures, kept })
 }
 
 fn guide_barriers(plan: &GuidePlan) -> (Vec<crate::barriers::Texture>, Vec<crate::barriers::Texture>) {
@@ -4422,7 +4469,7 @@ mod rr_tests {
                 .unwrap();
         }
         let common = crate::barriers::LAYOUT_COMMON;
-        let plan = GuidePlan { textures: vec![(texture.unwrap(), common)] };
+        let plan = GuidePlan { textures: vec![(texture.unwrap(), common)], kept: [None, None, None] };
         let (to, back) = guide_barriers(&plan);
         assert_eq!((to.len(), back.len()), (1, 1));
         assert_eq!(to[0].sub, GUIDE_SAMPLED_SUB);

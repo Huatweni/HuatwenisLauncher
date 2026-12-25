@@ -2,6 +2,57 @@
 
 ---
 
+## Driving detail (2.1.9-test1)
+
+Restart the game after changing these options. The first settings apply logs the original and effective distance values in play.log.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `LARP_DRIVING_DETAIL` | `1` | Detail while driving. Set to `0` to restore the original speed rule, disable look-ahead and use 2.1.8 distance defaults. |
+| `LARP_MIP_FADE` | `1` | Blend finer detail over 0.30 to 0.45 seconds from its first request. Coarser levels switch immediately. Detail that was shown within the last 30 seconds comes back sharp at once, without a fade. Set to `0` to skip blending. |
+| `LARP_POPIN_TRACE` | `1` | Report waits, cache and fade activity every 30 seconds. Set to `0` to disable. |
+| `LARP_KEPT_ROOM` | `1` | Let the texture cache grow when video memory is available. Set to `0` for the previous fixed limit. |
+| `LARP_KEPT_FINER` | `1` | Reuse a cached finer texture to supply a coarser one on the GPU. Set to `0` to disable reuse. |
+| `LARP_KEPT_DETAIL` | `1` | Give recently used fine texture levels a second chance before eviction. Set to `0` to disable this preference. |
+| `LARP_STREAM_SPEED_RULE` | `off` | Disable the speed restriction. Use `soft` for a reduced effect or `title` for the original rule. |
+| `LARP_STREAM_LOOK_AHEAD` | `1.25` | Seconds ahead of the vehicle, up to 4 seconds and 60 metres. Set to `0` to disable. |
+| `LARP_STREAM_BAND_HOLD` | `1` | Keep a detail level a little beyond its switching distance to reduce repeated changes near the boundary. Set to `0` to disable. |
+| `LARP_OBJECT_DISTANCE_LEAST` | `1` | Least value of the game's own factor for the place and the hour on the distances at which objects change their model. The game lowers it in dense areas, so objects changed closer to the player on parts of a drive. The values per kind of object (small ones that stand alone fell from 0.80 to 0.32) do not go below the game's defaults either. Lower values allow more of that, `0` or `title` restores it. |
+| `LARP_PLANT_HOLD` | `20` | Seconds, up to 120. How long the fine textures of trees and plants stay after the game last asked for them. Shorter while card memory runs out. `0` is the game's own choice, which changes them many times a second. |
+| `LARP_PLANT_SMALL` | `1` | Trees and plants under 3 m have their distant picture from afar also at the lowest tree quality. Without it bushes and small palms are missing from a distance and appear close by. `0` is the game's own rule. |
+| `LARP_PLANT_EARLY` | `0.5` | Levels, 0 to 2, by which the distant pictures of trees and plants are asked for sharper than the screen needs yet, so that they are there in time. Less while memory is short. `0` is the game's own choice. |
+| `LARP_PLANT_DISTANCE` | `0` | Least factor, 1 to 2, on the distance up to which trees and plants are full models. Costs frame time; goes back while memory is short. `0` is the game's own choice. |
+| `LARP_PLANT_FADE` | `25` | Metres, 5 to 60, over which a tree or plant changes from its distant picture to its 3D model. Wider than the game's 5 m begins earlier and ends at the same place. `0` is the game's own. |
+| `LARP_FAST_SHADOWS` | `1` | NVIDIA only. The sun shadows are drawn by a faster program with the same picture. `0` uses the translated one. |
+| `LARP_CUBE_ARRAYS` | `1` | Lights with a profile keep their light in the distance. `0` leaves far street lamps dark, as before 2.1.9. |
+| `LARP_FG_WAIT_COMPUTE` | `1` | The launcher's own frame generation waits until the picture it uses is finished. `0` turns that off. |
+| `LARP_INSTANCE_LIST_GUARD` | `1` | Keeps the game's list of visible objects within its room. `0` leaves the game as it was. |
+| `LARP_TEXTURE_HOLD` | `8` | Most seconds a texture keeps its finer levels after the game stops asking for them. Less while the texture memory is nearly full. Set to `0` for the game's own behaviour. |
+| `LARP_START_HINT` | `0` from the launcher | Set to `1` to show which key to press when the game waits after shader compilation, and to log when input reaches the game. An engine started without the launcher shows it unless this is `0`. |
+| `LARP_DETAIL_DISTANCE` | `1` | Set to `0` to disable automatic texture, grass and small object distance adjustments, including 2.1.8 defaults. |
+
+Explicit settings take priority. With both distance switches on, neutral building and object texture scales move from 1 to 1.25, HD and material scales rise by 12.5%, grass distance rises by 6.25% and the small object cutoff falls from 1 to 0.9375. These changes can increase memory use and drawing work. View distance, tree quality and shadow quality remain separate.
+
+Object transitions use a separate pixel mask. If the matching pipeline is still compiling, the renderer can briefly draw the whole object. For diagnosis, `LARP_QUAD_VARIANT_WAIT=1` lets transient masked draws share a 1 ms wait budget per frame. By default they use the base pipeline immediately if necessary. Persistent targets retain their normal wait. It cannot repair failed shader translation.
+
+## Water, lighting and memory (2.1.9-test1)
+
+These options start on. Set one to `0` and restart the game to test the previous behavior.
+
+| Variable | Effect when enabled |
+|---|---|
+| `LARP_WATER_RESOLVE` | Use the full-resolution water record when the half-resolution record is empty. |
+| `LARP_WATER_COLOUR` | Give R11G11B10 water colour data separate storage when the memory budget allows. |
+| `LARP_RAIN_FIX` | Restore rain and match it to the sky. |
+| `LARP_GI_TILE_RESTORE` | Repair the global illumination tile list. |
+| `LARP_IDLE_TEXTURE_RECLAIM` | Release idle texture copies when frame generation or sharpening is off. |
+
+### Sun shadows and crash guards
+
+`LARP_CSM_FULL_FRUSTUM=0` restores the smaller near-shadow region. The sun's shadows are drawn with all four shadow steps at full resolution, whatever the load. The game's own rule allows three steps and halves the resolution under load. `LARP_CSM_NO_HALFRES=0` lets the game lower them again, as before 2.1.9-rc.1 (faster under load, but shadows at mid distance can be missing until you are close). Optional `LARP_CSM_LAMBDA` adjusts the cascade split (0.10 to 0.99, stock 0.90), and `LARP_CSM_RES` accepts multiples of 256 from 1024 to 4096. Higher resolution can cost video memory and frame time.
+
+Retail crash guards check the executable before applying. Set an individual switch to `0` to disable it. Pool safeguards use `LARP_FWPOOL_GUARD` and `LARP_WORKER_POOL_ROOM`. Teardown, teleport and job safeguards use `LARP_NULL_GUARDS`, `LARP_FLIP_GUARD` and `LARP_STALE_JOB_GUARD`. Use `LARP_SMALLPOOL_SCALE=1` for the original small pool size (default multiplier 4). The model check uses `LARP_MODEL_NONE_GUARD`. Glass and entity handling use `LARP_GLASS_SCENE_FIX` and `LARP_ENTITY_COMPONENT_GUARD`.
+
 ## 1. CLI Subcommands (`larp.exe`)
 
 | Command | Description |
@@ -87,8 +138,8 @@ The bundled launchers clear unknown inherited `LARP_*` variables and keep allowl
 | `LARP_WALK_KEY` | key name(s), e.g. `G` | unset (no walk key) | Hold to walk: the left stick is shortened to `LARP_WALK_SCALE`. `walk` in `controls.ini` wins. |
 | `LARP_WALK_SCALE` | `0.1`-`0.95` | `0.4` | Left-stick length while the walk key is held (`walk_scale` in `controls.ini`). |
 | `LARP_LMB_MELEE` | `0`, `1` | `0` | On foot and unarmed, LMB also presses X (melee); never with a weapon. Needs build 1.0.2.1 (`lmb_melee`). |
-| `LARP_LOADING_SONG` | `0`, `1` | `1` | Plays `sfx\loadingscreen.mp3` (launcher folder) from the shader screen until the loading pictures end, with the game's own sound muted meanwhile. No file, no song and no muting. |
-| `LARP_LOADING_SONG_VOLUME` | `0`-`100` | `25` | Volume of that song in percent. The launcher uses it for its startup sound too, and always sets it: to `15` unless you choose another. |
+| `LARP_LOADING_SONG` | `0`, `1` | `1` | Plays music from the shader screen until the world appears. sfx/loadingscreen.mp3 is played, or the built-in music without that file. |
+| `LARP_LOADING_SONG_VOLUME` | `0`-`100` | `15` | Loading music volume in percent. The launcher shares this setting with the bootup sound. |
 | `LARP_SPLIT_HIT` | `0`, `1` | `1` | Launcher only, with TrueKeys: at game start R stops punching with empty hands, so it only picks up; left click and K hit. Only the stock arrangement in `truekeys.ini` is changed (copy: `truekeys.ini.before-split`); `0` puts it back. |
 | `LARP_ADS_SENS` | `0.1`-`2.0` | `1.0` | Look sensitivity multiplier while aiming a weapon on foot, stick and direct camera (`ads_sensitivity`). Needs build 1.0.2.1. |
 | `LARP_STICK_DRAG_RANGE` | `50`-`5000` | `400` | Mouse counts from center to a full stick for the puzzle drag keys (`stick_drag_range`; keys `left_stick_drag` / `right_stick_drag`). |

@@ -715,7 +715,7 @@ fn folder(hwnd: HWND, title: windows::core::PCWSTR) -> Result<Option<PathBuf>> {
     }
 }
 /// Asks for a `.ini` file: to open (`save` false) or to write (`save` true, offering `name`).
-fn ini_file(hwnd: HWND, title: windows::core::PCWSTR, save: bool, start: &std::path::Path, name: &str) -> Result<Option<PathBuf>> {
+fn pick_file(hwnd: HWND, title: windows::core::PCWSTR, save: bool, start: &std::path::Path, name: &str, music: bool) -> Result<Option<PathBuf>> {
     unsafe {
         let dialog: IFileDialog = if save {
             CoCreateInstance::<_, IFileSaveDialog>(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?.cast()?
@@ -731,11 +731,11 @@ fn ini_file(hwnd: HWND, title: windows::core::PCWSTR, save: bool, start: &std::p
         dialog.SetOptions(options)?;
         dialog.SetTitle(title)?;
         let filters = [
-            windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC { pszName: w!("Keybinds (*.ini)"), pszSpec: w!("*.ini") },
+            windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC { pszName: if music { w!("Music (*.mp3)") } else { w!("INI files") }, pszSpec: if music { w!("*.mp3") } else { w!("*.ini") } },
             windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC { pszName: w!("All files"), pszSpec: w!("*.*") },
         ];
         dialog.SetFileTypes(&filters)?;
-        dialog.SetDefaultExtension(w!("ini"))?;
+        dialog.SetDefaultExtension(if music { w!("mp3") } else { w!("ini") })?;
         if save {
             dialog.SetFileName(&HSTRING::from(name))?;
         }
@@ -828,9 +828,15 @@ fn handle(a: &mut AppState, hwnd: HWND, effect: Result<Action>) -> Option<Action
                     a.choose_cache_dir(dir)?;
                 }
             }
+            Action::PickMusic(startup) => {
+                let title = if startup { w!("Choose bootup MP3") } else { w!("Choose loading MP3") };
+                if let Some(file) = pick_file(hwnd, title, false, &a.root().join("sfx"), "", true)? {
+                    a.import_music(&file, startup)?;
+                }
+            }
             Action::ImportKeys => {
                 let start = a.keybinds_dir();
-                if let Some(file) = ini_file(hwnd, w!("Import keybinds"), false, &start, "")
+                if let Some(file) = pick_file(hwnd, w!("Import keybinds"), false, &start, "", false)
                     .context("Could not open the file picker")?
                 {
                     a.import_keys(&file)?;
@@ -839,7 +845,7 @@ fn handle(a: &mut AppState, hwnd: HWND, effect: Result<Action>) -> Option<Action
             Action::ImportTheme => {
                 let start = a.themes_dir();
                 let _ = std::fs::create_dir_all(&start);
-                if let Some(file) = ini_file(hwnd, w!("Import a theme (.theme.ini)"), false, &start, "")
+                if let Some(file) = pick_file(hwnd, w!("Import a theme (.theme.ini)"), false, &start, "", false)
                     .context("Could not open the file picker")?
                 {
                     a.import_theme(&file)?;
@@ -847,7 +853,7 @@ fn handle(a: &mut AppState, hwnd: HWND, effect: Result<Action>) -> Option<Action
             }
             Action::ExportKeys => {
                 let start = dirs_documents().unwrap_or_else(|| a.keybinds_dir());
-                if let Some(file) = ini_file(hwnd, w!("Export keybinds"), true, &start, "keybinds.ini")
+                if let Some(file) = pick_file(hwnd, w!("Export keybinds"), true, &start, "keybinds.ini", false)
                     .context("Could not open the file picker")?
                 {
                     a.export_keys(&file)?;

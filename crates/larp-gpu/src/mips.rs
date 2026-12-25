@@ -229,6 +229,7 @@
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
 mod completion;
+pub(crate) mod fade;
 mod popin;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -373,6 +374,10 @@ struct Change {
     /// the texture's hashes.
     found: bool,
     found_hashes: Option<Arc<Hashes>>,
+    /// A texture of the same content the store has with more levels
+    /// ([`Store::finer`]): this change's levels are copied out of it on the
+    /// card, and nothing is read.
+    finer: Option<(Arc<Shape>, Arc<Hosted>)>,
     /// With [`kept_check`]: the hashes of the pieces its reads brought.
     hashes: Hashes,
     /// Its class and opening moment for the pop-in trace ([`popin`]; 0: not traced).
@@ -1040,6 +1045,18 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32), c
         Some((hosted, hashes)) => (Some(hosted), true, hashes),
         None => (shape.as_deref().and_then(Hosted::for_handle), false, None),
     };
+    // (Only levels that would be read: those the handle holds are copied out
+    // of the texture it shows.)
+    let finer = match name {
+        Some(name) if !found && new.0 < new.1 && hosted.is_some() && finer_on() && !kept_check() => store
+            .finer(name, &r.key)
+            .and_then(|(from, hosted)| Some((crate::texevents::handle_shape(&r.key, from)?, hosted))),
+        _ => None,
+    };
+    let new = if finer.is_some() { (first, first) } else { new };
+    if finer.is_some() {
+        popin::made_from_finer();
+    }
     if shape.is_none() {
         premise(PLACE, || {
             format!(
@@ -1064,6 +1081,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32), c
         name,
         found,
         found_hashes,
+        finer,
         hashes: Hashes::new(),
         class,
         opened_ms: popin::opened(class),
@@ -1218,7 +1236,7 @@ pub fn set_levels(handle: u64, first: u32) {
 /// before ([`read_into`] counts it).
 pub fn wants_reads(handle: u64) -> bool {
     with_mips(|m| match mip_record(m, handle) {
-        Ok(r) => kept_check() || !r.changes.back().is_some_and(|c| !c.issued && c.found),
+        Ok(r) => kept_check() || !r.changes.back().is_some_and(|c| !c.issued && (c.found || c.finer.is_some())),
         Err(_) => true,
     })
 }
@@ -1262,7 +1280,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 match r.changes.back_mut().filter(|c| !c.issued) {
                     // A change answered from the store: read only for the
                     // check, which the change does not wait for.
-                    Some(c) if c.found => {
+                    Some(c) if c.found || c.finer.is_some() => {
                         if let (true, Some(name), Some(shape), Some(hosted)) =
                             (kept_check(), c.name, c.shape.clone(), c.hosted.clone())
                         {
@@ -1349,9 +1367,15 @@ pub fn release(handle: u64) {
         add(RELEASED, 1);
         if let Ok(r) = record_in(&mut m.slots, handle) {
             let_go(&mut m.store, r);
+            fade::released(handle);
         }
         free(m, handle);
     });
+}
+
+/// What the handle's texture is known by over its handles ([`fade`]).
+fn fade_key(r: &Record, handle: u64) -> fade::Key {
+    r.range.content.map_or(fade::Key::Handle(handle), |c| fade::Key::Content(c.path, c.index))
 }
 
 /// The store's textures `r` uses (its found changes', the one it shows) are
@@ -1992,7 +2016,10 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
 fn advance(store: &mut Store, handle: u64, r: &mut Record) {
     while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
         let Some(c) = r.changes.pop_front() else { break };
-        complete(store, handle, r, c, exchange);
+        let (key, size) = (fade_key(r, handle), (r.key[4], r.key[6]));
+        complete(store, handle, r, c, |handle, desc, first, shape, hosted, ops| {
+            exchange_faded(handle, desc, first, shape, hosted, ops, fade::begin(key, handle, first, size));
+        });
     }
 }
 
@@ -2010,7 +2037,7 @@ fn complete(
     c: Change,
     show: impl FnOnce(u64, [u32; 14], u32, Arc<Shape>, Arc<Hosted>, Vec<Op>),
 ) {
-    popin::completed(c.class, c.found, c.opened_ms);
+    popin::completed(c.class, c.found || c.finer.is_some(), c.opened_ms);
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
     if c.found {
         let Some(name) = c.name else { return };
@@ -2050,9 +2077,15 @@ fn complete(
     let mut copy = None;
     let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
     if !kept.is_empty() {
-        match &r.shown {
-            Some((_, old_shape, old)) => {
-                whole &= r.shown_whole;
+        // (A texture of the store holds every piece of its levels.)
+        let from = match (&c.finer, &r.shown) {
+            (Some((shape, hosted)), _) => Some((shape, hosted, true)),
+            (None, Some((_, shape, hosted))) => Some((shape, hosted, r.shown_whole)),
+            (None, None) => None,
+        };
+        match from {
+            Some((old_shape, old, old_whole)) => {
+                whole &= old_whole;
                 let mut subresources = Vec::new();
                 let mut lacking = 0;
                 let mut bytes = 0;
@@ -2121,10 +2154,26 @@ fn complete(
 /// behind the handle's entry until the drain that takes these ops has
 /// sent them (`crate::texevents::handle_shows`, `handle_sent`): that drain
 /// finds it waiting, as the registry has it before the ops are queued.
-pub(crate) fn exchange(handle: u64, key: [u32; 14], first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
+///
+/// The levels stay those shown before (a texture moved to another place): a
+/// fade of new detail it is in goes on ([`fade::of`]).
+pub(crate) fn exchange(handle: u64, key: [u32; 14], first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, ops: Vec<Op>) {
+    exchange_faded(handle, key, first, shape, hosted, ops, fade::of(handle));
+}
+
+/// [`exchange`] by a texture whose new detail fades in from `fade`.
+fn exchange_faded(
+    handle: u64,
+    key: [u32; 14],
+    first: u32,
+    shape: Arc<Shape>,
+    hosted: Arc<Hosted>,
+    mut ops: Vec<Op>,
+    fade: fade::Shown,
+) {
     ops.push(Op::Shows { handle, hosted: hosted.clone() });
     add(EXCHANGED, 1);
-    OPS.publish(ops, || crate::texevents::handle_shows(handle, key, first, shape, hosted));
+    OPS.publish(ops, || crate::texevents::handle_shows_faded(handle, key, first, shape, hosted, fade));
 }
 
 #[cfg(test)]
@@ -2426,15 +2475,20 @@ struct Stored {
 
 static KEPT_BYTES_APPROX: AtomicU64 = AtomicU64::new(0);
 const TRIMMED_RECENT_CAP: usize = 2048;
+/// Between the covered and the others in [`Store::kept`]'s order.
+const KEPT_MIDDLE: u64 = 1 << 62;
 
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
 struct Store {
     by_name: HashMap<Name, Stored>,
-    /// The kept side, least recently kept first: by when, the name.
+    /// The kept side in the order it is dropped: least recently kept first,
+    /// but before them the textures a finer one of the store covers
+    /// ([`Store::finer`]), as those cost a card copy to have again and no read.
     kept: BTreeMap<u64, Name>,
     tick: u64,
+    covered: u64,
     kept_bytes: u64,
     /// Recently proactively-trimmed kept textures (`Name -> trimmed_moment`)
     /// for `made_again` thrash-backoff feedback.
@@ -2457,6 +2511,11 @@ impl Store {
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
+        if !self.by_name.contains_key(&name) && finer_on() && !kept_check() && self.finer(name, key).is_some() {
+            // (Made of the finer one, not read: dropping it lost nothing.)
+            add(NOT_FOUND, 1);
+            return None;
+        }
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
             if let Some(trimmed_at) = self.trimmed_recent.remove(&name) {
@@ -2527,6 +2586,33 @@ impl Store {
         true
     }
 
+    /// The texture of `name`'s content that has `name`'s levels and more, the
+    /// one with the fewest: its first level and the texture. Not a volume's.
+    fn finer(&self, name: Name, key: &[u32; 14]) -> Option<(u32, Arc<Hosted>)> {
+        if key[0] == D3D12_RESOURCE_DIMENSION_TEXTURE3D.0 as u32 {
+            return None;
+        }
+        (0..name.first).rev().find_map(|first| {
+            let s = self.by_name.get(&Name { first, ..name })?;
+            (s.key == *key && !s.hosted.unmade()).then(|| (first, s.hosted.clone()))
+        })
+    }
+
+    fn is_covered(&self, name: Name) -> bool {
+        finer_on() && self.by_name.get(&name).is_some_and(|s| self.finer(name, &s.key).is_some())
+    }
+
+    /// The next place in [`Store::kept`]: last, or for a covered one first.
+    fn place(&mut self, covered: bool) -> u64 {
+        if covered {
+            self.covered += 1;
+            KEPT_MIDDLE - self.covered
+        } else {
+            self.tick += 1;
+            KEPT_MIDDLE + self.tick
+        }
+    }
+
     /// One user of `name`'s texture `hosted` lets it go (a handle released,
     /// another texture shown in its place, a found change discarded). With
     /// none left it is kept, if the host made it; else it leaves the store.
@@ -2540,13 +2626,21 @@ impl Store {
             self.by_name.remove(&name);
             return;
         };
-        self.tick += 1;
-        (s.since, s.bytes, s.kept_moment) = (self.tick, bytes, crate::host::moment());
-        self.kept.insert(self.tick, name);
+        self.keep(name, bytes);
+        self.trim();
+    }
+
+    /// `name`'s texture, of `bytes`, has no user any more: the kept side's.
+    fn keep(&mut self, name: Name, bytes: u64) {
+        let covered = self.is_covered(name);
+        let since = self.place(covered);
+        if let Some(s) = self.by_name.get_mut(&name) {
+            (s.since, s.bytes, s.kept_moment) = (since, bytes, crate::host::moment());
+        }
+        self.kept.insert(since, name);
         self.kept_bytes += bytes;
         KEPT_BYTES_APPROX.store(self.kept_bytes, Relaxed);
         add(KEPT_ENTERED, 1);
-        self.trim();
     }
 
     /// Drops kept textures, least recently kept first, until the host
@@ -2594,6 +2688,9 @@ impl Store {
             f.target(), kept_cap(), crate::heaps::large_card(dedicated) && kept_large_card_ram_ok(), dedicated,
             kept_mid_enabled(),
         );
+        if kept_cap().is_none() && kept_room_enabled() {
+            self.limit = kept_limit_room(self.limit, self.kept_bytes, f.used, f.target(), f.reserve(), dedicated);
+        }
         KEPT_LIMIT_APPROX.store(self.limit, Relaxed);
         measure(Detail::TrimLimit, || self.trim_to_limit(frame));
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -2625,6 +2722,7 @@ impl Store {
                 && let Some((_, name)) = self.kept.first_key_value()
                 && let Some(s) = self.by_name.get(name)
                 && frame.saturating_sub(s.kept_moment >> 32) < 30
+                && !self.is_covered(*name)
             {
                 break;
             }
@@ -2666,7 +2764,7 @@ impl Store {
     }
 
     fn trim_cache(&mut self, frame: u64, detail: bool) {
-        let cutoff = self.tick;
+        let cutoff = KEPT_MIDDLE + self.tick;
         while self.limit == 0 || self.kept_bytes > self.limit {
             if detail && self.defer_detail(frame, cutoff) {
                 continue;
@@ -2682,7 +2780,7 @@ impl Store {
     // ordinary cache replacement. Never refresh the original release age.
     fn defer_detail(&mut self, frame: u64, cutoff: u64) -> bool {
         let Some((&since, &name)) = self.kept.first_key_value() else { return false };
-        if self.limit == 0 || since > cutoff || name.first > 1 || self.kept.len() < 2 {
+        if self.limit == 0 || since > cutoff || name.first > 1 || self.kept.len() < 2 || self.is_covered(name) {
             return false;
         }
         let Some(s) = self.by_name.get(&name) else { return false };
@@ -2727,12 +2825,15 @@ impl Store {
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (&since, &name) = self.kept.first_key_value()?;
-        if self.again.active() && self.pass_over(name, since, frame) {
+        let covered = self.is_covered(name);
+        if covered {
+            popin::covered_dropped();
+        } else if self.again.active() && self.pass_over(name, since, frame) {
             return Some(0);
         }
         let (_, name) = self.kept.pop_first()?;
         let bytes = self.drop_named(frame, name)?;
-        if self.again.active() {
+        if self.again.active() && !covered {
             self.again.dropped((name.path, name.index, name.first), crate::keptagain::now_ms());
             self.hold_share();
         }
@@ -2771,12 +2872,11 @@ impl Store {
     fn rotate_kept(&mut self, name: Name, since: u64) {
         self.passes.1 += 1;
         self.kept.remove(&since);
-        self.tick += 1;
-        let tick = self.tick;
+        let place = self.place(false);
         if let Some(s) = self.by_name.get_mut(&name) {
-            s.since = tick;
+            s.since = place;
         }
-        self.kept.insert(tick, name);
+        self.kept.insert(place, name);
     }
 
     fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
@@ -2937,6 +3037,46 @@ fn kept_limit_tiered(target: u64, cap: Option<u64>, large_card: bool, dedicated:
     }
 }
 
+/// [`kept_limit_tiered`]'s limit `base`, raised by the room there really is
+/// (`LARP_KEPT_ROOM`, default on): what the card has free under the target
+/// less the reserve and a margin, on top of what is kept now (`used` counts
+/// it). On a 10 GB card the fixed ~650 MB dropped 6,700 to 17,200 textures in
+/// 30 s of play, up to 81% of them asked for again, with 200 to 1,400 MB of
+/// the card unused all the time. As the use of the rest rises the room goes to
+/// none and the limit stands at what is kept; from there [`Store::trim`] drops
+/// kept textures to the reserve near the target as before, so nothing here
+/// holds memory something else asks for.
+///
+/// A card of 9 GiB or more under the large tier may keep a quarter of its
+/// target, at most 2 GiB. One of 7 to 9 GiB (8 GB cards) a twelfth, and only
+/// room left by a second reserve; smaller and larger cards keep their limit.
+fn kept_limit_room(base: u64, kept: u64, used: u64, target: u64, reserve: u64, dedicated: u64) -> u64 {
+    let (margin, most) = if dedicated < crate::heaps::TINY_CARD || crate::heaps::large_card(dedicated) {
+        return base;
+    } else if dedicated >= KEPT_MID_MIN_VRAM {
+        (128 << 20, (target / 4).min(KEPT_LARGE_CARD))
+    } else {
+        (reserve + (128 << 20), target / 12)
+    };
+    // (Under the large tier's limit, which is told by its value.)
+    let most = most.min(KEPT_LARGE_CARD - 1).max(base);
+    let room = target.saturating_sub(reserve + margin).saturating_sub(used);
+    kept.saturating_add(room).clamp(base, most)
+}
+
+pub(crate) fn kept_room_enabled() -> bool {
+    static ROOM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool_default_on(&ROOM, "LARP_KEPT_ROOM", "the kept mip cache uses the card's free room")
+}
+
+/// `LARP_KEPT_FINER` (default on): levels the store has in a finer texture
+/// of the same content are copied out of it on the card instead of read, and
+/// kept textures a finer one covers are dropped first.
+fn finer_on() -> bool {
+    static FINER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool_default_on(&FINER, "LARP_KEPT_FINER", "coarser mip sets made of a finer kept one")
+}
+
 fn kept_mid_enabled() -> bool {
     static MID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     crate::perf_flags::env_bool_default_on(&MID, "LARP_KEPT_MID_LIMIT", "a larger kept mip cache on 9-19 GB cards")
@@ -3001,7 +3141,7 @@ fn parse_kept_floor(value: Option<&str>) -> u64 {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, kept_limit_tiered, parse_kept_cap, parse_kept_floor, parse_precreate_flag};
+    use super::{kept_limit, kept_limit_tiered, parse_kept_cap, parse_kept_floor, parse_precreate_flag, kept_limit_room, KEPT_LARGE_CARD};
 
     #[test]
     fn large_kept_limit_requires_ram_and_commit_with_hysteresis() {
@@ -3054,6 +3194,31 @@ mod kept_cap_tests {
         assert_eq!(kept_limit_tiered(20 << 30, None, false, 24 << 30, true), 512 << 20);
         // The default floor stays under the mid limit, so pressure can still drain it.
         assert!(parse_kept_floor(None) < kept_limit_tiered(8378 << 20, None, false, gb10, true));
+    }
+
+    #[test]
+    fn the_free_room_raises_the_limit_and_never_past_the_reserve() {
+        const MIB: u64 = 1 << 20;
+        // The owner's 10 GB card in play: 8,395 MB of budget.
+        let (target, reserve, card) = (7_870 * MIB, 525 * MIB, 10_051 * MIB);
+        let base = kept_limit_tiered(target, None, false, card, true);
+        let limit = |kept, used| kept_limit_room(base, kept, used, target, reserve, card);
+        assert_eq!(limit(600 * MIB, 6_500 * MIB), (600 + 7_870 - 525 - 128 - 6_500) * MIB);
+        assert_eq!(limit(1_900 * MIB, 5_000 * MIB), target / 4, "at most a quarter");
+        // Filling the room does not move the limit; with none left it stands.
+        assert_eq!(limit(1_000 * MIB, 6_900 * MIB), limit(600 * MIB, 6_500 * MIB));
+        assert_eq!(limit(900 * MIB, 7_300 * MIB), 900 * MIB);
+        assert_eq!(limit(300 * MIB, 7_800 * MIB), base, "never under the old limit");
+        // An 8 GB card: a twelfth, and only past a second reserve.
+        let (target, reserve, card) = (6_560 * MIB, 437 * MIB, 8_000 * MIB);
+        let base = kept_limit_tiered(target, None, false, card, true);
+        let limit = |kept, used| kept_limit_room(base, kept, used, target, reserve, card);
+        assert_eq!(limit(270 * MIB, 5_600 * MIB), base);
+        assert_eq!(limit(270 * MIB, 5_400 * MIB), (270 + 6_560 - 2 * 437 - 128 - 5_400) * MIB);
+        assert_eq!(limit(270 * MIB, 3_000 * MIB), target / 12);
+        // Tiny and large cards keep theirs.
+        assert_eq!(kept_limit_room(192 * MIB, 0, 0, 5_000 * MIB, 256 * MIB, 6_000 * MIB), 192 * MIB);
+        assert_eq!(kept_limit_room(KEPT_LARGE_CARD, 0, 0, 22_000 * MIB, 1_024 * MIB, 24_000 * MIB), KEPT_LARGE_CARD);
     }
 
     #[test]
@@ -3935,6 +4100,99 @@ mod compaction_tests {
         assert!(store.enter(n(1), [0; 14], &re_hosted, None));
         assert!(store.by_name[&n(1)].back, "re-entered trimmed mip must carry back=true protection");
         drop(h_held);
+    }
+
+    /// A texture under `name` that one user has just let go.
+    fn let_go_of(store: &mut Store, name: Name, bytes: u64) {
+        assert!(store.enter(name, [0; 14], &Hosted::for_test(1), None));
+        store.limit = u64::MAX;
+        store.by_name.get_mut(&name).unwrap().users = 0;
+        store.keep(name, bytes);
+    }
+
+    #[test]
+    fn a_coarser_copy_goes_before_the_finest_of_every_content() {
+        let mut store = Store { again: crate::keptagain::Guard::forced(true), ..Store::default() };
+        let n = |path, first| Name { path, index: 0, first };
+        // Each content is let go coarse first, as a texture that grows is.
+        for path in 0..3 {
+            for first in [3, 2, 0] {
+                let_go_of(&mut store, n(path, first), 1 << 20);
+            }
+        }
+        // (The coarse ones came before their finer ones: covered now, not when let go.)
+        assert!(store.is_covered(n(1, 3)) && store.is_covered(n(1, 2)) && !store.is_covered(n(1, 0)));
+        let_go_of(&mut store, n(0, 1), 1 << 20);
+        assert_eq!(store.kept.first_key_value().map(|(_, &name)| name), Some(n(0, 1)), "covered: first to go");
+        let mut order = Vec::new();
+        while let Some((_, &name)) = store.kept.first_key_value() {
+            order.push(name);
+            store.drop_oldest(1);
+        }
+        assert_eq!(order[0], n(0, 1));
+        assert!(order.iter().position(|&x| x == n(0, 0)) > order.iter().position(|&x| x == n(0, 2)));
+        assert_eq!(store.kept_bytes, 0);
+    }
+
+    #[test]
+    fn levels_a_finer_texture_has_are_copied_and_not_read() {
+        let key = [3, 0, 0, 0, 64, 0, 64, (7 << 16) | 1, 28, 1, 0, 0x109, 0, 0];
+        let content = Content { path: 3, index: 2 };
+        let record = |first| Record {
+            range: Range {
+                kind: Kind::Whole, texinfo: 0, class: 0, desc: key, first, size: 1 << 16, cpu_read: false, shifted: false,
+                content: Some(content),
+            },
+            key,
+            shown: None,
+            shown_name: None,
+            shown_whole: false,
+            shown_hashes: None,
+            target: first,
+            changes: VecDeque::new(),
+            next_change: 0,
+            cpu_slices: BTreeMap::new(),
+            cpu_image: None,
+            loaded: None,
+        };
+        let mut store = Store::default();
+        let shape = crate::texevents::handle_shape(&key, 1).unwrap();
+        let fine = Hosted::for_handle(&shape).unwrap();
+        let name = |first| Name { path: 3, index: 2, first };
+        store.enter(name(1), key, &fine, None);
+
+        let mut r = record(3);
+        let levels = levels_of(&r);
+        open_change(&mut store, &mut r, 3, (3, levels), popin::Class::First);
+        let c = r.changes.pop_front().unwrap();
+        assert!(!c.found && c.finer.is_some() && c.new == (3, 3));
+        let made = c.hosted.clone().unwrap();
+        let mut ops = Vec::new();
+        complete(&mut store, HANDLE, &mut r, c, |_, _, first, _, hosted, o| {
+            assert!(first == 3 && Arc::ptr_eq(&hosted, &made));
+            ops = o;
+        });
+        let [Op::Copy { from, into, subresources }] = &ops[..] else { panic!("one card copy") };
+        assert!(Arc::ptr_eq(from, &fine) && Arc::ptr_eq(into, &made));
+        let (fine_base, coarse_base) = (shape.levels().0, crate::texevents::handle_shape(&key, 3).unwrap().levels().0);
+        let expected: Vec<_> = (3..levels).map(|l| (l - fine_base, l - coarse_base)).collect();
+        assert_eq!(*subresources, expected);
+        assert!(r.shown_whole && r.shown_name == Some(name(3)), "whole, and the store's");
+
+        // The very levels, or finer ones than the store has: as before.
+        open_change(&mut store, &mut r, 1, (1, 3), popin::Class::Sharper);
+        assert!(r.changes.back().is_some_and(|c| c.found && c.finer.is_none()));
+        let mut r = record(0);
+        open_change(&mut store, &mut r, 0, (0, levels), popin::Class::First);
+        assert!(r.changes.back().is_some_and(|c| !c.found && c.finer.is_none() && c.new == (0, levels)));
+        // A drop in place keeps levels its handle has: copied from its own.
+        let mut r = record(4);
+        open_change(&mut store, &mut r, 4, (4, 4), popin::Class::Softer);
+        assert!(r.changes.back().is_some_and(|c| c.finer.is_none()));
+        // Another description under the name is no source.
+        let other = Name { path: 9, ..name(1) };
+        store.enter(other, [1; 14], &fine, None);
+        assert!(store.finer(Name { first: 5, ..other }, &key).is_none());
     }
 
     #[test]

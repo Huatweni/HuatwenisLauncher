@@ -1483,7 +1483,7 @@ pub fn beer_rr_env(vars: &mut Map<String>) {
     }
 }
 
-/// Volume of the startup sound and the loading screen song in percent, unless the player sets
+/// Volume of the bootup sound and the loading screen music in percent, unless the player sets
 /// another. Always told to the engine, whose own default of 25 came out twice as loud as the
 /// title's start menu in the song's full parts.
 pub const MUSIC_VOLUME: &str = "15";
@@ -1513,6 +1513,8 @@ pub fn v07_env(root: &Path, cfg: &LmbConfig, host: &Host) -> Result<(Map<String>
     );
 
     out.insert("LARP_LOADING_SONG_VOLUME".into(), MUSIC_VOLUME.into());
+    // The line under the shader screen that says to press Enter.
+    out.insert("LARP_START_HINT".into(), "0".into());
 
     // Addons -> LARP_OWNED
     let addons = cfg.owned_addon_ids();
@@ -2119,6 +2121,21 @@ mod tests {
         cfg.overrides.insert("LARP_LOADING_SONG_VOLUME".into(), "60".into());
         let (vars, _) = v07_env(root.path(), &cfg, &Host::default())?;
         assert_eq!(vars["LARP_LOADING_SONG_VOLUME"], "60");
+        Ok(())
+    }
+
+    #[test]
+    fn the_press_enter_hint_is_off_unless_the_player_turns_it_on() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut cfg = LmbConfig::default();
+        let (vars, _) = v07_env(root.path(), &cfg, &Host::default())?;
+        assert_eq!(vars["LARP_START_HINT"], "0");
+        assert!(!vars.contains_key("LARP_LOADING_SONG"));
+        cfg.overrides.insert("LARP_START_HINT".into(), "1".into());
+        cfg.overrides.insert("LARP_LOADING_SONG".into(), "0".into());
+        let (vars, _) = v07_env(root.path(), &cfg, &Host::default())?;
+        assert_eq!(vars["LARP_START_HINT"], "1");
+        assert_eq!(vars["LARP_LOADING_SONG"], "0");
         Ok(())
     }
 

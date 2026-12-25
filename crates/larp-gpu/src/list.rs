@@ -3541,7 +3541,10 @@ extern "system" fn execute_indirect(
         note_indirect_drop(this, None, Reason::InvalidSignature);
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
+    let address = crate::resource::buffer_bytes(arguments).and_then(|(p, _)| {
+        let start = p as u64;
+        Some((start, start.checked_add(offset)?))
+    });
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
@@ -3551,7 +3554,7 @@ extern "system" fn execute_indirect(
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         let mut ran = false;
         with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            ran = s.execute_indirect_in_buffer(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
                 s.queried(list, ran);
             }
@@ -3587,7 +3590,7 @@ extern "system" fn execute_indirect(
             stride,
             ?args,
             max,
-            address = ?address.map(|a| format!("{a:#x}")),
+            address = ?address.map(|(_, a)| format!("{a:#x}")),
             counted = !count.is_null(),
             "indirect execution: dropped (said once per signature)"
         );

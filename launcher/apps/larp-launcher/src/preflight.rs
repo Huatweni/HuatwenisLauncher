@@ -35,15 +35,13 @@ pub struct HealthReport {
 /// - `<= 6656` (6 GB) -> `"low-end"`
 /// - `<= 8704` (8 GB) -> `"series-s"`
 /// - `<= 12800` (12 GB) -> `"series-x"`
-/// - `<= 18432` (16 GB) -> `"ps5-pro"`
-/// - `> 18432` (20-24+ GB) -> `"high-end"`
+/// - Over 12.5 GiB uses PS5 Pro.
 pub fn recommended_profile_for_vram(vram_mib: Option<usize>) -> &'static str {
     match vram_mib {
         Some(v) if v > 0 && v <= 6656 => "low-end",
         Some(v) if v > 0 && v <= 8704 => "series-s",
         Some(v) if v > 0 && v <= 12800 => "series-x",
-        Some(v) if v > 0 && v <= 18432 => "ps5-pro",
-        Some(v) if v > 18432 => "high-end",
+        Some(v) if v > 12800 => "ps5-pro",
         _ => "series-x",
     }
 }
@@ -646,7 +644,7 @@ mod tests {
         assert_eq!(recommended_profile_for_vram(Some(8704)), "series-s");
         assert_eq!(recommended_profile_for_vram(Some(12288)), "series-x");
         assert_eq!(recommended_profile_for_vram(Some(16384)), "ps5-pro");
-        assert_eq!(recommended_profile_for_vram(Some(24576)), "high-end");
+        assert_eq!(recommended_profile_for_vram(Some(24576)), "ps5-pro");
         assert_eq!(recommended_profile_for_vram(None), "series-x");
     }
 

@@ -7,10 +7,85 @@ pub(crate) const CHANGELOG: u32 = 1070;
 /// (version, date, changes), newest first. The first entry is this build's version.
 pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
     (
+        "2.2.0",
+        "25 Dec 2026",
+        &[
+            "Trees and larger plants change softly from their distant picture to the 3D model, and small plants no longer appear only when you are close. This works as far as video memory allows.",
+            "Fine textures arrive earlier and keep their detail for longer while driving, as far as memory allows.",
+            "Sun shadows stay visible at mid distance. On NVIDIA cards a faster program draws them, with the same picture.",
+            "DLSS frame generation on RTX 20 and 30 cards spaces its pictures evenly, which reduces the flicker between sharp and blocky while moving.",
+            "Street lamps in the distance light the ground and the mist again in the standard engines.",
+            "Ray Reconstruction stays active through brief delays to reduce flicker.",
+            "Very crowded views no longer write past the game's list of visible objects, which could crash it.",
+            "Music plays with the opening titles and while loading. The song is Inner Light by Elderbrook and Bob Moses. Your own MP3 files in the sfx folder stay as they are.",
+            "Sound has two new choices: Bootup sound (Music, SFX or Off) and Loading screen music (on or off).",
+            "Graphics groups the upscaler, frame generator and multiplier together, and Settings includes the F10 options.",
+            "The second round of shaders shows its progress. The hint to press Enter from the test builds is gone.",
+            "Coming from 2.1.8, the first start prepares shaders again. Coming from 2.1.9-rc.4 or rc.5, it does not.",
+        ],
+    ),
+    (
+        "2.1.9-rc.5",
+        "25 Dec 2026",
+        &[
+            "The startup sound and the loading song now come with the download and play by themselves. The song is Inner Light by Elderbrook and Bob Moses.",
+            "Your own MP3 files in the sfx folder stay as they are.",
+            "Both engines are unchanged. Updating from 2.1.9-rc.4 requires no shader rebuild.",
+        ],
+    ),
+    (
+        "2.1.9-rc.4",
+        "25 Dec 2026",
+        &[
+            "Trees and larger plants change softly from their distant picture to the 3D model, over 25 metres instead of 5.",
+            "Street lamps in the distance light the ground and the mist again in the standard engines. Before, their light went out as you moved away.",
+            "Very crowded views no longer write past the game's list of visible objects, which could crash it.",
+            "On NVIDIA cards the sun shadows are drawn by a faster program with the same picture. It saves about half a millisecond per frame on an RTX 3080 at 1440p.",
+            "Large ray-traced reflection passes run in parts instead of being cut off at high render resolutions.",
+            "The launcher's own frame generation waits until the picture it uses is finished.",
+            "Table copies are told apart by what they show, and memory requests wait for Windows to make room.",
+            "The first start after this update prepares shaders again.",
+            "VODKA has been discontinued. The credits now open with a thank you to everyone who worked on it.",
+        ],
+    ),
+    (
+        "2.1.9-rc.3",
+        "24 Dec 2026",
+        &[
+            "Graphics groups the upscaler, frame generator and multiplier together. Settings now includes the F10 graphics, HDR and overlay options.",
+            "Sound lets you choose separate MP3s for startup and loading. Setup and updates preserve your music.",
+            "On RTX 20 and 30 cards the generated pictures of DLSS frame generation are spaced evenly, which stops the flicker between sharp and blocky while moving.",
+            "Bushes, small palms and other small plants show their distant picture from afar instead of missing until you are close.",
+            "Ray Reconstruction keeps the surface data of the current frame when the game releases it early, so the picture should no longer break up for a moment while moving.",
+            "On RTX 20 and 30 cards DLSS frame generation comes first when Frame Warp is also on. Before, FSR generated the frames.",
+            "Older half-resolution menu settings now use the default size to prevent cropped menus and loading screens.",
+        ],
+    ),
+    (
+        "2.1.9-rc.2",
+        "24 Dec 2026",
+        &[
+            "Fine textures, trees and plants keep their detail for longer while driving, as far as memory allows.",
+            "The second round of shaders after you press Start shows its progress. It can take many minutes the first time.",
+            "After shaders compile, click the game window and press Enter or use Start or A on a controller. A new hint shows when input is ready.",
+            "Startup sound and loading music are included at 15% volume. Your own MP3 files in sfx still take priority.",
+        ],
+    ),
+    (
+        "2.1.9-rc.1",
+        "24 Dec 2026",
+        &[
+            "All four sun shadow maps stay at full size to keep shadows visible at mid distance.",
+            "Ray Reconstruction stays active through brief delays to reduce flicker.",
+            "Detail while driving requests finer textures earlier. Fade in detail blends in new textures once.",
+            "F9 shows render size, output size and upscaler.",
+        ],
+    ),
+    (
         "2.1.8",
         "23 Dec 2026",
         &[
-            "The opening titles play their built-in sound again. Add your own sfx\\bootup.mp3 to replace it.",
+            "Restored the startup sound when no custom file is present.",
             "Both engines are unchanged. Updating from 2.1.7 requires no shader rebuild.",
         ],
     ),
@@ -19,9 +94,6 @@ pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
         "23 Dec 2026",
         &[
             "Hitting and picking up have separate keys. With empty hands R only picks up, and left click or K hits. Switch: Separate hit and pick up. Reload, Grab person and Pick up can each be moved to another key.",
-            "The opening titles play sfx\\bootup.mp3. A missing file means silence.",
-            "A loading screen song, sfx\\loadingscreen.mp3, starts with the shader screen and fades out when the world appears. The usual loading sound is muted meanwhile. Switch: Loading screen song.",
-            "Startup and loading volume sets how loud both are. It starts at 15%.",
             "Distant buildings should keep their lit windows at night.",
             "Power lines and thin cables should stay whole with DLSS and FSR.",
             "Some ray-traced lighting read a number as a yes/no mask. That is fixed.",
@@ -39,15 +111,13 @@ pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
         "2.1.6",
         "23 Dec 2026",
         &[
-            "A hotfix for 2.1.5.",
-            "The opening titles have sound: a deep hit and a rising build as the text types out, leading into the shimmer. Turn off Startup sound to mute it.",
+            "Added a sound for the full title animation.",
         ],
     ),
     (
         "2.1.5",
         "23 Dec 2026",
         &[
-            "The first sweep of light over the title plays a short shimmer. Turn off Startup sound to mute it.",
             "Standard engines should fix issues with distant trees, window lighting, grainy reflections, glass reflections and dotted ray-traced shadows.",
             "Quick changes between upscaling modes now share a single history reset on standard engines.",
             "Standard engines can fall back to FSR frame generation if DLSS frame generation cannot start.",
@@ -237,7 +307,6 @@ pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
         &[
             "DLSS sharpening can now use RCAS, like VODKA, next to CAS and NIS. Pick it in Graphics or F10.",
             "Plain texture samplers are read correctly, a fix taken from the upstream project.",
-            "Optional pacing trials for 30, 40 or 45 real fps with frame generation: start the launcher with --play --profile pace-30, pace-40 or pace-45. Your settings stay as they are unless you use one.",
             "An optional guard (LARP_KEEP_LOCKED_BLOBS=1) keeps the shader cache safe when Windows has it locked. Off by default.",
         ],
     ),
@@ -266,9 +335,9 @@ pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
         "1.6.0",
         "19 Dec 2026",
         &[
-            "Crowd and traffic density (Graphics → Visuals), 25% to 150%. Both presets use 75%.",
+            "Crowd and traffic density (Graphics → Visuals), 25% to 150%.",
             "Audio → Game volume, 0% to 300%, for games that are too quiet. Music, speech and effects are set in the game's own Audio menu.",
-            "Controls: GTA V and RDR2 keyboard layouts, and your saved layouts, under Layout.",
+            "Choose a keyboard layout or use your own saved layout under Controls.",
             "Save import works with VODKA, LMB and other ports: an imported save goes in as the newest version (before, the game kept its own and deleted it). VODKA's saves are found on their own.",
             "The Compiling shaders bar sits at the top of the screen, and the game ignores clicks and keys until it's done.",
         ],
@@ -442,6 +511,10 @@ impl AppState {
             let top = first - self.scroll + row_h[..i / 2].iter().map(|h| h + gap).sum::<f32>();
             let latest = i == 0;
             let r = Rect::new(cx, top, w, row_h[i / 2]);
+            // The whole list has more letters than one frame can hold: draw what can be seen.
+            if r.bottom() < first - 4. || top > bottom {
+                continue;
+            }
             p.rect(r, PANEL.alpha(0.92), 16.);
             p.border(r, if latest { CYAN.alpha(0.7) } else { LINE }, if latest { 1.5 } else { 1. }, 16., None);
             if latest {

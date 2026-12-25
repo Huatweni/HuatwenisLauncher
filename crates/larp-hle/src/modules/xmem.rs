@@ -1572,15 +1572,33 @@ fn commit(base: usize, len: usize, slice: &Slice) -> Result<(), u32> {
     if pages.clone().all(|i| committed[i / 64].load(Acquire) >> (i % 64) & 1 != 0) {
         return Ok(());
     }
-    // SAFETY: `[base, base + len)` is a view of a reserved section.
-    if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
-        for i in pages {
-            committed[i / 64].fetch_or(1 << (i % 64), Release);
+    let done = with_waits(
+        || {
+            // SAFETY: `[base, base + len)` is a view of a reserved section.
+            if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+                return Ok(());
+            }
+            // SAFETY: VirtualAlloc just failed on this thread.
+            Err(unsafe { GetLastError() })
+        },
+        std::thread::sleep,
+    );
+    let code = match done {
+        Ok(waited) => {
+            for i in pages {
+                committed[i / 64].fetch_or(1 << (i % 64), Release);
+            }
+            if waited != 0 {
+                static WAITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let n = WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::warn!(n, waited, "physical pages: Windows was out of memory to commit and had some after a wait (ms)");
+                }
+            }
+            return Ok(());
         }
-        return Ok(());
-    }
-    // SAFETY: VirtualAlloc just failed on this thread.
-    let code = unsafe { GetLastError() };
+        Err(code) => code,
+    };
     let error = std::io::Error::from_raw_os_error(code as i32);
     if code == ERROR_COMMITMENT_LIMIT {
         let mut info = PERFORMANCE_INFORMATION {
@@ -1594,6 +1612,26 @@ fn commit(base: usize, len: usize, slice: &Slice) -> Result<(), u32> {
         tracing::warn!(len, %error, "physical pages: committing failed");
     }
     Err(code)
+}
+
+/// `commit` until it goes through, with the milliseconds waited: again after
+/// a short wait while Windows is out of memory to commit, 1.5 s in all.
+/// Windows makes a page file larger only once 90% of it is taken, which a
+/// burst of the title outruns, and the title ends without the memory. Any
+/// other error is final. (Pina Colada v42, from vodka #342.)
+fn with_waits(
+    mut commit: impl FnMut() -> Result<(), u32>,
+    mut wait: impl FnMut(std::time::Duration),
+) -> Result<u64, u32> {
+    let mut waited = 0;
+    for ms in [2, 5, 10, 20, 50, 100, 300, 1000] {
+        match commit() {
+            Err(ERROR_COMMITMENT_LIMIT) => wait(std::time::Duration::from_millis(ms)),
+            done => return done.map(|()| waited),
+        }
+        waited += ms;
+    }
+    commit().map(|()| waited)
 }
 
 fn commit_limit_message(
@@ -2043,6 +2081,26 @@ mod physical_page_tests {
             assert_eq!(XMemMapPhysicalPages(at(12), 2, std::ptr::null()), at(12));
             assert_eq!(XMemMapPhysicalPagesScatter(addresses.as_ptr(), addresses.len(), pages), 1);
         }
+    }
+
+    #[test]
+    fn a_commit_waits_only_for_memory_to_commit() {
+        let run = |answers: &[Result<(), u32>]| {
+            let (mut n, mut waits) = (0, 0);
+            let done = with_waits(
+                || {
+                    n += 1;
+                    answers[(n - 1).min(answers.len() - 1)]
+                },
+                |_| waits += 1,
+            );
+            (done, waits)
+        };
+        const FULL: Result<(), u32> = Err(ERROR_COMMITMENT_LIMIT);
+        assert_eq!(run(&[Ok(())]), (Ok(0), 0));
+        assert_eq!(run(&[FULL, FULL, Ok(())]), (Ok(7), 2));
+        assert_eq!(run(&[FULL, Err(8)]), (Err(8), 1));
+        assert_eq!(run(&[FULL]), (Err(ERROR_COMMITMENT_LIMIT), 8));
     }
 
     #[test]

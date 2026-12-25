@@ -26,6 +26,8 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+mod water;
+
 const INLINE_ROOT_CONSTS: usize = 16;
 
 /// Root 32-bit constants stored inline up to 16 DWORDs (64 B, zero heap
@@ -264,6 +266,15 @@ enum QuadN {
     TranslatedFirstStores,
     Made,
     MadeStage,
+}
+
+static MASKED_DRAWS: AtomicU64 = AtomicU64::new(0);
+static WHOLE_DRAWS: AtomicU64 = AtomicU64::new(0);
+
+/// Lifetime counts for draws requesting a quad mask (variant used, base fallback).
+/// A fallback can also mean incompatible geometry or failed shader translation.
+pub fn quad_draws() -> (u64, u64) {
+    (MASKED_DRAWS.load(Ordering::Relaxed), WHOLE_DRAWS.load(Ordering::Relaxed))
 }
 
 #[cfg(feature = "diagnostics")]
@@ -588,7 +599,6 @@ impl Default for PromoFastUseAt {
 #[derive(Default)]
 pub(crate) struct State {
     hud_radar_group: u8,
-    half_target: bool,
     null_flat_table: (u32, u64),
     promo_deltas: u32,
     promo_deltas_wide: [u32; 4],
@@ -632,7 +642,9 @@ pub(crate) struct State {
     target_views: Vec<crate::descriptor::RtvRecord>,
     depth_view: Option<crate::descriptor::RtvRecord>,
     viewports: Vec<D3D12_VIEWPORT>,
+    viewports_set: bool,
     scissors: Vec<RECT>,
+    scissors_set: bool,
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
@@ -732,7 +744,7 @@ pub(crate) struct State {
     /// standing tables whose stage strips shifts or must materialize byte views,
     /// keyed by `(built_chunk, built_offset, table_plan_ptr)` -> `(chunk, offset, len)`.
     own_cache_list: u64,
-    own_table_cache: crate::host::FastMap<(usize, u64, usize), (usize, u64, usize)>,
+    own_table_cache: crate::host::FastMap<(usize, u64, usize, u64), (usize, u64, usize)>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     transient_tables: Option<Box<TransientTables>>,
@@ -2021,6 +2033,26 @@ fn strip_table_words_shifts(words: &mut [u32]) {
 #[inline]
 fn should_strip_packed_shifts(packed_shifts: bool, words: &[u32]) -> bool {
     !packed_shifts && has_packed_shift(words)
+}
+
+/// What the views a stage's own copy of a table was made with are: which
+/// entries, as which class, and which record each held (its number and
+/// generation). An entry's word names where its bytes begin, not how many
+/// there are, so the table's own words do not tell a view from a longer one at
+/// the same place, and a copy made with the other would be read past its end or
+/// cut short. 0 for none.
+fn viewed_hash(viewed: &[(u32, ResourceType)], record: impl Fn(u32) -> Option<(u32, u32)>) -> u64 {
+    let mix = |h: u64, w: u64| (h.rotate_left(23) ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    viewed.iter().fold(0, |h, &(k, kind)| {
+        let class = match kind {
+            ResourceType::Srv => 1,
+            ResourceType::Uav => 2,
+            ResourceType::Cbv => 3,
+            _ => 4,
+        };
+        let (i, generation) = record(k).map_or((u64::MAX, 0), |(i, g)| (u64::from(i), u64::from(g)));
+        mix(mix(mix(h, u64::from(k) << 3 | class), i), generation + 1)
+    })
 }
 
 /// Stripping shift bits depends only on the immutable source placement.
@@ -4091,7 +4123,6 @@ impl State {
         use crate::host::Reuse;
         let State {
             hud_radar_group,
-            half_target,
             null_flat_table,
             promo_deltas,
             promo_deltas_wide,
@@ -4116,7 +4147,9 @@ impl State {
             target_views,
             depth_view,
             viewports,
+            viewports_set,
             scissors,
+            scissors_set,
             blend,
             stencil,
             depth_bounds,
@@ -4182,7 +4215,6 @@ impl State {
             crate::descriptor::release_dynamic(heap, first, n);
         }
         *hud_radar_group = 0;
-        *half_target = false;
         *null_flat_table = (0, 0);
         *promo_deltas = 0;
         *promo_deltas_wide = [0; 4];
@@ -4206,7 +4238,9 @@ impl State {
         target_views.reuse();
         *depth_view = None;
         viewports.reuse();
+        *viewports_set = false;
         scissors.reuse();
+        *scissors_set = false;
         *blend = None;
         *stencil = None;
         *depth_bounds = None;
@@ -4442,12 +4476,14 @@ impl State {
             Some(v) if v.rects == p.rects && v.mesh == p.mesh => {
                 #[cfg(feature = "diagnostics")]
                 quad_count(QuadN::Variant, 1);
+                MASKED_DRAWS.fetch_add(1, Ordering::Relaxed);
                 self.quad_bits = pixels;
                 v
             }
             _ => {
                 #[cfg(feature = "diagnostics")]
                 quad_count(QuadN::Whole, 1);
+                WHOLE_DRAWS.fetch_add(1, Ordering::Relaxed);
                 p
             }
         }
@@ -4633,13 +4669,13 @@ impl State {
         self.bind_cache[0].valid = false;
         self.bind_cache[1].valid = false;
         self.targets.clear();
-        self.half_target = false;
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
         let mut rtv_keys = [v2_bind::OmTargetKey::default(); v2_bind::MAX_RTVS];
         let mut cacheable = true;
-        let mut halves: [usize; 2] = [0, 0];
-        let watch_gbuffer = crate::gbuffer::watching();
+        let watch_rr = crate::gbuffer::watching();
+        let measure_scene = self.target_views.len() >= 6 && crate::dlss::hud::need_scene();
+        let watch_gbuffer = watch_rr || measure_scene;
         let mut gbuffer = ([0u32; 9], [0usize; 8]);
         for record in &self.target_views {
             let Some((texture, bounds)) = crate::resource::host_resource_with_bounds(record.resource) else {
@@ -4670,7 +4706,6 @@ impl State {
                 }
                 continue;
             };
-            halves[usize::from(crate::ui_half::is_halved(texture))] += 1;
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
@@ -4704,7 +4739,6 @@ impl State {
             let texture = crate::resource::host_resource(record.resource)?;
             let depth_desc = record.depth_desc();
             let handle = host.dsv(texture, depth_desc.as_ref())?;
-            halves[usize::from(crate::ui_half::is_halved(texture))] += 1;
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, depth_desc.as_ref());
             let (described, raw_desc) = record.view_key();
@@ -4719,9 +4753,13 @@ impl State {
         });
         if watch_gbuffer {
             gbuffer.0[8] = u32::from(self.depth != 0);
-            crate::gbuffer::targets_bound(&gbuffer.0, &gbuffer.1);
+            if measure_scene && crate::gbuffer::is_gbuffer(&gbuffer.0) {
+                crate::dlss::hud::scene(gbuffer.1[0]);
+            }
+            if watch_rr {
+                crate::gbuffer::targets_bound(&gbuffer.0, &gbuffer.1);
+            }
         }
-        self.half_target = crate::ui_half::rescales(halves);
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         let key_slice = &rtv_keys[..rtvs.len().min(v2_bind::MAX_RTVS)];
         emit_targets_dedup(list, &mut self.sent, &rtvs, dsv, key_slice, dsv_key, cacheable);
@@ -4753,6 +4791,7 @@ impl State {
             return false;
         }
         self.viewports.clear();
+        self.viewports_set = true;
         self.viewports.extend_from_slice(viewports);
         true
     }
@@ -4768,6 +4807,7 @@ impl State {
             return false;
         }
         self.scissors.clear();
+        self.scissors_set = true;
         self.scissors.extend_from_slice(rects);
         true
     }
@@ -4895,10 +4935,10 @@ impl State {
                 fast.set_om_empty();
             }
         }
-        if !self.viewports.is_empty() {
+        if self.viewports_set {
             crate::draw::viewports(list, &self.viewports);
         }
-        if !self.scissors.is_empty() {
+        if self.scissors_set {
             crate::draw::scissors(list, &self.scissors);
         }
         if let Some(factor) = self.blend {
@@ -8419,13 +8459,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
             list.mark_work();
-            self.with_half_ui(true, |rects, views| {
-                scissors(list, rects);
-                viewports(list, views);
-            }, || {
-                // SAFETY: an open list with everything set; list7 inherits ID3D12GraphicsCommandList6.
-                unsafe { list.list7.DispatchMesh(x, 1, 1) };
-            });
+            // SAFETY: an open list with everything set; list7 inherits ID3D12GraphicsCommandList6.
+            unsafe { list.list7.DispatchMesh(x, 1, 1) };
             if crate::mini_pix::active() {
                 let hp = crate::pipeline::host_pipeline(self.pipeline as This);
                 self.mini_pix_record_draw(list, "dm", hp, "ready", [x, 1, 1], false, None);
@@ -8784,7 +8819,7 @@ impl State {
             self.own_table_cache.clear();
         }
         let single_table_stage = plan.tables.len() == 1;
-        let mut last_own_cache_key: Option<(usize, u64, usize)> = None;
+        let mut last_own_cache_key: Option<(usize, u64, usize, u64)> = None;
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -8958,7 +8993,7 @@ impl State {
                 && !viewed.iter().any(|&(k, kind)| writes.at(k, kind) == Some(true))
                 && picks.is_empty()
                 && reach as usize <= len)
-                .then_some((b_chunk, b_offset, table_plan_ptr));
+                .then(|| (b_chunk, b_offset, table_plan_ptr, viewed_hash(&viewed, |k| crate::descriptor::read_view_record_key(table + u64::from(k) * 32))));
             if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 SCRATCH_VIEWED.with(|v| *v.borrow_mut() = viewed);
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: b_chunk, offset: b_offset, gpu: b_gpu, room: b_room });
@@ -11028,7 +11063,6 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
-            let half = hud.is_none() && frontend.is_none() && self.half_ui(list);
             list.mark_work();
             let pipeline = if crate::uber_guard::enabled() {
                 crate::pipeline::host_pipeline(self.pipeline as This)
@@ -11043,10 +11077,6 @@ impl State {
             }
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
-                viewports(list, &self.viewports);
-            }
-            if half {
-                scissors(list, &self.scissors);
                 viewports(list, &self.viewports);
             }
             #[cfg(feature = "diagnostics")]
@@ -11118,37 +11148,6 @@ impl State {
             bottom: (viewport.TopLeftY + r.bottom as f32 * viewport.Height / 2160.0).ceil() as i32,
         }).collect();
         scissors(list, &rects);
-    }
-
-    fn half_ui(&self, list: &HostList) -> bool {
-        self.set_half_ui(|rects, views| {
-            scissors(list, rects);
-            viewports(list, views);
-        })
-    }
-
-    fn set_half_ui(&self, set: impl FnOnce(&[RECT], &[D3D12_VIEWPORT])) -> bool {
-        if !self.half_target {
-            return false;
-        }
-        let rects: Vec<RECT> = self.scissors.iter().map(crate::ui_half::scissor).collect();
-        let halved: Vec<D3D12_VIEWPORT> = self.viewports.iter().map(crate::ui_half::viewport).collect();
-        set(&rects, &halved);
-        true
-    }
-
-    #[inline(never)]
-    fn with_half_ui(
-        &self,
-        rasterizes: bool,
-        mut set: impl FnMut(&[RECT], &[D3D12_VIEWPORT]),
-        run: impl FnOnce(),
-    ) {
-        let restore = rasterizes && self.set_half_ui(&mut set);
-        run();
-        if restore {
-            set(&self.scissors, &self.viewports);
-        }
     }
 
     fn hud_viewport(&mut self) -> Option<D3D12_VIEWPORT> {
@@ -11429,7 +11428,6 @@ impl State {
                 self.set_hud_scissors(list, viewport);
                 viewports(list, &[viewport]);
             }
-            let half = hud.is_none() && self.half_ui(list);
             list.mark_work();
             let pipeline = if crate::uber_guard::enabled() {
                 crate::pipeline::host_pipeline(self.pipeline as This)
@@ -11440,7 +11438,7 @@ impl State {
             self.run_uber(list, pipeline, false, || unsafe {
                 list.list.DrawIndexedInstanced(indices, instances, first, base, first_instance)
             });
-            if hud.is_some() || half {
+            if hud.is_some() {
                 scissors(list, &self.scissors);
                 viewports(list, &self.viewports);
             }
@@ -11525,12 +11523,23 @@ impl State {
         crate::pipeline::indirect_drop_identity(self.pipeline as This)
     }
 
-    #[inline(never)]
+    #[cfg(test)]
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
-        (kind, stride, max): (u32, u32, u32),
+        layout: (u32, u32, u32),
         arguments: u64,
+        count: Option<u64>,
+    ) -> bool {
+        self.execute_indirect_in_buffer(list, layout, (arguments, arguments), count)
+    }
+
+    #[inline(never)]
+    pub(crate) fn execute_indirect_in_buffer(
+        &mut self,
+        list: &HostList,
+        (kind, stride, max): (u32, u32, u32),
+        (buffer_start, arguments): (u64, u64),
         count: Option<u64>,
     ) -> bool {
         if max == 0 {
@@ -11647,6 +11656,15 @@ impl State {
             why("no host signature");
             return dropped(Reason::NoHostSignature);
         }
+        let water = if kind == DISPATCH && max == 1 && count.is_none() {
+            let records = water::Records { address: arguments, bytes: len, buffer_start };
+            self.water_arguments(p, &records, args.span())
+                .filter(|r| !r.needs_split || p.group_base.is_some())
+        } else {
+            None
+        };
+        let water_split = Self::water_split(water.as_ref(), p);
+        let arguments = water.as_ref().map_or(arguments, |r| r.address);
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
@@ -11661,15 +11679,20 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let exempt = based
             .and(p.stages.first())
-            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
+            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()))
+            .filter(|_| water_split.is_none());
         let split_param = if kind == DISPATCH && max == 1 && count.is_none() {
-            p.indirect_split
+            p.indirect_split.or(water_split)
         } else {
             None
         };
-        let split_n = split_param
-            .and(p.stages.first())
-            .and_then(|stage| crate::indirect::split_parts(stage.shader.hash.as_str()));
+        let split_n = if water_split.is_some() {
+            Some(crate::indirect::SPLIT)
+        } else {
+            split_param
+                .and(p.stages.first())
+                .and_then(|stage| crate::indirect::split_parts(stage.shader.hash.as_str()))
+        };
         let parts = split_param
             .zip(split_n)
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
@@ -11822,24 +11845,19 @@ impl State {
             self.sent.forget(true, *param);
             self.bind_cache[1].valid = false;
         } else {
-            self.with_half_ui(kind != DISPATCH, |rects, views| {
-                scissors(list, rects);
-                viewports(list, views);
-            }, || {
-                // SAFETY: an open list with its scratch buffer and host copies kept alive.
-                unsafe {
-                    with_host_signature(kind, stride, |signature| {
-                        list.list.ExecuteIndirect(
-                            signature,
-                            max,
-                            bounded,
-                            at,
-                            counter.as_ref().map(|(s, _)| &s.buffer),
-                            counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                        );
-                    });
-                }
-            });
+            // SAFETY: an open list with its scratch buffer and host copies kept alive.
+            unsafe {
+                with_host_signature(kind, stride, |signature| {
+                    list.list.ExecuteIndirect(
+                        signature,
+                        max,
+                        bounded,
+                        at,
+                        counter.as_ref().map(|(s, _)| &s.buffer),
+                        counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                    );
+                });
+            }
         }
         if gather.after {
             crate::barriers::sync_wait(list);
@@ -13582,6 +13600,30 @@ fn cbv_snapshot_len(declared: u64) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_tables_own_copy_is_told_from_one_made_with_another_view_at_the_same_place() {
+        let viewed = [(3, ResourceType::Srv), (9, ResourceType::Uav)];
+        let of = |i, g| viewed_hash(&viewed, |k| (k == 9).then_some((i, g)));
+        assert_eq!(viewed_hash(&[], |_| Some((1, 1))), 0);
+        assert_eq!(of(7, 1), of(7, 1));
+        // The view made again at its place, longer; another record; none.
+        assert_ne!(of(7, 1), of(7, 2));
+        assert_ne!(of(7, 1), of(8, 1));
+        assert_ne!(of(7, 1), viewed_hash(&viewed, |_| None));
+        assert_ne!(viewed_hash(&[(3, ResourceType::Srv)], |_| Some((7, 1))), viewed_hash(&[(3, ResourceType::Uav)], |_| Some((7, 1))));
+    }
+
+    #[test]
+    fn explicit_empty_raster_state_survives_until_clear() {
+        let mut state = super::State::default();
+        assert!(!state.viewports_set && !state.scissors_set);
+        state.cache_viewports(&[]);
+        state.cache_scissors(&[]);
+        assert!(state.viewports_set && state.scissors_set);
+        state.clear();
+        assert!(!state.viewports_set && !state.scissors_set);
+    }
+
+    #[test]
     fn a_cbv_snapshot_reads_no_further_than_its_declared_view() {
         assert_eq!(super::cbv_snapshot_len(0), None);
         assert_eq!(super::cbv_snapshot_len(16), Some(16));
@@ -14349,36 +14391,6 @@ mod stand_snapshot_tests {
         assert!(null_seen && cbv_seen);
         list.close();
         list.release();
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn mesh_and_graphics_indirect_scope_half_ui_raster_state() {
-    let mut state = State::default();
-    state.scissors.push(RECT { left: 10, top: 20, right: 3840, bottom: 2160 });
-    state.viewports.push(D3D12_VIEWPORT { Width: 3840.0, Height: 2160.0, MaxDepth: 1.0, ..Default::default() });
-    for (draw, rasterizes) in [("mesh", true), ("indirect graphics", true), ("indirect compute", false)] {
-        for half_target in [true, false] {
-            state.half_target = half_target;
-            let calls = std::cell::RefCell::new(Vec::new());
-            state.with_half_ui(
-                rasterizes,
-                |rects, views| {
-                    let [r] = rects else { panic!("expected one scissor") };
-                    let [v] = views else { panic!("expected one viewport") };
-                    calls.borrow_mut().push((r.left, r.top, r.right, r.bottom, v.Width, v.Height));
-                },
-                || calls.borrow_mut().push((0, 0, 0, 0, 0.0, 0.0)),
-            );
-            let ran = (0, 0, 0, 0, 0.0, 0.0);
-            let expected = if rasterizes && half_target {
-                vec![(5, 10, 1920, 1080, 1920.0, 1080.0), ran, (10, 20, 3840, 2160, 3840.0, 2160.0)]
-            } else {
-                vec![ran]
-            };
-            assert_eq!(calls.into_inner(), expected, "{draw}, half target: {half_target}");
-        }
     }
 }
 

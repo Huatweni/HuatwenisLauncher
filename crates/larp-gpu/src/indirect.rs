@@ -529,23 +529,44 @@ pub(crate) fn take_smart_split_stats() -> [u64; 2] {
 /// ([`bound_split`]), paired with how their bound scales with resolution.
 /// By hash, in order.
 const OVER: &[(&str, OverKind)] = &[
+    ("03e3e26783a5799b", OverKind::Tile16x16x4), // Darner: The ray budget cull (binned): with the screen at full-rate reflections
+    ("0873f80dd84a3c5c", OverKind::ByContent), // Darner: The shadow rays (mixed): by content
+    ("08e50a381bf0a55d", OverKind::ByContent), // Darner: The visibility-buffer rays (binned, shared): by content
     ("0ea6fac38d096770", OverKind::ByContent),          // DenoiseShadowMaskLDSPacked: by content
     // TrailMapBlitBlurCombineFade_indirect asks 65,536 groups at any size (VODKA #4224 / #2652):
     // one past the limit, so tire and footprint trails were dropped unsplit.
     ("0f303afc7d91c03a", OverKind::ByContent),          // TrailMapBlitBlurCombineFade_indirect
+    ("0fa0a1fcb90a8d21", OverKind::FinalGather16x16x8), // Darner: The visibility-buffer rays (shader binning): 8 groups a tile
     // Upstream 0.8.0 (#4224 follow-up): two more scattering passes that can exceed the limit.
     ("1a90e86251be0059", OverKind::ByContent),
     ("1f1fbd86759b3da2", OverKind::Tile8x8),            // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
     ("2dc364df5d3278b8", OverKind::FinalGather16x16x8), // FinalGather_0_1_1_0: 115,200 at 1440p
+    ("3257f01e42c55983", OverKind::FinalGather16x16x8), // Darner: The voxel resolve of traced hits: 8 groups a tile
     ("34992f2b65a789a5", OverKind::Tile16x16x4),        // TemporalResolve1_Alpha: 4 * ceil(W/16) * ceil(H/16)
+    ("381b0f5373ee35d4", OverKind::FinalGather16x16x8), // Darner: The resolve of traced hits from the visibility buffer: 8 groups a tile
+    ("381ef16494cc782d", OverKind::FinalGather16x16x8), // Darner: The visibility-buffer rays (shader binning, far field): 8 groups a tile
+    ("3b91b8b7fbd36f87", OverKind::FinalGather16x16x8), // Darner: The water resolve of traced hits from the G-buffer: 8 groups a tile
+    ("41d9434155880e8a", OverKind::ByContent), // Darner: The visibility-buffer rays (binned, mixed): by content
+    ("51ada146938b49a2", OverKind::ByContent), // Darner: The shadow rays (shared): by content
+    ("526c84818961beb6", OverKind::FinalGather16x16x8), // Darner: The voxel rays: 8 groups a tile
     ("559d9f0184e15fe3", OverKind::ByContent),          // TraceShadowRays_Checkerboard: by content
+    ("697f2629f7dc5be0", OverKind::ByContent), // Darner: The voxel rays (binned): by content
+    ("6d7fe7745ab9c6d8", OverKind::ByContent), // Darner: The visibility-buffer rays (binned, mixed, far field): with the screen
+    ("7168dd781ca7efb9", OverKind::Tile16x16x4), // Darner: The opaque ray pre-pass: with the screen
     ("71883e40620a567a", OverKind::Tile16x16x4),        // TemporalResolve2_Opaque_FrameStatistics: 4 * ceil(W/16) * ceil(H/16)
     ("731a39171b568298", OverKind::ByContent),
+    ("8e5d070d8d4793ea", OverKind::ByContent), // Darner: The visibility-buffer rays (binned, shared, far field): by content
     ("940c2635dc1312f4", OverKind::FinalGather16x16x8), // FinalGather_1_1_1_0: 115,200 at 1440p
+    ("a6478bc7f3711c07", OverKind::FinalGather16x16x8), // Darner: The opaque resolve of traced hits from the G-buffer: 8 groups a tile
     ("b96880482a17f632", OverKind::Tile8x8),            // ProjDecalReduceClassification_Vectorized
+    ("bb85ae39b74872a7", OverKind::FinalGather16x16x8), // Darner: The alpha resolve of traced hits from the G-buffer: 8 groups a tile
     ("c4183d3cbee28e8e", OverKind::Tile8x8),            // ProjDecalResolve_Vectorized
     ("cad2edef5ecea3ba", OverKind::Tile8x8),            // Transmission: 129,600 at 2160p
+    ("d2b169b82f67ec5b", OverKind::Tile16x16x4), // Darner: The alpha ray pre-pass: with the screen
+    ("dd411d22d78b3625", OverKind::Tile16x16x4), // Darner: The ray bin builder: with the screen
     ("e4a9f58e3acfcf7b", OverKind::Tile8x8),            // ProjDecalResolve_Scalarized
+    ("f22a76fcb967ee59", OverKind::ByContent), // Darner: The screen-probe rays (binned, mixed, far field): with the screen
+    ("f41afb810c1e29c6", OverKind::FinalGather16x16x8), // Darner: The shader bin builder: 8 groups a tile
 ];
 
 /// Number of [`PART`]-group parts required for `kind` at output `width x height`

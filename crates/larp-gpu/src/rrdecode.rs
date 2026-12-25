@@ -241,6 +241,7 @@ pub(crate) fn failed() -> bool {
 /// Retires cached RR decode output textures through the host GPU fence when
 /// the last upscaler context is destroyed (reclaiming up to ~215 MiB at 4K).
 pub(crate) fn clear() {
+    *DECODED.lock().unwrap_or_else(|e| e.into_inner()) = None;
     if let Some(old) = OUTPUTS.lock().unwrap_or_else(|e| e.into_inner()).take() {
         crate::host::retire(old);
     }
@@ -302,6 +303,33 @@ unsafe impl Send for Outputs {}
 unsafe impl Sync for Outputs {}
 
 static OUTPUTS: Mutex<Option<Arc<Outputs>>> = Mutex::new(None);
+/// The title frame [`OUTPUTS`] were last decoded in and whether they had a hit distance.
+static DECODED: Mutex<Option<(u64, bool)>> = Mutex::new(None);
+/// Title frames the last decode may stand in for ([`last`]).
+const STAND_IN_FRAMES: u64 = 4;
+
+fn stands_in(decoded: u64, now: u64) -> bool {
+    now.saturating_sub(decoded) <= STAND_IN_FRAMES
+}
+
+/// The guides decoded for the frame before, for one whose own the title has let go of before its
+/// upscaling (its albedo target taken to the undefined layout, seen about every 20 s): a frame old
+/// they are nearly right, where Super Resolution for that frame began both histories again.
+/// They rest in [`READ`]; `list` holds them.
+pub(crate) fn last(list: &crate::host::HostList, size: [u32; 2]) -> Option<(Arc<Outputs>, bool)> {
+    let (frame, has_hit) = (*DECODED.lock().unwrap_or_else(|e| e.into_inner()))?;
+    if !stands_in(frame, crate::frame::current()) {
+        return None;
+    }
+    let outputs = OUTPUTS.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|o| o.size == size)?;
+    list.hold(Box::new(outputs.clone()));
+    static USED: AtomicUsize = AtomicUsize::new(0);
+    let used = USED.fetch_add(1, Ordering::Relaxed) + 1;
+    if used <= 4 || used.is_power_of_two() {
+        tracing::info!(used, "DLSS Ray Reconstruction: a guide was gone, the last frame's guides stood in");
+    }
+    Some((outputs, has_hit))
+}
 struct Heaps(Vec<ID3D12DescriptorHeap>);
 // SAFETY: as above.
 unsafe impl Send for Heaps {}
@@ -388,6 +416,7 @@ pub(crate) fn record(
                     specular: output(device, size)?,
                     hit_distance: output_as(device, size, DXGI_FORMAT_R16_FLOAT)?,
                 });
+                *DECODED.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 // The old ones go once the lists that named them have run.
                 *slot = Some(made.clone());
                 made
@@ -516,6 +545,7 @@ pub(crate) fn record(
         list.keep(&hit.texture);
         list.hold(Box::new(hit.lease));
     }
+    *DECODED.lock().unwrap_or_else(|e| e.into_inner()) = Some((crate::frame::current(), has_hit));
     Ok((outputs, has_hit))
 }
 
@@ -550,6 +580,12 @@ mod tests {
         if let Err(e) = crate::host::compile(&source(), s!("larp_rr_decode"), s!("cs_5_1")) {
             panic!("{e}");
         }
+    }
+
+    #[test]
+    fn the_last_guides_stand_in_for_a_few_frames_only() {
+        assert!(stands_in(100, 100) && stands_in(100, 100 + STAND_IN_FRAMES));
+        assert!(!stands_in(100, 101 + STAND_IN_FRAMES));
     }
 
     #[test]

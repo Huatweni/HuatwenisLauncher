@@ -64,6 +64,7 @@ pub mod dlss;
 pub mod dlssfg;
 mod present_queue;
 mod gbuffer;
+mod guidekeep;
 mod rrdecode;
 pub mod rrhit;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
@@ -97,6 +98,7 @@ mod cullfirst;
 pub mod descriptor;
 pub mod device;
 mod draw;
+pub use draw::quad_draws;
 pub use draw::set_defer_heap_pass;
 mod perf_flags;
 pub use perf_flags::opt_fence_wait;

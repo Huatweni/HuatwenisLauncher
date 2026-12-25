@@ -6,6 +6,23 @@ use smoke::{click, fixture, frame};
 use std::sync::{Mutex, atomic::AtomicBool};
 
 #[test]
+fn driving_switches_roundtrip_independently() {
+    for (name, env) in [("driving_detail", "LARP_DRIVING_DETAIL"), ("mip_fade", "LARP_MIP_FADE")] {
+        let row = &ROWS[key(name)];
+        let mut cfg = LmbConfig::default();
+        cfg.graphics.view_distance = "0.80".into();
+        assert_eq!((row.get)(&cfg), "on");
+        (row.set)(&mut cfg, "off");
+        cfg = LmbConfig::parse(&cfg.serialize()).unwrap();
+        assert_eq!((row.get)(&cfg), "off");
+        assert_eq!(cfg.overrides[env], "0");
+        assert_eq!(cfg.graphics.view_distance, "0.80");
+        (row.set)(&mut cfg, "on");
+        assert!(!cfg.overrides.contains_key(env));
+    }
+}
+
+#[test]
 fn first_person_fov_roundtrip() {
     let row = &ROWS[key("first_person_fov")];
     let mut cfg = LmbConfig::default();
@@ -377,7 +394,7 @@ fn section_keys(a: &AppState, section: Section) -> Vec<&'static str> {
 }
 
 #[test]
-fn graphics_core_is_three_plain_rows_and_the_rest_lives_in_advanced() -> Result<()> {
+fn graphics_core_groups_upscalers_and_frame_generation() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
     a.hw.vendor = Some(0x10de);
@@ -394,15 +411,15 @@ fn graphics_core_is_three_plain_rows_and_the_rest_lives_in_advanced() -> Result<
             Item::Head(Section::Core),
             Item::Row(key("upscaler")),
             Item::Row(key("upscaler_mode")),
+            Item::Row(key("frame_generator")),
             Item::Row(key("frame_generation")),
-            Item::Head(Section::Visuals),
         ]
     );
     let titles: Vec<_> = section_keys(&a, Section::Core)
         .iter()
         .map(|k| ROWS[key(k)].title)
         .collect();
-    assert_eq!(titles, ["Upscaler", "Upscaling quality", "Frame generation"]);
+    assert_eq!(titles, ["Upscaler", "Upscaling quality", "Frame generator", "Frame generation multiplier", "NVIDIA DLSS backend", "XeSS frame generation", "MFG Unlocker"]);
     let multipliers: Vec<_> = a
         .choices(key("frame_generation"))
         .into_iter()
@@ -419,18 +436,20 @@ fn graphics_core_is_three_plain_rows_and_the_rest_lives_in_advanced() -> Result<
             "heatwave",
             "motion_blur",
             "view_distance",
+            "driving_detail",
+            "mip_fade",
             "crowd_density",
             "traffic_density",
             "movies",
             "ultimate_edition",
             "vice_city_pack",
             "extra_ids",
-            "exposure",
+            "exposure", "upscaler_stabilise", "texture_bias", "taa", "motion_blur_limit",
         ]
     );
     assert_eq!(a.items().last(), Some(&Item::Head(Section::Advanced)));
     assert!(section_keys(&a, Section::Advanced).is_empty());
-    for name in ["frame_generator", "rr_mode", "reflex"] {
+    for name in ["rr_mode", "reflex"] {
         assert!(a.row_activate(key(name), 1, None).is_err(), "{name} reachable while collapsed");
     }
     a.focus = ADV_TOGGLE;
@@ -439,7 +458,7 @@ fn graphics_core_is_three_plain_rows_and_the_rest_lives_in_advanced() -> Result<
     frame(&mut a)?;
     click(&mut a, ADV_TOGGLE)?;
     let advanced = section_keys(&a, Section::Advanced);
-    for name in ["frame_generator", "rr_mode", "reflex"] {
+    for name in ["rr_mode", "reflex"] {
         assert!(advanced.contains(&name), "{name} missing from Advanced");
         assert_eq!(ROWS[key(name)].section, Section::Advanced);
     }
@@ -769,7 +788,7 @@ fn rc1_graphics_rows_use_native_labels_and_choices() {
         ("rr_mode", "Ray Reconstruction quality"),
         ("rt_ultra", "Ray tracing quality"),
         ("rt_gi_ultra", "Ultra ray-traced GI"),
-        ("streamline", "Frame gen backend"),
+        ("streamline", "NVIDIA DLSS backend"),
         ("dlss_preset", "DLSS model preset"),
         ("sharpen_mode", "Sharpening mode"),
     ] {
@@ -781,7 +800,7 @@ fn rc1_graphics_rows_use_native_labels_and_choices() {
     );
     assert_eq!(
         ROWS[key("dlss_preset")].choices(),
-        [("default", "Auto"), ("k", "K"), ("m", "M"), ("l", "L")]
+        [("default", "Auto"), ("k", "K"), ("m", "M"), ("l", "L"), ("j", "J")]
     );
     assert_eq!(ROWS[key("dlss_preset")].label("j"), "J");
     assert_eq!(key("sharpening") + 1, key("sharpen_mode"));
@@ -1377,7 +1396,7 @@ fn disabled_row_click_only_focuses_and_stale_frame_is_rejected() -> Result<()> {
         Ok(())
     })?;
     settings_tab(&mut a, 2)?;
-    let name = HDR_DETAIL[3];
+    let name = "hdr_paper_white";
     show(&mut a, name)?;
     let id = row_id(name);
     let r = a
@@ -1732,5 +1751,88 @@ fn test_releases_are_hidden_until_test_builds_is_on() -> Result<()> {
         heights.push(a.scroll_max);
     }
     assert!(heights[1] > heights[0] && heights[0] == heights[2]);
+    Ok(())
+}
+
+/// A real start puts the shipped songs in place before the opening titles, and keeps the player's.
+#[test]
+fn starting_the_launcher_supplies_the_songs() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    fs::create_dir_all(d.path().join("bin/music"))?;
+    fs::create_dir_all(d.path().join("sfx"))?;
+    fs::write(d.path().join("bin/music/bootup.mp3"), "shipped")?;
+    fs::write(d.path().join("bin/music/loadingscreen.mp3"), "shipped")?;
+    fs::write(d.path().join("sfx/loadingscreen.mp3"), "mine")?;
+    let _app = AppState::open(d.path(), d.path().join("art"), false)?;
+    assert_eq!(fs::read_to_string(d.path().join("sfx/bootup.mp3"))?, "shipped");
+    assert_eq!(fs::read_to_string(d.path().join("sfx/loadingscreen.mp3"))?, "mine");
+    Ok(())
+}
+
+/// The Audio page offers Music, SFX and Off for the bootup sound, and a switch for the loading music.
+#[test]
+fn bootup_sound_and_loading_music_are_separate_choices() -> Result<()> {
+    let row = |key: &str| ROWS.iter().find(|r| r.key == key).unwrap();
+    let (boot, load) = (row("intro_sound"), row("loading_song"));
+    assert_eq!((boot.title, load.title), ("Bootup sound", "Loading screen music"));
+    let Kind::Choice(items) = boot.kind else { panic!("not a choice") };
+    assert_eq!(items.iter().map(|i| i.1).collect::<Vec<_>>(), ["Music", "SFX", "Off"]);
+    let mut c = LmbConfig::default();
+    assert_eq!(((boot.get)(&c), (load.get)(&c)), ("music".into(), "on".into()));
+    for (value, _) in items {
+        (boot.set)(&mut c, value);
+        assert_eq!(((boot.get)(&c), (load.get)(&c)), (value.to_string(), "on".into()));
+    }
+    (load.set)(&mut c, "off");
+    assert_eq!(((boot.get)(&c), (load.get)(&c)), ("off".into(), "off".into()));
+    assert_eq!(c.overrides["LARP_LOADING_SONG"], "0");
+    (load.set)(&mut c, "on");
+    assert_eq!((load.get)(&c), "on");
+    Ok(())
+}
+
+/// Every version can be scrolled to and drawn, however long the list gets.
+#[test]
+fn the_whole_changelog_can_be_drawn() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.save_now("Test builds", |c| {
+        c.ui.test_builds = true;
+        Ok(())
+    })?;
+    a.goto(Page::Changelog);
+    frame(&mut a)?;
+    let max = a.scroll_max;
+    assert!(max > 0.);
+    let mut at = 0.;
+    while at < max {
+        a.scroll = at;
+        frame(&mut a)?;
+        assert!(a.packet.quads().len() > 100, "nothing drawn at {at}");
+        at += 600.;
+    }
+    a.scroll = max;
+    frame(&mut a)
+}
+
+#[test]
+fn sound_pickers_copy_separate_tracks_and_preserve_existing_on_error() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut a = app(dir.path())?;
+    a.goto(Page::Audio);
+    frame(&mut a)?;
+    let src = dir.path().join("song.MP3");
+    for (id, startup, name) in [(MUSIC_START, true, "bootup.mp3"), (MUSIC_LOAD, false, "loadingscreen.mp3")] {
+        assert_eq!(click(&mut a, id)?, Action::PickMusic(startup));
+        fs::write(&src, name)?;
+        a.cfg.ui.intro_sound = "sfx".into();
+        a.cfg.overrides.insert("LARP_LOADING_SONG".into(), "0".into());
+        a.import_music(&src, startup)?;
+        assert_eq!(a.cfg.ui.intro_sound == "music", startup);
+        assert_eq!(!a.cfg.overrides.contains_key("LARP_LOADING_SONG"), !startup);
+        fs::write(&src, [])?;
+        assert!(a.import_music(&src, startup).is_err());
+        assert_eq!(fs::read_to_string(dir.path().join("sfx").join(name))?, name);
+    }
     Ok(())
 }

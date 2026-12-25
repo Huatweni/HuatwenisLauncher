@@ -1,6 +1,6 @@
-//! The startup sound, played once with the title animation: `sfx\bootup.mp3` in the launcher's
-//! folder, or the built-in sound when that file is missing or can't be read. No sound device
-//! means a silent start, never an error.
+//! The bootup sound, played once with the title animation. "Music" is `sfx\bootup.mp3` in the
+//! launcher's folder. "SFX" is the built-in sound made for the animation, which also stands in
+//! when that file is missing or can't be read. No sound device means a silent start, never an error.
 use anyhow::{Context as _, Result, ensure};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -21,19 +21,19 @@ pub(super) struct Playback {
     _stop: Sender<()>,
 }
 
-/// The sound's place in the launcher's folder.
-pub(super) fn file(root: &Path) -> PathBuf {
-    root.join("sfx").join("bootup.mp3")
+/// The file the chosen sound plays from; none for the built-in one.
+pub(super) fn file(root: &Path, choice: &str) -> Option<PathBuf> {
+    (choice != "sfx").then(|| root.join("sfx").join("bootup.mp3"))
 }
 
-/// Plays `path` from where the title animation is, `age` seconds in, at `volume` percent.
-pub(super) fn play(path: PathBuf, age: f32, volume: u8) -> Option<Playback> {
+/// Plays `path`, or the built-in sound without one, from where the title animation is, `age` seconds in, at `volume` percent.
+pub(super) fn play(path: Option<PathBuf>, age: f32, volume: u8) -> Option<Playback> {
     let (stop, rx) = channel();
     let asked = Instant::now();
     std::thread::Builder::new()
         .name("intro".into())
         .spawn(move || {
-            let mut pcm = load(&path);
+            let mut pcm = load(path.as_deref());
             quieter(&mut pcm.samples, volume);
             // Getting the sound took a moment: skip that too, so sound and picture stay together.
             let _ = output(&pcm, age.max(0.) + asked.elapsed().as_secs_f32(), &rx);
@@ -43,8 +43,9 @@ pub(super) fn play(path: PathBuf, age: f32, volume: u8) -> Option<Playback> {
 }
 
 /// The player's own file, or the built-in sound without a usable one.
-fn load(path: &Path) -> Pcm {
-    if path.is_file()
+fn load(path: Option<&Path>) -> Pcm {
+    if let Some(path) = path
+        && path.is_file()
         && let Ok(pcm) = decode(path)
     {
         return pcm;
@@ -385,27 +386,30 @@ fn wav(pcm: &Pcm) -> Vec<u8> {
 #[test]
 fn missing_or_broken_files_play_the_built_in_sound() {
     let dir = tempfile::tempdir().unwrap();
-    let path = file(dir.path());
+    let path = file(dir.path(), "music").unwrap();
     assert!(path.ends_with("sfx/bootup.mp3"));
     let own = synthesize();
     let same = |got: Pcm| got.rate == own.rate && got.channels == own.channels && got.samples == own.samples;
-    assert!(same(load(&path)), "no file");
+    assert!(same(load(Some(&path))), "no file");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, b"not a sound").unwrap();
     assert!(decode(&path).is_err());
-    assert!(same(load(&path)), "broken file");
+    assert!(same(load(Some(&path))), "broken file");
 }
 
 #[test]
-fn a_usable_file_replaces_the_built_in_sound() {
+fn music_plays_the_file_and_sfx_the_built_in_sound() {
     let dir = tempfile::tempdir().unwrap();
-    let path = file(dir.path());
+    let path = file(dir.path(), "music").unwrap();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let pcm = tone(44100, 2, 0.5);
     std::fs::write(&path, wav(&pcm)).unwrap();
-    let got = load(&path);
+    let got = load(Some(&path));
     assert_eq!((got.rate, got.channels), (44100, 2));
     assert_eq!(got.samples, pcm.samples);
+    let sfx = file(dir.path(), "sfx");
+    assert_eq!(sfx, None);
+    assert_eq!(load(sfx.as_deref()).samples, synthesize().samples);
 }
 
 #[test]
@@ -501,7 +505,7 @@ fn bootup_file_fits_the_animation() {
     }
 }
 
-// Compares the built-in sound with the file BOOTUP_MP3 names, for LEVEL. INTRO_WAV writes the
+// Compares the built-in sound with the file BOOTUP_MP3 names. INTRO_WAV writes the
 // built-in sound to a file for listening.
 #[test]
 fn built_in_sound_is_as_loud_as_the_file() {

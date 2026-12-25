@@ -104,6 +104,7 @@ const DATA_SOURCES: &[&str] = &[
     "emit/by_hash/loops_open.rs",
     "emit/by_hash/ordered_views.rs",
     "emit/by_hash/own_barriers.rs",
+    "emit/by_hash/cube_arrays.rs",
     "emit/by_hash/rounded_point_samples.rs",
     "emit/by_hash/rt_opaque.rs",
     "emit/by_hash/rules.rs",

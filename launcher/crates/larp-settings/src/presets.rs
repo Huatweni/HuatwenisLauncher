@@ -57,6 +57,9 @@ fn get<'a>(cfg: &'a LmbConfig, key: &str) -> Option<&'a str> {
     }
 }
 
+/// Sound choices that belong to the player, so switching preset never changes them.
+const PERSONAL: [&str; 2] = ["LARP_LOADING_SONG", "LARP_LOADING_SONG_VOLUME"];
+
 impl UserPreset {
     /// Snapshot the preset-owned settings of `cfg`.
     pub fn capture(name: &str, description: &str, cfg: &LmbConfig) -> Result<Self> {
@@ -71,6 +74,9 @@ impl UserPreset {
         c.meta.console = cfg.meta.console.clone();
         c.graphics = cfg.graphics.clone();
         c.overrides = cfg.overrides.clone();
+        for key in PERSONAL {
+            c.overrides.remove(key);
+        }
         let d = &cfg.display;
         c.display.frame_rate = d.frame_rate;
         c.display.frame_pacing = d.frame_pacing.clone();
@@ -97,17 +103,31 @@ impl UserPreset {
         Ok(Self { key, name, description, cfg })
     }
 
-    /// Apply to a live config. The user's own resolution, window, monitor and HDR choices stay.
+    /// Apply to a live config. Saved presets use match_monitor to preserve the current output size.
     pub fn apply(&self, live: &mut LmbConfig) {
         let p = &self.cfg;
         if live.display.frame_pacing == "auto_vrr" {
             live.display.vsync = live.display.vsync_before_auto;
         }
         live.graphics = p.graphics.clone();
-        live.overrides = p.overrides.clone();
+        let mut overrides = p.overrides.clone();
+        for key in PERSONAL {
+            overrides.remove(key);
+            if let Some(value) = live.overrides.get(key) {
+                overrides.insert(key.into(), value.clone());
+            }
+        }
+        live.overrides = overrides;
         live.meta.console = p.meta.console.clone();
         live.display.frame_rate = p.display.frame_rate;
         live.display.frame_pacing = p.display.frame_pacing.clone();
+        if live.display.frame_pacing == "auto_vrr" {
+            live.display.vsync_before_auto = live.display.vsync;
+        }
+        // A hand-written preset can explicitly request an output size.
+        if p.display.resolution != "match_monitor" {
+            live.set_resolution(&p.display.resolution);
+        }
         live.display.vsync = p.display.vsync;
         live.display.no_tearing = p.display.no_tearing;
         live.meta.profile = format!("{USER_PREFIX}{}", self.key);
@@ -227,6 +247,23 @@ mod tests {
     }
 
     #[test]
+    fn presets_leave_the_music_choices_alone() {
+        let mut cfg = LmbConfig::default();
+        cfg.overrides.insert("LARP_LOADING_SONG_VOLUME".into(), "90".into());
+        let mut p = UserPreset::capture("Loud", "", &cfg).unwrap();
+        assert!(p.cfg.overrides.is_empty());
+        // Files saved before 2.2.0 can hold them.
+        p.cfg.overrides.insert("LARP_LOADING_SONG_VOLUME".into(), "90".into());
+        let mut live = LmbConfig::default();
+        live.ui.intro_sound = "sfx".into();
+        live.overrides.insert("LARP_LOADING_SONG".into(), "0".into());
+        p.apply(&mut live);
+        assert_eq!(live.overrides["LARP_LOADING_SONG"], "0");
+        assert!(!live.overrides.contains_key("LARP_LOADING_SONG_VOLUME"));
+        assert_eq!(live.ui.intro_sound, "sfx");
+    }
+
+    #[test]
     fn builtin_names_are_reserved_and_dir_ops_work() {
         assert!(UserPreset::capture("Xbox Series S", "", &LmbConfig::default()).is_err());
         let dir = std::env::temp_dir().join(format!("presets-test-{}", std::process::id()));
@@ -241,6 +278,14 @@ mod tests {
         assert!(find(&dir, "user:mine").is_some());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn explicit_size_is_applied() {
+        let p = UserPreset::from_toml("[preset]\nname = \"Test\"\n[display]\nresolution = \"2560x1440\"").unwrap();
+        let mut live = LmbConfig::default();
+        p.apply(&mut live);
+        assert_eq!(live.display.resolution, "2560x1440");
     }
 
     #[test]

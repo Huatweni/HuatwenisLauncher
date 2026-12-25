@@ -451,8 +451,35 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
+fn needs_copy(upscaler: u32, active: bool) -> bool {
+    active && matches!(upscaler, crate::dlss::DLSS | crate::dlss::DLSS_RR)
+}
+
+/// Recordings retain the copy through list.keep. Only detach the cache's reference.
+pub(crate) fn reclaim_idle() {
+    let Some(pass) = PASS.get().and_then(Option::as_ref) else { return };
+    if needs_copy(crate::dlss::upscaler(), runs(strength(), mode(), extras())) {
+        return;
+    }
+    let Ok(mut guard) = pass.copy.try_lock() else { return };
+    let old = guard.take();
+    drop(guard);
+    if let Some(texture) = old {
+        crate::host::retire(texture);
+    }
+}
+
+#[test]
+fn idle_copy_preserves_dlss_rr_and_rcas_extras() {
+    assert!(needs_copy(crate::dlss::DLSS, true));
+    assert!(needs_copy(crate::dlss::DLSS_RR, true));
+    assert!(!needs_copy(crate::dlss::DLSS_RR, false));
+    assert!(!needs_copy(crate::dlss::FSR, true));
+}
+
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(Scope::Shared, format!("its heap ({e})"))).ok())
         .as_ref()
 }

@@ -272,6 +272,7 @@ fn identity() -> [u8; 32] {
     hash.update(IDENTITY_DOMAIN);
     hash.update(crate::shader_cache::build());
     hash.update(&crate::shader_replace::identity());
+    hash.update(&crate::shader_replace::builtin_identity());
     *hash.finalize().as_bytes()
 }
 

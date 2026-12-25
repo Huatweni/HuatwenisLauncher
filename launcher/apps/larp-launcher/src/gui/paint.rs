@@ -815,6 +815,7 @@ impl AppState {
                     Item::Themes => 0,
                     Item::Row(i) => ROW + *i as u32,
                     Item::Head(Section::Advanced) => ADV_TOGGLE,
+                    Item::Head(Section::Audio) if matches!(self.focus, MUSIC_START | MUSIC_LOAD) => self.focus,
                     Item::Warp => WARP_FG_OFF,
                     Item::Head(_) => 0,
                 };
@@ -861,6 +862,14 @@ impl AppState {
     }
     fn section_head(&mut self, p: &mut Painter, x: f32, top: f32, section: Section) {
         use super::kit::bold;
+        if section == Section::Audio {
+            for (id, offset, title) in [
+                (MUSIC_START, 110., "Choose bootup MP3"),
+                (MUSIC_LOAD, 320., "Choose loading MP3"),
+            ] {
+                self.button(p, id, Rect::new(x + LIST_X + offset, top + 5., 200., HEAD_H - 8.), title, false);
+            }
+        }
         if section != Section::Advanced {
             p.text(section.title(), x + LIST_X + 16., top + 32., bold(17.), WHITE, false);
             return;
@@ -929,7 +938,8 @@ impl AppState {
             p.rect(r, WHITE.alpha(0.035 * h), 8.);
         }
         let changed = self.row_changed(i);
-        let t = clip_text(p, row.title, 400., bold(15.5));
+        let title_width = if matches!(row.kind, Kind::Choice(v) if v.len() > 25) { 290. } else { 400. };
+        let t = clip_text(p, row.title, title_width, bold(15.5));
         p.text(&t, r.x + 16., r.y + 36., bold(15.5), WHITE.alpha(a), false);
         if changed {
             let tw = p.measure(&t, bold(15.5), false);
@@ -995,6 +1005,12 @@ impl AppState {
                 let right = Rect::new(control.x + control.w * 0.5, control.y, control.w * 0.5, control.h);
                 p.hit(id, Part::StepLeft, left);
                 p.hit(id, Part::StepRight, right);
+                // Long F10 ranges can have hundreds of levels. Keep the arrows for single steps.
+                if matches!(row.kind, Kind::Choice(values) if values.len() > 25) {
+                    let track = Rect::new(control.x - 151., r.y + 24., 135., 12.);
+                    self.slider(p, 0, track, idx as f32 / (count - 1) as f32, "");
+                    p.hit(id, Part::SliderTrack, track.inset(0., -6.));
+                }
             }
         }
         self.ring(p, id, r);
@@ -1023,7 +1039,7 @@ impl AppState {
             let t = fit(p, row.title, SIDE_W - 40., 19.);
             label(p, &t, r.x + 20., r.y + 36., 19., WHITE);
             p.wrap(row.help, r.x + 20., r.y + 68., SIDE_W - 40., ty(15.), SUB);
-            if HDR_DETAIL.contains(&row.key) && !self.cfg.display.hdr {
+            if row.key.starts_with("hdr_") && !self.cfg.display.hdr {
                 label(
                     p,
                     "Turn on HDR to change this.",

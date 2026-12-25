@@ -1165,6 +1165,7 @@ fn sweep() {
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    crate::hudless::reclaim_idle_textures();
     crate::mips::trim_if_needed();
     if bind_spare_trim_on() {
         trim_idle_bind_spares();
@@ -11999,6 +12000,11 @@ impl Host {
         // texture's copies, under the same holds.
         use slow_submit::{Detail, measure};
         measure(Detail::MipSend, || self.mips_send(number, gfx_batch, pending_mips_sent));
+        // New detail on its way in: the next step of its views.
+        let fading = measure(Detail::MipSend, crate::mips::fade::step);
+        for slot in fading {
+            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+        }
         let drain_started = slow_submit::info_start();
         if let Some(drained) = measure(Detail::TexQueue, crate::texevents::take) {
             measure(Detail::TexDrain, || self.texture_drain(number, drained, gfx_batch));
@@ -14721,6 +14727,35 @@ impl Host {
         drop(submitted);
     }
 
+    /// Has the graphics queue wait, before a list of frame generation's ([`Host::run_own`]), for
+    /// the compute flights in the air that touch one of `textures`, the title textures the list
+    /// reads: without it the picture shown, or generated from, could be one the card was still
+    /// writing. Waits for no other work. Not to be called under the graphics queue's lock, which
+    /// [`Host::order`] takes.
+    ///
+    /// After Darner by TrustNo1 (GPL-3.0-or-later), commit 9f0b999b.
+    pub(crate) fn own_waits(&self, textures: impl IntoIterator<Item = usize>) {
+        use crate::queues::{COMPUTE, GRAPHICS};
+        if !own_waits_on() || self.signalled[COMPUTE].load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut touch = Touch::default();
+        for key in textures {
+            touch.textures.insert(key, TexUse { write: false, bracket: true });
+        }
+        let behind = self.flights(COMPUTE, 0, |flights, _| own_behind(&touch, flights));
+        if let Some(behind) = behind.filter(|&b| b != 0)
+            && self.order(GRAPHICS, behind, crate::queues::WHY_SHARED)
+        {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    "frame generation: its list waited for compute work on the shown picture (said once; LARP_FG_WAIT_COMPUTE=0: no such waits)"
+                );
+            });
+        }
+    }
+
     /// Runs `list`, a closed list of frame generation's
     /// (`crate::dlssfg`), on the graphics queue, behind everything sent to
     /// it so far, and signals `fence` with `value` behind it. The list
@@ -17250,7 +17285,13 @@ impl HostList {
             if refine && crate::barriers::elides_deep_read_barrier(texture) {
                 continue;
             }
-            entries.push((copies[at].clone(), texture.sub, crate::barriers::stated_layout(texture.layout), texture.sync[1]));
+            let stated = crate::barriers::stated_layout(texture.layout);
+            if stated != crate::barriers::LAYOUT_KEEP
+                && crate::barriers::subresource_in_range(copies[at].shape(), texture.sub, 0)
+            {
+                copies[at].note_recorded_layout0(stated);
+            }
+            entries.push((copies[at].clone(), texture.sub, stated, texture.sync[1]));
         }
         base_idx
     }
@@ -20729,9 +20770,55 @@ fn drain_flips(swap_chain: &IDXGISwapChain3, vblanks: u32) {
     }
 }
 
+/// The compute queue's fence value a list of frame generation's that touches `own` runs behind
+/// ([`Host::own_waits`]): that of the newest of `flights` (oldest first) that shares something
+/// with it ([`meet`]) or of which it is not known what it touches; 0 if there is none.
+///
+/// Not [`across`], which also waits for flights that name none of these textures: this list names
+/// all it uses. A flight that reads the shown picture only through a view picked from a heap is
+/// not waited for.
+fn own_behind(own: &Touch, flights: &[(u64, Option<&Touch>)]) -> u64 {
+    flights
+        .iter()
+        .rev()
+        .find(|(_, other)| other.is_none_or(|other| meet(own, other).order))
+        .map_or(0, |&(fence, _)| fence)
+}
+
+/// `LARP_FG_WAIT_COMPUTE=0`: frame generation's lists wait for no compute work, as before 2.1.9.
+fn own_waits_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FG_WAIT_COMPUTE").ok().as_deref().map(str::trim) != Some("0"))
+}
+
 fn serialize_graphics_queue<R>(lock: &Mutex<()>, f: impl FnOnce() -> R) -> R {
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     f()
+}
+
+#[cfg(test)]
+#[test]
+fn frame_generations_list_waits_only_for_compute_work_on_its_own_textures() {
+    const SHOWN: usize = 0x1000;
+    const PLANE: usize = 0x2000;
+    const OTHER: usize = 0x3000;
+    let touch = |key: usize, write: bool, bracket: bool| {
+        let mut t = Touch::default();
+        t.textures.insert(key, TexUse { write, bracket });
+        t
+    };
+    let mut own = touch(SHOWN, false, true);
+    own.textures.insert(PLANE, TexUse { write: false, bracket: true });
+    let (writes_shown, reads_plane, writes_other) = (touch(SHOWN, true, false), touch(PLANE, false, false), touch(OTHER, true, false));
+    assert_eq!(own_behind(&own, &[]), 0);
+    assert_eq!(own_behind(&own, &[(5, Some(&writes_shown))]), 5);
+    // A read too: the list takes the plane to another layout.
+    assert_eq!(own_behind(&own, &[(5, Some(&reads_plane))]), 5);
+    // The newest that shares something, not the newest.
+    assert_eq!(own_behind(&own, &[(5, Some(&writes_shown)), (6, Some(&reads_plane)), (7, Some(&writes_other))]), 6);
+    assert_eq!(own_behind(&own, &[(5, Some(&writes_other))]), 0);
+    // Not known what it touches: behind it.
+    assert_eq!(own_behind(&own, &[(5, None), (6, Some(&writes_other))]), 5);
 }
 
 #[cfg(test)]
@@ -22933,6 +23020,9 @@ impl Host {
         let p = presenter.as_mut()?;
         if (p.width, p.height, p.format) != (width, height, format) {
             self.resize_presenter(p, width, height, format, frame)?;
+        }
+        if let Some(plane) = over.first() {
+            crate::ui_half::report((plane.2, plane.3), (width, height));
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.

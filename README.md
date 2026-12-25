@@ -1,8 +1,12 @@
 <p align="center"><img src="launcher/apps/larp-launcher/assets/huatweni.png" alt="Huatweni's Launcher" width="256"></p>
 
+Version 2.2.0 keeps detail for longer while driving, makes trees change less visibly up close, steadies DLSS frame generation on RTX 20 and 30 cards and comes with music for the opening titles and loading.
+
+The bootup music and the loading screen music, Inner Light by Elderbrook and Bob Moses, are included at 15% volume. Under **Settings > Sound** you can set **Bootup sound** to Music, SFX or Off and switch **Loading screen music** off. To replace either one, put your own **bootup.mp3** or **loadingscreen.mp3** in the **sfx** folder next to the launcher. Updates leave those files alone.
+
 Huatweni's Launcher combines **LMB (larp-more-better)** and **VODKA** in one Windows port. Pick a quality preset, check your system and launch from one window. The installer includes the launcher, engines and runtime support files, plus Huatweni's Menu. Bring your own legally obtained Xbox Series GDK game files.
 
-[Download the Windows installer](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v2.1.8) | [Release history](https://github.com/Huatweni/HuatwenisLauncher/releases) | [Credits](CREDITS.md)
+[Download the Windows installer](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v2.2.0) | [Release history](https://github.com/Huatweni/HuatwenisLauncher/releases) | [Credits](CREDITS.md)
 
 ## Updating from 2.1.x
 
@@ -10,12 +14,12 @@ Close the game, open the version menu at the bottom left and choose **Check for 
 
 ## Install and play
 
-1. On 64-bit Windows with a DirectX 12 GPU, download **Huatweni-Launcher-Setup-2.1.8.exe** and **SHA256SUMS**. Run the command below in PowerShell in your download folder. Check that the hash matches the installer entry before opening it.
+1. On 64-bit Windows with a DirectX 12 GPU, download **Huatweni-Launcher-Setup-2.2.0.exe** and **SHA256SUMS**. Run the command below in PowerShell in your download folder. Check that the hash matches the installer entry before opening it.
 2. Run setup. Choose a writable folder separate from your game files. If setup misses your game, browse to the folder containing `MicrosoftGame.config`.
 3. Open **Huatweni's Launcher** and click **Play**. To compile shaders first, use the arrow beside Play. Two cats mark progress on the centered bar. The first run can take longer while caches fill.
 
 ~~~powershell
-Get-FileHash .\Huatweni-Launcher-Setup-2.1.8.exe -Algorithm SHA256
+Get-FileHash .\Huatweni-Launcher-Setup-2.2.0.exe -Algorithm SHA256
 ~~~
 
 For an upgrade, close the game and launcher, back up your installation and select the existing launcher folder in setup. Setup keeps your configuration and creates a backup under **settings-backup**. Click the version at the bottom left for updates, release notes and older versions. Keep your backup if you plan to downgrade.
@@ -101,6 +105,6 @@ The launcher can show its own Discord status. Turn it off in **Settings > Tools 
 
 ## License and credits
 
-Built on [larp-more-better](https://github.com/larp-more-better/larp-more-better) and VODKA. See the [license](LICENSE), [credits and third-party notices](CREDITS.md) and corresponding release tag for source. Third-party components have their own terms.
+Built on [larp-more-better](https://github.com/larp-more-better/larp-more-better) and VODKA. VODKA has been discontinued: thank you to skuza and everyone who worked on it. Read [our tribute](CREDITS.md#in-memory-of-vodka). See the [license](LICENSE), [credits and third-party notices](CREDITS.md) and corresponding release tag for source. Third-party components have their own terms.
 
 This unofficial project is independent of the game developer, publisher, Microsoft and Xbox. All trademarks belong to their owners.

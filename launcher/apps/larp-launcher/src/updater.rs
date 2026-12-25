@@ -400,6 +400,7 @@ fn is_protected_user_path(rel: &Path) -> bool {
     let s = first.as_os_str().to_string_lossy();
     s.eq_ignore_ascii_case("data")
         || s.eq_ignore_ascii_case("lmb.toml")
+        || s.eq_ignore_ascii_case("sfx")
         || s.eq_ignore_ascii_case("settings-backup")
         || s.eq_ignore_ascii_case("logs")
         || s.eq_ignore_ascii_case("cache")
@@ -758,6 +759,11 @@ mod tests {
             zip.write_all(b"new")?;
         }
         Ok(zip.finish()?.into_inner())
+    }
+
+    #[test]
+    fn personal_music_is_protected() {
+        assert!(is_protected_user_path(Path::new("SFX/loadingscreen.mp3")));
     }
 
     #[test]

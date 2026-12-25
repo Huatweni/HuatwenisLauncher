@@ -118,8 +118,9 @@ impl AppState {
         let ready = splash.ready;
         self.animate = leaving || !(typing_done && alpha >= 1.0);
         let t = elapsed.as_secs_f32();
-        if self.cfg.ui.intro_sound && !self.smoke && !reduced && !leaving && first_sound(t, &mut splash.sounded) {
-            splash.sound = sound::play(sound::file(&self.root), t, rows::music_volume(&self.cfg));
+        let sound = self.cfg.ui.intro_sound.as_str();
+        if sound != "off" && !self.smoke && !reduced && !leaving && first_sound(t, &mut splash.sounded) {
+            splash.sound = sound::play(sound::file(&self.root, sound), t, rows::music_volume(&self.cfg));
         }
 
         // Cinematic titles: letterbox bars slide in, the name types out in wide capitals over a

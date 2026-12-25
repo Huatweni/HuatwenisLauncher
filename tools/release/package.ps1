@@ -10,9 +10,6 @@ param(
     [string]$SetupExe,
     # Only include a separately built experimental engine when its build digest is supplied.
     [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$BeerRRSha256,
-    # Include custom MP3s in both archives. The built-in title sound ships either way.
-    # Off by default. Get the owner's approval before distributing these music files.
-    [switch]$IncludeSfx,
     # Assemble Setup from the exact full archive before writing SHA256SUMS.
     [switch]$BuildSetup,
     # Public Discord Application ID for the shipped presence ini (not a secret). Default: read from the
@@ -63,19 +60,22 @@ foreach ($name in $xessHashes.Keys) {
     if ($hash -ne $xessHashes[$name]) { throw "Intel XeSS SDK 3.0.2 hash mismatch for $name" }
     $runtimeFiles += $name
 }
-if ($IncludeSfx) {
-    foreach ($name in 'sfx/bootup.mp3','sfx/loadingscreen.mp3') {
-        $file = Get-Item -LiteralPath (Join-Path $root $name)
-        if ($file.PSIsContainer -or !$file.Length -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw "Expected a nonempty regular file for $name"
-        }
-        $entries += $name
-    }
-} else {
-    Write-Warning 'Custom MP3s omitted. Without them, the titles use the built-in sound and loading keeps its usual audio. Use -IncludeSfx to include both files.'
+# The two songs the launcher copies to sfx when they are missing there (gui/music.rs). They are not in
+# git. Exactly these files: personal songs are never packaged.
+$musicHashes = [ordered]@{
+    'bin/music/bootup.mp3' = '946BFE399ED3EE1397811F28372DCE9E851C528A4E52396C6A83958F9CA51F76'
+    'bin/music/loadingscreen.mp3' = '464CF56988D37ABB56C21A7A4C854E8146B6A5A94D2F718032B61D2DFE95D3B6'
+}
+foreach ($name in $musicHashes.Keys) {
+    $hash = (Get-FileHash -LiteralPath (Join-Path $root $name) -Algorithm SHA256).Hash
+    if ($hash -ne $musicHashes[$name]) { throw "Song hash mismatch for $name" }
+    $entries += $name
+}
+foreach ($name in ($entries + $runtimeFiles)) {
+    if ($name -match '\.(mp3|wav|ogg|flac|m4a)$' -and !$musicHashes.Contains($name)) { throw "Unexpected audio file: $name" }
 }
 # Hard exclusions: never ship user data, game files, logs, settings or private config.
-$forbidden = '(^|/)(data|game|logs|personal-presets|settings-backup|saves|screenshots|bug_pictures|research|keybinds)/|\.log$|\.lock$|(^|/)lmb\.toml$|\.(pak|rpf|xvd|xcrd)$|HANDOFF'
+$forbidden = '(^|/)(data|game|logs|sfx|personal-presets|settings-backup|saves|screenshots|bug_pictures|research|keybinds)/|\.log$|\.lock$|(^|/)lmb\.toml$|\.(pak|rpf|xvd|xcrd)$|HANDOFF'
 foreach ($name in $runtimeFiles) {
     if ($name -match $forbidden) { throw "Forbidden path in runtime list: $name" }
     $file = Get-Item -LiteralPath (Join-Path $root $name)
@@ -237,7 +237,7 @@ $sums = Join-Path $dir SHA256SUMS
 $notes = Join-Path $dir release-notes.md
 $channel = if ($Version.Contains('-')) { 'Experimental prerelease' } else { 'Stable release' }
 if ($hasPlugin) {
-    $dl = "Downloads: $fullBase is the complete install. It contains the launcher, engines, all required runtime support files, Huatweni's Menu, ViceHook and the Discord presence plugin. $base is a small update package (launcher, engines, Huatweni's Menu and ViceHook) for people who already have the complete install."
+    $dl = "Use $fullBase for a complete portable install or $base to update an existing full install."
     $dp = "The launcher can show its own Discord status. Turn it off in Settings > Tools > Discord status."
     $setup = "First-time setup (full ZIP): 1) Extract the -full ZIP to a new folder. 2) Run huatweni-launcher.exe. 3) Point it at your own legally obtained game files. No separate runtime download is needed. Updating an existing complete install: extract the small ZIP over it, then check with: huatweni-launcher.exe --inventory (should report Verified)."
     if ($SetupExe) {
@@ -255,6 +255,29 @@ if ($hasPlugin) {
     ""
     "$channel."
     ""
+    if ($Version -eq '2.2.0') {
+        "## Changes since 2.1.8"
+        ""
+        "- Trees and larger plants change softly from their distant picture to the 3D model, and small plants no longer appear only when you are close. This works as far as video memory allows."
+        "- Fine textures arrive earlier and keep their detail for longer while driving, as far as memory allows."
+        "- Sun shadows stay visible at mid distance. On NVIDIA cards a faster program draws them, with the same picture."
+        "- DLSS frame generation on RTX 20 and 30 cards spaces its pictures evenly, which reduces the flicker between sharp and blocky while moving."
+        "- Street lamps in the distance light the ground and the mist again in the standard engines."
+        "- Ray Reconstruction stays active through brief delays to reduce flicker."
+        "- Very crowded views no longer write past the game's list of visible objects, which could crash it."
+        "- Music plays with the opening titles and while loading. The song is Inner Light by Elderbrook and Bob Moses. Your own MP3 files in the sfx folder stay as they are."
+        "- Sound has two new choices: Bootup sound (Music, SFX or Off) and Loading screen music (on or off)."
+        "- Graphics groups the upscaler, frame generator and multiplier together, and Settings includes the F10 options."
+        "- The second round of shaders shows its progress. The hint to press Enter from the test builds is gone."
+        "- Coming from 2.1.8, the first start prepares shaders again. Coming from 2.1.9-rc.4 or rc.5, it does not."
+        ""
+        "The recordings belong to their owners and are not covered by the GPL. See CREDITS.md."
+        ""
+        "[Launcher and standard engines](https://github.com/Huatweni/HuatwenisLauncher/tree/v$Version) | [Beer RR source](https://github.com/Huatweni/HuatwenisLauncher/tree/beer-rr-2.1.9-rc.4)"
+        ""
+        "## Installation"
+        ""
+    }
     if ($Version -eq '2.1.8') {
         "## Changes since 2.1.7"
         ""
@@ -268,9 +291,6 @@ if ($hasPlugin) {
         "## Changes since 2.1.6"
         ""
         "- Hitting and picking up have separate keys. With empty hands R only picks up, and left click or K hits. Switch: Separate hit and pick up. Reload, Grab person and Pick up can each be moved to another key."
-        "- The opening titles play sfx\bootup.mp3. A missing file means silence."
-        "- A loading screen song, sfx\loadingscreen.mp3, starts with the shader screen and fades out when the world appears. The usual loading sound is muted meanwhile. Switch: Loading screen song."
-        if (!$IncludeSfx) { "- Both sound files are not part of this download. Without them the opening titles are silent and loading keeps its usual sound. To use your own, put bootup.mp3 and loadingscreen.mp3 in the sfx folder next to the launcher." }
         "- Startup and loading volume sets how loud both are. It starts at 15%."
         "- Distant buildings should keep their lit windows at night."
         "- Power lines and thin cables should stay whole with DLSS and FSR."

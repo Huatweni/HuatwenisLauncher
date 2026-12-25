@@ -333,6 +333,65 @@ fn builtin_mfg_arch(
     should_use_builtin_unlocker(false, false, arch).then_some(arch)
 }
 
+/// `ini` with the unlocker's flip metering off on RTX 20/30, or `None` where the
+/// user has chosen it either way. Flip metering is display hardware RTX 40 and 50
+/// cards have; the driver takes the request on an RTX 30 card all the same, and each
+/// generated picture is then presented within a millisecond of the title's own, so
+/// which of the two is seen changes from frame to frame. Without it Streamline
+/// spaces the pictures itself. The unlocker reads the key on RTX 20/30 only.
+fn with_flip_metering_off(ini: &str) -> Option<String> {
+    const KEY: &str = "Rtx30FlipMetering";
+    let is_section = |l: &str| l.trim().eq_ignore_ascii_case("[Compatibility]");
+    let chosen = ini
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .any(|(key, _)| key.trim().eq_ignore_ascii_case(KEY));
+    if chosen {
+        return None;
+    }
+    let mut lines: Vec<&str> = ini.lines().collect();
+    let off = format!("{KEY}=0");
+    match lines.iter().position(|l| is_section(l)) {
+        Some(at) => lines.insert(at + 1, &off),
+        None => lines.extend(["[Compatibility]", &off]),
+    }
+    Some(lines.join("\r\n") + "\r\n")
+}
+
+/// Asks the unlocker for evenly spaced generated pictures on RTX 20/30
+/// ([`with_flip_metering_off`]) in its settings beside the engine, before it loads.
+fn spread_generated_pictures() {
+    let Some(ini) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("RTX40MFG-UI.ini"))) else {
+        return;
+    };
+    let text = match std::fs::read_to_string(&ini) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            tracing::warn!(path = %ini.display(), "MFG Unlocker: its settings were not read ({e}); flip metering stays as it is");
+            return;
+        }
+    };
+    let Some(text) = with_flip_metering_off(&text) else { return };
+    match std::fs::write(&ini, text) {
+        Ok(()) => tracing::info!("MFG Unlocker: flip metering off on RTX 20/30 (Rtx30FlipMetering=0), so generated pictures are spaced evenly"),
+        Err(e) => tracing::warn!(path = %ini.display(), "MFG Unlocker: its settings were not written ({e}); flip metering stays as it is"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn flip_metering_is_turned_off_once_and_a_choice_stands() {
+    let new = with_flip_metering_off("").unwrap();
+    assert_eq!(new, "[Compatibility]\r\nRtx30FlipMetering=0\r\n");
+    assert_eq!(with_flip_metering_off(&new), None);
+    let kept = with_flip_metering_off("[Overlay]\r\nLayoutScale=1.3\r\n").unwrap();
+    assert_eq!(kept, "[Overlay]\r\nLayoutScale=1.3\r\n[Compatibility]\r\nRtx30FlipMetering=0\r\n");
+    let inside = with_flip_metering_off("[compatibility]\nOther=1\n[Overlay]\nA=2\n").unwrap();
+    assert_eq!(inside, "[compatibility]\r\nRtx30FlipMetering=0\r\nOther=1\r\n[Overlay]\r\nA=2\r\n");
+    assert_eq!(with_flip_metering_off("[Compatibility]\nrtx30flipmetering = 1\n"), None);
+}
+
 /// Loads MFG Unlocker before D3D12 / Streamline initialization when
 /// requested, and picks the frame generation backend it works with
 /// ([`fg_choice`]). Returns true when the adjacent winmm candidate must
@@ -412,6 +471,7 @@ fn load_mfg() -> bool {
         return false;
     }
     let Some(dll) = dll else { return false };
+    spread_generated_pictures();
     match load_library(&dll) {
         Ok(()) => {
             larp_hle::mfg::set_external_loaded(true);

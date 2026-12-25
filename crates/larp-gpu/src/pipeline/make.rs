@@ -721,11 +721,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             pipeline_wait_budget(),
             quad_variant_waits(),
         ) {
-            BudgetedWait::SkipQuadVariant => {
-                // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
-                // back to the already-compiled `base` pipeline while workers compile
-                // this variant in the background. Spend 0 ms of the frame's wait
-                // budget so normal pipelines keep the full budget.
+            BudgetedWait::SkipQuadVariant => {}
+            BudgetedWait::WaitQuadVariant => {
+                // A shared allowance across all variants and threads. Never
+                // compile inline or escalate to an unlimited wait after a miss.
+                static QUAD_SPENT: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
+                run_with_frame_budget(&QUAD_SPENT, Duration::from_millis(1), frame, |left| {
+                    until_made(p, left);
+                });
             }
             BudgetedWait::Wait(budget) => {
                 wait_budgeted(p, frame, budget);
@@ -754,6 +757,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BudgetedWait {
     SkipQuadVariant,
+    WaitQuadVariant,
     Wait(Duration),
     DefaultPath,
 }
@@ -774,32 +778,20 @@ fn budgeted_wait(
     if lasting {
         return BudgetedWait::DefaultPath;
     }
-    if is_quad_variant && !quad_variant_waits {
-        return BudgetedWait::SkipQuadVariant;
+    if is_quad_variant {
+        return if quad_variant_waits { BudgetedWait::WaitQuadVariant } else { BudgetedWait::SkipQuadVariant };
     }
     match budget {
-        Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
         Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
         _ => BudgetedWait::DefaultPath,
     }
 }
 
-/// Whether a draw waits for its quad mask variant (`Pending::quad_of`)
-/// being made, `LARP_QUAD_VARIANT_WAIT=1` (the earlier behaviour). By
-/// default it does not: a variant not made yet is made on the thread that
-/// waits for it, the title's, a graphics compile of up to 2.7 s in one run
-/// at sea with the whole frame held. Drawn with its base pipeline meanwhile,
-/// the draw covers the pixels the mask would leave out, for the frames until
-/// the workers have made the variant.
+/// Opt in to a 1 ms frame budget for transient masked draws. Use the
+/// already available base pipeline if the worker has not finished by then.
 fn quad_variant_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_QUAD_VARIANT_WAIT").as_deref() == Ok("1");
-        if on {
-            tracing::info!("pipelines: draws wait for their quad mask variant being made (LARP_QUAD_VARIANT_WAIT)");
-        }
-        on
-    })
+    *ON.get_or_init(|| std::env::var("LARP_QUAD_VARIANT_WAIT").as_deref() == Ok("1"))
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -1817,7 +1809,7 @@ fn progress() {
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut finish = BootFinish::default();
-        let mut shown: Option<(u64, u64, bool)> = None;
+        let mut shown: Option<(u64, u64, bool, bool)> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
         let bench = crate::overlay::ingame::bench_mode(std::env::vars());
@@ -1911,9 +1903,12 @@ fn progress() {
                 }
             }
             let loading_screen = !bench && crate::overlay::ingame::on_loading_screen();
-            let look = prewarm_look(hold, waiting, of, loading_screen, show_compile_banner_in_gameplay());
+            let city = !bench && !hold && start_batch_banner(waiting, of, crate::host::world_entered());
+            let look = prewarm_look(hold, waiting, of, loading_screen, city || show_compile_banner_in_gameplay());
             let legacy = match look {
-                Some(look) if native => {
+                // Keep the full boot screen when it owns input. Otherwise draw
+                // the city count directly, independently of the optional HUD.
+                Some(look) if native && !(city && look == PrewarmLook::Banner) => {
                     // While the startup list is still being queued, `made + waiting`
                     // is near `made` and reads as almost done: report the total as
                     // unknown (the screen pulses) until every listed pipeline is queued.
@@ -1934,9 +1929,12 @@ fn progress() {
                     false
                 }
             };
-            if legacy && shown != Some((made, of, loading_cache)) {
-                shown = Some((made, of, loading_cache));
-                crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+            if legacy && shown != Some((made, of, loading_cache, city)) {
+                if city && !shown.is_some_and(|s| s.3) {
+                    tracing::info!(made, of, "startup: preparing city shaders, keep the game open");
+                }
+                shown = Some((made, of, loading_cache, city));
+                crate::overlay::show_at_top(progress_panel(made, of, loading_cache, city));
             } else if !legacy && shown.take().is_some() {
                 crate::overlay::hide_top();
             }
@@ -1953,6 +1951,14 @@ fn progress() {
 /// A batch smaller than this after the hold is not shown: a handful
 /// made in play would flash the bar.
 const SHOWN_FROM: u64 = 10;
+
+// Entering an existing save with only the title cache can queue another
+// 22,868 pipelines. The title already reports play during the black frames.
+// Keep progress visible without holding input or covering first-run menus.
+// Use the batch total so the last few jobs stay visible until the queue drains.
+fn start_batch_banner(waiting: u64, of: u64, entered: bool) -> bool {
+    !entered && waiting > 0 && of >= 1024
+}
 
 pub(crate) fn prewarm_look(hold: bool, waiting: u64, of: u64, loading_screen: bool, banner: bool) -> Option<PrewarmLook> {
     if hold || (waiting > 0 && of >= SHOWN_FROM && loading_screen) {
@@ -1977,15 +1983,15 @@ fn show_compile_banner_in_gameplay() -> bool {
 
 /// The progress panel: the count, and a bar under it, the panel widened
 /// for a title longer than the English one ([`crate::overlay::Panel::fit`]).
-fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Panel {
+fn progress_panel(made: u64, of: u64, loading_cache: bool, city: bool) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
     const COLUMNS: u16 = 40;
     let key = if loading_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" };
-    let title = larp_core::i18n::text(key);
+    let title = if city { "Part 2 - City shaders" } else { larp_core::i18n::text(key) };
     let count = format!("{made} / {of}");
     let count_w = larp_core::i18n::display_width(&count) as u16;
     let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
-    Panel {
+    let mut panel = Panel {
         columns: COLUMNS,
         rows: vec![
             Row {
@@ -1997,8 +2003,14 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
             },
             Row { band: Band::Meter { parts: vec![(filled, [120, 170, 255])], mark: None, thick: 4 }, spans: Vec::new() },
         ],
+    };
+    if city {
+        panel.rows.push(Row {
+            band: Band::Plain,
+            spans: vec![Span { column: 0, text: "Please keep the game open.".into(), tone: Tone::Text }],
+        });
     }
-    .fit(COLUMNS)
+    panel.fit(COLUMNS)
 }
 
 /// Title pipelines created (with shaders): graphics and mesh, compute.
@@ -3533,6 +3545,27 @@ mod tests {
     fn a_second_boot_prewarm_after_the_hold_shows_the_boot_screen_while_the_title_loads() {
         assert_eq!(prewarm_look(false, 10_316, 22_866, true, false), Some(PrewarmLook::Boot));
         assert_eq!(prewarm_look(false, 10_316, 22_866, true, true), Some(PrewarmLook::Boot));
+    }
+
+    #[test]
+    fn large_second_batch_before_world_has_progress_even_when_title_reports_play() {
+        for waiting in [22_868, 1] {
+            let banner = start_batch_banner(waiting, 22_868, false);
+            assert_eq!(prewarm_look(false, waiting, 22_868, false, banner), Some(PrewarmLook::Banner));
+            assert_eq!(prewarm_look(false, waiting, 22_868, true, banner), Some(PrewarmLook::Boot));
+        }
+        assert!(!start_batch_banner(0, 22_868, false));
+        assert!(!start_batch_banner(500, 900, false));
+        assert!(!start_batch_banner(20_000, 22_868, true));
+    }
+
+    #[test]
+    fn city_panel_shows_live_counts_and_explains_the_wait() {
+        let panel = progress_panel(12003, 22868, false, true);
+        assert_eq!(panel.rows[0].spans[0].text, "Part 2 - City shaders");
+        assert_eq!(panel.rows[0].spans[1].text, "12003 / 22868");
+        assert!(panel.rows[2].spans[0].text.contains("keep the game open"));
+        assert_eq!(progress_panel(2, 10, true, false).rows.len(), 2);
     }
 
     #[test]
@@ -5368,20 +5401,15 @@ mod tests {
     #[test]
     fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_keep_dropped_once_guard() {
         let b = Some(Duration::from_millis(8));
-        // With LARP_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
-        for lasting in [false, true] {
-            for is_quad in [false, true] {
-                for dropped_once in [false, true] {
-                    assert_eq!(budgeted_wait(lasting, is_quad, dropped_once, None, true), BudgetedWait::DefaultPath);
+        for budget in [None, b] {
+            for dropped in [false, true] {
+                assert_eq!(budgeted_wait(false, true, dropped, budget, true), BudgetedWait::WaitQuadVariant);
+                assert_eq!(budgeted_wait(false, true, dropped, budget, false), BudgetedWait::SkipQuadVariant);
+                for quad in [false, true] {
+                    assert_eq!(budgeted_wait(true, quad, dropped, budget, true), BudgetedWait::DefaultPath);
                 }
             }
         }
-        // Lasting pipelines keep the default wait path.
-        assert_eq!(budgeted_wait(true, false, false, b, true), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, true, false, b, true), BudgetedWait::DefaultPath);
-        // Non-lasting quad_mask variants skip spending wait budget (base fallback).
-        assert_eq!(budgeted_wait(false, true, false, b, true), BudgetedWait::SkipQuadVariant);
-        assert_eq!(budgeted_wait(false, true, true, b, true), BudgetedWait::SkipQuadVariant);
         // Normal non-lasting pipelines spend budget once, then fall back to DefaultPath.
         assert_eq!(
             budgeted_wait(false, false, false, b, true),

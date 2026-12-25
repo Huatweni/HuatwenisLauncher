@@ -1,5 +1,32 @@
 # Credits and Build Lineage
 
+## In memory of VODKA
+
+VODKA has been discontinued. May it rest in peace.
+
+[VODKA](https://git.gtahub.st/skuza/vodka) by skuza and its contributors was one of the two projects this launcher grew from. Its work is still in here: frame pacing, tire and footprint trails, rain that matches the sky, clean water history, Ultra ray-traced lighting, textures that arrive in the right order, steadier starts on PCs with little memory, and many crash fixes. Other ports carry its fixes too, and we keep finding them there.
+
+To skuza and everyone who wrote code, tested builds or sent a log: thank you. You shared your work openly, and that is why it lives on. We will look after our part of it, and we shall go on.
+
+The exact changes and their authors are listed under [VODKA](#vodka) below.
+
+## Driving and rendering fixes
+
+Thanks to the GPL contributors listed below. The 2.1.9 test series adapts the speed rule, rain and sky matching, water history isolation and Ultra GI restoration (#5188 and #5189) from VODKA 0.9.2. The full-resolution water dispatch follows Nerr f73e22b through aqu1nex #533. Rain builds on Enlil and @kGierek (#1652 and #2326) and [KetcappDev's MIT-licensed work](https://github.com/KetcappDev/Larp-Universal-Rain-Fix).
+
+LarpCity v1.4-rc.3 contributed the empty viewport and scissor fix (#354), HUD transition handling (#152) and idle texture recovery (#576 and #640). Pina Colada v36 informed sun shadow controls and the road material correction. Crash guards and title fixes draw on GimzzyLarp #154, Palmline and PengVIn 0.3.1. The optional tiled strand buffer adapts Pina Colada v32 and VODKA #4261. The road and tiled hair changes are separate from test1.
+
+## Darner
+
+Thanks to [Darner](https://git.gtahub.st/TrustNo1/Darner) by TrustNo1 and its contributors (GPL-3.0-or-later). Version 2.1.9 adapts from its releases up to v2026.12.24.02:
+
+- The guard that keeps the list of visible objects within its room, by grosterr (Darner #1183, VODKA #96), on the first guard by sanleesam (VODKA #3217).
+- Frame generation waits for compute work on the picture it shows (`9f0b999b`).
+- Large reflection passes run in parts (`299129fc` and `8a09eb4d`).
+- The faster sun shadow program, by jstBRA (LarpCity #5603) and ly05010419 (VODKA #939), in the form Darner carries (`285f460c`). Its source is in `shaders/builtin`.
+
+The light of far street lamps in the standard engines is PandaChanMan's fix (#1221), which VODKA, Darner and our Beer RR engine carry too.
+
 ## Pina Colada
 
 Thanks to [Pina Colada](https://github.com/tobias77jo-pixel/pinacolada) and its upstream contributors (GPL-3.0). Version 2.1.5 adapts mesh pipeline work, video memory reservation and streaming priority from v2.PINA.32 (GimzzyLarp #164 and #155, larp-more-better #623).
@@ -10,6 +37,8 @@ The material fix for distant windows and lights follows skuza-oss/VODKA #5124 (l
 
 Version 2.1.7 adapts further fixes from v2.PINA.33 through v2.PINA.36: distant windows by crsN, cables under an upscaler (larp-more-better #682), lane masks (larp-more-better #683 and #710), the first bind lock (Omega-VI 963bcdf), the check for a lost graphics card (Mothercore 2ed3694), the light meter guard (vicustom a05f503) and geometry upload checks.
 
+Version 2.1.9 adapts from v2.PINA.42 and v2.PINA.43: table copies told apart by their views (from larp-more-better #779) and waiting for memory to commit (from VODKA #342).
+
 ## LarpCity
 
 Thanks to the [LarpCity larp contributors](https://git.larpcity.xyz/larpcity/larp/releases/tag/v1.4-rc.3) for v1.4-rc.3 (5b93652c714aeb6d8fda39e1b26be3501d85e054, GPL-3.0-or-later). See [LICENSE](LICENSE) for the license text.
@@ -19,6 +48,12 @@ On 22 December 2026 we adapted #537, #239 and the Streamline token cache from #3
 ## VODKA
 
 Thanks to [VODKA](https://git.gtahub.st/skuza/vodka) and its contributors (GPL-3.0-or-later). Version 2.1.7 adapts from v0.9.1 (`b97d1a94`) and v0.9.2 (`330ec304`): realtime texture requests in submission order by @nvdw1 (#3791), the shared frame deadline and wait for buffer copies, the low memory fallback by @twinsticks (#19) and the reuse of decompression buffers by eyyun (LarpCity #1544).
+
+## Music
+
+The startup sound and the loading song are taken from **Inner Light** by **Elderbrook and Bob Moses**. The startup sound is a three second cut from the instrumental version. Thank you for the music.
+
+The two files, `bin/music/bootup.mp3` and `bin/music/loadingscreen.mp3`, are only in the downloads and not in this source code. The recordings and the song belong to their owners. They are not covered by the GPL, and nobody receives a licence to them through this project.
 
 ## Huatweni's Menu
 
