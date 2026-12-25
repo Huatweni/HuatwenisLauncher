@@ -1,8 +1,6 @@
 <p align="center"><img src="launcher/apps/larp-launcher/assets/huatweni.png" alt="Huatweni's Launcher" width="256"></p>
 
-Version 2.2.0 keeps detail for longer while driving, makes trees change less visibly up close, steadies DLSS frame generation on RTX 20 and 30 cards and comes with music for the opening titles and loading.
-
-The bootup music and the loading screen music, Inner Light by Elderbrook and Bob Moses, are included at 15% volume. Under **Settings > Sound** you can set **Bootup sound** to Music, SFX or Off and switch **Loading screen music** off. To replace either one, put your own **bootup.mp3** or **loadingscreen.mp3** in the **sfx** folder next to the launcher. Updates leave those files alone.
+Version 2.2.0 keeps detail for longer while driving, makes trees change less visibly up close and steadies DLSS frame generation on RTX 20 and 30 cards.
 
 Huatweni's Launcher combines **LMB (larp-more-better)** and **VODKA** in one Windows port. Pick a quality preset, check your system and launch from one window. The installer includes the launcher, engines and runtime support files, plus Huatweni's Menu. Bring your own legally obtained Xbox Series GDK game files.
 
