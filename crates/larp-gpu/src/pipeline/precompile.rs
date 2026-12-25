@@ -279,7 +279,8 @@ fn identity_from(build: &[u8; 32], shader_replace: &[u8; 32], hdr_enabled: bool)
 fn identity() -> [u8; 32] {
     identity_from(
         crate::shader_cache::build(),
-        &crate::shader_replace::identity(),
+        // (with the engine's own, `LARP_FAST_SHADOWS`)
+        blake3::hash(&[crate::shader_replace::identity(), crate::shader_replace::builtin_identity()].concat()).as_bytes(),
         crate::hdr::hdr_enabled(),
     )
 }

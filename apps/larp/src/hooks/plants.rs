@@ -40,8 +40,19 @@
 //! own unless `LARP_PLANT_DISTANCE` gives a least factor, 1 to 2: 1.25 took 2 to
 //! 3 ms a frame in the first seconds of a flight and could not be told apart in
 //! its picture. It goes back to the title's, slowly, while memory is short.
+//!
+//! From that distance on, coming closer, the picture is dithered into the model
+//! over 5 m, for every kind the same ([`at::FADE`]): at 60 km/h within 0.3 s,
+//! 60 to 110 m ahead, and as the model has other leaves and another brightness
+//! that is seen as a flicker of the tree. Here it takes [`FADE`] metres, and
+//! the distance is as much greater as that is more than the title's 5
+//! ([`distance`]): the change begins earlier and ends where the title's ends.
+//! (Without the greater distance it was as soft, but came 20 m closer.) A tree
+//! has the width from when it is made to its end, the title's own if memory
+//! was short then; the distance goes back slowly while memory is short.
+//! `LARP_PLANT_FADE`: metres, 5 to 60, `0` for the title's own.
 
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -70,6 +81,20 @@ mod at {
     /// The factor (f32) on the distance up to which a plant is its model, read
     /// once a frame by title+0xDC5580.
     pub(super) const MODELS: usize = 0x68B_D138;
+    /// The function that answers over how many metres (f32) a model fades,
+    /// always 5, and its two calls: where a plant's drawable is made and where
+    /// it is copied.
+    pub(super) const FADE: usize = 0x55B_0330;
+    pub(super) const FADE_CODE: [u8; 9] = [0xC5, 0xFA, 0x10, 0x05, 0x8C, 0x9F, 0xBA, 0x00, 0xC3];
+    pub(super) const FADE_CALLS: [(usize, [u8; 5]); 2] =
+        [(0xB_61E4, [0xE8, 0x47, 0xA1, 0x4F, 0x05]), (0xB_6E93, [0xE8, 0x98, 0x94, 0x4F, 0x05])];
+    /// The factor (f32) as the title uses it, and the call of the function that
+    /// answers it in the one that multiplies it with a kind's distance
+    /// (title+0x4E67210): the kind is in `rcx` at both.
+    pub(super) const FACTOR: usize = 0x767_6738;
+    pub(super) const FACTOR_CALL: (usize, [u8; 5]) = (0x4E6_7224, [0xE8, 0x27, 0x00, 0x00, 0x00]);
+    /// A kind's distance (f32) in it.
+    pub(super) const DISTANCE: usize = 0x58;
 }
 
 /// How long a level stays after it was last asked for, in ms.
@@ -86,6 +111,11 @@ const EARLY: f32 = 0.5;
 /// and its change in a second.
 const FARTHER: f32 = 1.25;
 const FARTHER_RATE: f32 = 0.05;
+/// Over how many metres a model fades, the title's own and here.
+const OWN_FADE: f32 = 5.0;
+const FADE: f32 = 25.0;
+/// The change in a second of what is added to the distance, metres.
+const PLUS_RATE: f32 = 2.0;
 /// The part of the title's streaming pool in use from which on it is short, and
 /// up to which it has to fall to be so no more.
 const POOL_SHORT: f32 = 0.93;
@@ -94,6 +124,12 @@ const POOL_FREE: f32 = 0.85;
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static HELD: OnceLock<u64> = OnceLock::new();
 static AHEAD: OnceLock<Ahead> = OnceLock::new();
+/// The width of the fades of the plants made now (f32 bits).
+static FADE_NOW: AtomicU32 = AtomicU32::new(OWN_FADE.to_bits());
+/// Metres added to the distance of every kind now (f32 bits).
+static PLUS_NOW: AtomicU32 = AtomicU32::new(0);
+/// The plants made since the last report with the wide fade and with the title's.
+static FADES: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 static STATE: Mutex<State> = Mutex::new(State::new());
 
 /// 0 for no texture, 1 to 4 from the coarsest level to the finest.
@@ -137,6 +173,8 @@ struct Ahead {
     small: bool,
     /// The least factor on the models' distance, 1 the title's own.
     farther: f32,
+    /// Metres a model fades over, [`OWN_FADE`] the title's own.
+    fade: f32,
     /// `used` and `budget` (u64), 0 where not known.
     pool: (usize, usize),
 }
@@ -180,8 +218,10 @@ struct State {
     least: Setting,
     bias: Setting,
     models: Setting,
-    /// The factor asked for now, and when it was last changed.
+    /// The factor asked for now, and when it and what follows were last changed.
     farther: f32,
+    /// Metres added to the distance now.
+    plus: f32,
     moved: Option<Instant>,
     kinds: Vec<Kept>,
     said: u64,
@@ -193,7 +233,7 @@ struct State {
 
 impl State {
     const fn new() -> State {
-        State { start: None, short: false, shorts: 0, least: Setting { own: 0.0, put: None }, bias: Setting { own: 0.0, put: None }, models: Setting { own: 0.0, put: None }, farther: 1.0, moved: None, kinds: Vec::new(), said: 0, frames: 0, title: 0, made: 0 }
+        State { start: None, short: false, shorts: 0, least: Setting { own: 0.0, put: None }, bias: Setting { own: 0.0, put: None }, models: Setting { own: 0.0, put: None }, farther: 1.0, plus: 0.0, moved: None, kinds: Vec::new(), said: 0, frames: 0, title: 0, made: 0 }
     }
 }
 
@@ -233,6 +273,40 @@ fn parse_farther(value: Option<&str>) -> f32 {
     }
 }
 
+/// `LARP_PLANT_FADE`: metres.
+fn parse_fade(value: Option<&str>) -> f32 {
+    match value.map(str::trim) {
+        None | Some("" | "on" | "true") => FADE,
+        Some("off" | "false" | "title") => OWN_FADE,
+        Some(v) => v.parse::<f32>().ok().filter(|v| v.is_finite()).map_or(FADE, |v| v.clamp(OWN_FADE, 60.0)),
+    }
+}
+
+/// In place of the title's function that answers how wide a plant's fade is.
+extern "system" fn fade() -> f32 {
+    let now = f32::from_bits(FADE_NOW.load(Relaxed));
+    FADES[usize::from(now <= OWN_FADE)].fetch_add(1, Relaxed);
+    now
+}
+
+/// In place of the title's function that answers the factor on the distance of
+/// `kind`: one that makes it [`PLUS_NOW`] greater. The picture and the model
+/// of a tree both take their distance from there.
+///
+/// # Safety
+/// `kind` is one of the title's kinds, as in the call replaced, after which
+/// its distance has just been read.
+unsafe extern "system" fn factor(kind: *const u8) -> f32 {
+    // SAFETY: the title's f32 in its mapped image, aligned; `kind` is good.
+    let (own, distance) = unsafe { (((BASE.load(Relaxed) + at::FACTOR) as *const f32).read_volatile(), kind.add(at::DISTANCE).cast::<f32>().read()) };
+    farther_by(own, distance, f32::from_bits(PLUS_NOW.load(Relaxed)))
+}
+
+/// The factor that makes `distance` times `own` greater by `plus`.
+fn farther_by(own: f32, distance: f32, plus: f32) -> f32 {
+    if distance > 1.0 { own + plus / distance } else { own }
+}
+
 /// The title's settings for its next step, and whether memory is short.
 fn settings(state: &mut State, base: usize, ahead: &Ahead) {
     if ahead.pool.0 != 0 {
@@ -242,6 +316,7 @@ fn settings(state: &mut State, base: usize, ahead: &Ahead) {
     }
     state.shorts += u32::from(state.short);
     let short = state.short || cardmem::pressure_level() >= 2;
+    FADE_NOW.store(if short { OWN_FADE } else { ahead.fade }.to_bits(), Relaxed);
     // SAFETY (both): the title's f32 settings, aligned, read by the step that
     // calls this and, a stale value being as good, by what runs beside it.
     let hold = |setting: &mut Setting, rva: usize, want: &dyn Fn(f32) -> f32| {
@@ -256,9 +331,12 @@ fn settings(state: &mut State, base: usize, ahead: &Ahead) {
     if ahead.early > 0.0 {
         hold(&mut state.bias, at::BIAS, &|own| bias(own, ahead.early, short));
     }
+    let now = Instant::now();
+    let dt = state.moved.replace(now).map_or(0.0, |t| (now - t).as_secs_f32().min(0.25));
+    let to = if short { 0.0 } else { ahead.fade - OWN_FADE };
+    state.plus += (to - state.plus).clamp(-PLUS_RATE * dt, PLUS_RATE * dt);
+    PLUS_NOW.store(state.plus.to_bits(), Relaxed);
     if ahead.farther > 1.0 {
-        let now = Instant::now();
-        let dt = state.moved.replace(now).map_or(0.0, |t| (now - t).as_secs_f32().min(0.25));
         let to = if short { 1.0 } else { ahead.farther };
         state.farther += (to - state.farther).clamp(-FARTHER_RATE * dt, FARTHER_RATE * dt);
         let farther = state.farther;
@@ -337,7 +415,8 @@ fn levels(state: &mut State, sets: usize, count: usize) {
                 "plants: the last {} frames: the game wanted to change the texture level of a kind {} times, {} were made; \
                  {held} of {count} kept finer than it asks now (for {} s); without textures {}, by level 0-3: {:?} \
                  (LARP_PLANT_HOLD=0: the game's own); asked for {} levels early (LARP_PLANT_EARLY), small ones {} \
-                 (LARP_PLANT_SMALL), short of streaming memory in {} frames; models up to at least {:.2} times their distance (LARP_PLANT_DISTANCE)",
+                 (LARP_PLANT_SMALL), short of streaming memory in {} frames; models up to at least {:.2} times their distance (LARP_PLANT_DISTANCE) \
+                 and {:.0} m; made with a wide fade {}, with the game's {} (LARP_PLANT_FADE)",
                 state.frames,
                 state.title,
                 state.made,
@@ -348,6 +427,9 @@ fn levels(state: &mut State, sets: usize, count: usize) {
                 if state.least.put.is_some() { "from afar" } else { "as the game has them" },
                 state.shorts,
                 state.farther,
+                state.plus,
+                FADES[0].swap(0, Relaxed),
+                FADES[1].swap(0, Relaxed),
             );
         }
         (state.said, state.frames, state.title, state.made, state.shorts) = (now, 0, 0, 0, 0);
@@ -362,8 +444,9 @@ pub(crate) fn install(hash: &str, base: usize) {
     let early = parse_early(var("LARP_PLANT_EARLY").as_deref());
     let small = !var("LARP_PLANT_SMALL").is_some_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no" | "title"));
     let farther = parse_farther(var("LARP_PLANT_DISTANCE").as_deref());
-    if hold == 0 && early <= 0.0 && !small && farther <= 1.0 || var("LARP_DRIVING_DETAIL").is_some_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")) {
-        tracing::info!("plants: texture levels are the game's own (LARP_PLANT_HOLD, LARP_PLANT_EARLY, LARP_PLANT_SMALL, LARP_PLANT_DISTANCE, LARP_DRIVING_DETAIL)");
+    let fade_over = parse_fade(var("LARP_PLANT_FADE").as_deref());
+    if hold == 0 && early <= 0.0 && !small && farther <= 1.0 && fade_over <= OWN_FADE || var("LARP_DRIVING_DETAIL").is_some_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")) {
+        tracing::info!("plants: texture levels are the game's own (LARP_PLANT_HOLD, LARP_PLANT_EARLY, LARP_PLANT_SMALL, LARP_PLANT_DISTANCE, LARP_PLANT_FADE, LARP_DRIVING_DETAIL)");
         return;
     }
     if hash != super::RETAIL_BUILD {
@@ -372,7 +455,7 @@ pub(crate) fn install(hash: &str, base: usize) {
     }
     let _ = HELD.set(hold);
     let pool = larp_game::hooks::hooks(hash).and_then(|h| h.mip_counts).map_or((0, 0), |m| (base + m.used, base + m.budget));
-    let _ = AHEAD.set(Ahead { early, small, farther, pool });
+    let _ = AHEAD.set(Ahead { early, small, farther, fade: fade_over, pool });
     BASE.store(base, Relaxed);
     // SAFETY: the exact image, mapped at `base`, no title thread yet; the
     // call's five bytes are compared before they are changed.
@@ -383,7 +466,36 @@ pub(crate) fn install(hash: &str, base: usize) {
             hold / 1000,
             if small { ", small ones have theirs from afar (LARP_PLANT_SMALL)" } else { "" }
         ),
-        Err(e) => tracing::warn!("plants: texture levels stay the game's own: {e}"),
+        Err(e) => {
+            tracing::warn!("plants: texture levels stay the game's own: {e}");
+            return;
+        }
+    }
+    if fade_over <= OWN_FADE {
+        tracing::info!("plants: models fade over the game's own 5 m (LARP_PLANT_FADE)");
+        return;
+    }
+    // SAFETY: inside the exact image, as above.
+    let known = unsafe { std::slice::from_raw_parts((base + at::FADE) as *const u8, at::FADE_CODE.len()) } == at::FADE_CODE;
+    if !known {
+        tracing::warn!("plants: models keep the game's own fade, its function is another");
+        return;
+    }
+    // The distance first: wide fades alone would bring the change closer.
+    let (call, code) = at::FACTOR_CALL;
+    // SAFETY: as above; the kind is in `rcx` at this call, in the function that
+    // has just read its distance, and the answer is a float.
+    if let Err(e) = unsafe { larp_loader::call_site(base + call, &code, factor as *const () as usize) } {
+        tracing::warn!("plants: models keep the game's own fade: {e}");
+        return;
+    }
+    for (call, code) in at::FADE_CALLS {
+        // SAFETY: as above; the function called takes a name this one needs not
+        // and answers a float.
+        match unsafe { larp_loader::call_site(base + call, &code, fade as *const () as usize) } {
+            Ok(()) => tracing::info!("plants: models made at {call:#x} fade over {fade_over} m (LARP_PLANT_FADE=0: the game's own 5)"),
+            Err(e) => tracing::warn!("plants: models made at {call:#x} keep the game's own fade: {e}"),
+        }
     }
 }
 
@@ -441,6 +553,12 @@ mod tests {
         for (text, factor) in [(None, 1.0), (Some("on"), FARTHER), (Some("0"), 1.0), (Some("off"), 1.0), (Some("1.5"), 1.5), (Some("9"), 2.0), (Some("x"), 1.0)] {
             assert_eq!(parse_farther(text), factor, "{text:?}");
         }
+        for (text, metres) in [(None, FADE), (Some("0"), OWN_FADE), (Some("off"), OWN_FADE), (Some("40"), 40.0), (Some("999"), 60.0), (Some("x"), FADE)] {
+            assert_eq!(parse_fade(text), metres, "{text:?}");
+        }
+        // 80 m times 1.5 and 20 more; a kind without a distance keeps the factor.
+        assert_eq!((farther_by(1.5, 80.0, 20.0) * 80.0).round(), 140.0);
+        assert_eq!([farther_by(1.5, 80.0, 0.0), farther_by(1.5, 0.0, 20.0), farther_by(1.5, -1.0, 20.0)], [1.5; 3]);
         // Short from 93% on, until under 85%; unknown is not short.
         assert_eq!([pool_short(false, 92, 100), pool_short(false, 93, 100), pool_short(true, 86, 100), pool_short(true, 84, 100), pool_short(true, 9, 0)], [false, true, true, false, false]);
     }

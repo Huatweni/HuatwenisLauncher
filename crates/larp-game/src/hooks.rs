@@ -1348,6 +1348,8 @@ pub struct Hooks {
     pub record_pools: Option<RecordPools>,
     pub pool_full: Option<PoolFull>,
     pub veh_free_list: Option<VehFreeList>,
+    /// The guard of the list of visible objects (`apps/larp` `instance_list.rs`).
+    pub instance_list: Option<InstanceList>,
     pub spin_fixes: Option<SpinFixes>,
     pub frame_ring: Option<FrameRing>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
@@ -2361,6 +2363,17 @@ const HOOKS: &[Hooks] = &[Hooks {
         in_use_at: 0x10,
         element_size: 0x9660,
     }),
+    instance_list: Some(InstanceList {
+        // push rsi, rdi, rbx; mov eax, 20h.
+        add: Function { rva: 0x25E_6310, entry: &[0x56, 0x57, 0x53, 0xB8, 0x20, 0x00, 0x00, 0x00], rip_relative: &[] },
+        // push rsi, rdi, rbx; sub rsp, 20h.
+        add_batch: Function { rva: 0x4F2_AAD0, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        scan_next_at: 0x2_8578,
+        records: 0x940_BFF0,
+        next: 0x957_F170,
+        batches: 0x93F_6820,
+        batches_used: 0x940_BFE0,
+    }),
     veh_free_list: Some(VehFreeList {
         first_fit: Function { rva: 0x262_6830, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
         last_fit: Function { rva: 0x262_6930, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
@@ -2645,6 +2658,48 @@ pub struct JobPool {
     pub count_at: usize,
     pub in_use_at: usize,
     pub element_size: u32,
+}
+
+/// The title's list of the objects a frame sees (`apps/larp`
+/// `instance_list.rs`): a fixed array of 32-byte records with the
+/// pointer to the next free one right behind the last, and the array of the
+/// batches they came in, with its count right behind it. The setup at
+/// `+0x80D5C3` writes both capacities (47,500 and 5,500) into the scan's
+/// settings, but neither function here reads them.
+#[derive(Debug, Clone, Copy)]
+pub struct InstanceList {
+    /// `(object) -> record`: adds one record (`lock xadd [next], 20h`). Its
+    /// two callers drop the result.
+    pub add: Function,
+    /// `(job, batch)`: adds what one visibility job found, up to 320 records
+    /// that lie at `batch + 10h`, their count (u32) at `batch + 4`. The job's
+    /// first word is the scan's settings.
+    pub add_batch: Function,
+    /// In the scan's settings: the address of the next-record pointer of the
+    /// list the batch goes to.
+    pub scan_next_at: usize,
+    /// Offsets in the image of the records and of the next-record pointer.
+    pub records: usize,
+    pub next: usize,
+    /// Offsets in the image of the batches (16 bytes each: address, count)
+    /// and of their u32 count.
+    pub batches: usize,
+    pub batches_used: usize,
+}
+
+impl InstanceList {
+    /// One record's size in bytes.
+    pub const RECORD: usize = 32;
+
+    /// How many records the list has room for.
+    pub const fn most_records(&self) -> usize {
+        (self.next - self.records) / Self::RECORD
+    }
+
+    /// How many batches it has room for.
+    pub const fn most_batches(&self) -> usize {
+        (self.batches_used - self.batches) / 16
+    }
 }
 
 /// The vehicles' GPU buffer pool's free list, its walks guarded against loops (`apps/larp` `vehfree.rs`).
