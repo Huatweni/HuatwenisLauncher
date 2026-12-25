@@ -294,6 +294,7 @@ fn main() -> ExitCode {
     // The game's HUD shows the launcher's version in its top-right corner.
     // SAFETY: first thing in main, before any thread starts.
     // A test build reads "1.6.3 TEST" rather than "1.6.3-TEST".
+    larp_launcher::saves::home::enable();
     unsafe { env::set_var("HUATWENI_LAUNCHER_VERSION", env!("CARGO_PKG_VERSION").replace('-', " ")) };
     match run() {
         Ok(()) => ExitCode::SUCCESS,

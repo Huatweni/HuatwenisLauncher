@@ -107,7 +107,7 @@ fn uninstall(args: &Args, me: &std::path::Path) -> i32 {
         }
     }
     let ask = format!(
-        "Remove {} from\n{}?\n\nYour settings (lmb.toml), saves (data), logs, mod settings and backups stay in that folder.",
+        "Remove {} from\n{}?\n\nYour game progress stays: it is in %APPDATA%\\HuatwenisLauncher (and in the data folder here).\nYour settings (lmb.toml), logs, mod settings and backups stay in this folder.",
         install::APP_NAME,
         dir.display()
     );

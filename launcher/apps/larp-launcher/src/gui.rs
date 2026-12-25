@@ -27,6 +27,7 @@ use std::{
 mod changelog;
 mod desktop;
 mod hotkeys;
+pub(crate) use hotkeys::key_name;
 mod launching;
 mod legacy_cache;
 mod paint;
@@ -54,17 +55,19 @@ use rows::{Kind, ROWS, Section};
 pub(crate) const PRESETS: [(&str, &str, &str); 4] = larp_settings::presets::BUILTINS;
 /// The main tabs down the left side, and the page each one opens.
 const MAIN_TABS: [&str; 5] = ["HOME", "SETTINGS", "MODS", "SAVES", "SYSTEM"];
-const PAGES: [Page; 5] = [Page::Home, Page::Graphics, Page::Mods, Page::Saves, Page::System];
+const PAGES: [Page; 5] = [Page::Home, Page::Upscaling, Page::Mods, Page::Saves, Page::System];
 /// SETTINGS' sub tabs.
-const SETTINGS_TABS: [&str; 7] = ["Graphics", "Display", "HDR", "Controls", "Audio", "Tools", "UI"];
-const SETTINGS_PAGES: [Page; 7] = [
+/// In the order of the F10 window's tabs.
+const SETTINGS_TABS: [&str; 8] = ["Upscaling", "Graphics", "Display", "Controls", "Interface", "Sound", "Expert", "Tools"];
+const SETTINGS_PAGES: [Page; 8] = [
+    Page::Upscaling,
     Page::Graphics,
     Page::Display,
-    Page::Hdr,
     Page::Hotkeys,
-    Page::Audio,
-    Page::Tools,
     Page::Overlay,
+    Page::Audio,
+    Page::Expert,
+    Page::Tools,
 ];
 /// Sub-tab ids (26..=33), the version and play menus, and the setting search.
 const SUB_NAV: u32 = 26;
@@ -110,8 +113,11 @@ const PRESENCE: u32 = 84;
 /// The Discord switch's three stops, left to right: off, game only, everything.
 /// 91..=93 (85..=87 clashed with the Performance tile, 86).
 const PRESENCE_STOP: u32 = 91;
+/// Setup: the named steps across the top (one id each), and Skip on the saves step.
+const SETUP_TAB: u32 = 96;
+const SETUP_SKIP: u32 = 85;
+const SETUP_STEPS: [&str; 4] = ["Game folder", "Saves", "Preset", "Finish"];
 const PRESENCE_MODES: [&str; 3] = ["off", "game", "full"];
-const ADV_TOGGLE: u32 = 57;
 const WARP_FG_OFF: u32 = 58;
 const WARP_BYPASS: u32 = 59;
 const EXT_RELOAD: u32 = 60;
@@ -134,6 +140,7 @@ const HISTORY: u32 = 74;
 const OVERLAY_PAGE: u32 = 75;
 const SAVE_BACKUP: u32 = 76;
 const SAVE_PICK: u32 = 77;
+const SAVE_FOLDER: u32 = 73;
 const SHADERS: u32 = 78;
 const LAUNCH_DISMISS: u32 = 79;
 const REPORT_REVEAL: u32 = 80;
@@ -167,7 +174,8 @@ pub(crate) enum Page {
     Changelog,
     Tools,
     Shader,
-    Hdr,
+    Upscaling,
+    Expert,
     Mods,
     System,
     Saves,
@@ -184,7 +192,8 @@ impl Page {
             Page::Home => Some(0),
             Page::Graphics
             | Page::Display
-            | Page::Hdr
+            | Page::Upscaling
+            | Page::Expert
             | Page::Controls
             | Page::Hotkeys
             | Page::Audio
@@ -202,20 +211,27 @@ impl Page {
     /// The SETTINGS sub tab a page sits under.
     fn settings_tab(self) -> Option<usize> {
         match self {
-            Page::Graphics => Some(0),
-            Page::Display => Some(1),
-            Page::Hdr => Some(2),
+            Page::Upscaling => Some(0),
+            Page::Graphics => Some(1),
+            Page::Display => Some(2),
             Page::Controls | Page::Hotkeys => Some(3),
-            Page::Audio => Some(4),
-            Page::Tools | Page::Shader | Page::Snapshots | Page::Performance => Some(5),
-            Page::Overlay => Some(6),
+            Page::Overlay => Some(4),
+            Page::Audio => Some(5),
+            Page::Expert => Some(6),
+            Page::Tools | Page::Shader | Page::Snapshots | Page::Performance => Some(7),
             _ => None,
         }
     }
     fn list(self) -> bool {
         matches!(
             self,
-            Page::Graphics | Page::Display | Page::Hdr | Page::Controls | Page::Audio | Page::Overlay
+            Page::Upscaling
+                | Page::Graphics
+                | Page::Display
+                | Page::Controls
+                | Page::Audio
+                | Page::Overlay
+                | Page::Expert
         )
     }
 }
@@ -263,6 +279,8 @@ pub enum Input {
     Up(f32, f32),
     Wheel(f32),
     Key(u32),
+    /// A pressed key or mouse button for the action picked on the key page, by truekeys name.
+    Bind(&'static str),
     Char(char),
     Search,
     Pad(u16),
@@ -357,7 +375,6 @@ pub struct AppState {
     mode: InputMode,
     scroll: f32,
     scroll_max: f32,
-    advanced: bool,
     reveal: bool,
     typing: Option<(usize, String)>,
     offset: usize,
@@ -373,6 +390,8 @@ pub struct AppState {
     probe: Option<std::thread::JoinHandle<Result<HeapReading>>>,
     snapshots: Vec<store::SnapshotInfo>,
     save_sources: Vec<saves::SaveSource>,
+    /// What the last import or restore did, shown on the setup step.
+    save_note: String,
     backups: Vec<PathBuf>,
     last_report: Option<PathBuf>,
     developer_mode: Option<bool>,
@@ -567,7 +586,6 @@ impl AppState {
             mode: InputMode::Pointer,
             scroll: 0.,
             scroll_max: 0.,
-            advanced: false,
             reveal: false,
             typing: None,
             offset: 0,
@@ -582,6 +600,7 @@ impl AppState {
             probe: None,
             snapshots: vec![],
             save_sources: vec![],
+            save_note: String::new(),
             backups: vec![],
             last_report: None,
             developer_mode: developer_mode(),
@@ -623,6 +642,15 @@ impl AppState {
         s.load_config();
         if !smoke {
             music::supply(&s.root);
+            match saves::home::settle(&s.root) {
+                Ok(done) => {
+                    for settled in done {
+                        s.log(&settled.note());
+                        s.toast(settled.note(), None);
+                    }
+                }
+                Err(e) => s.log(&format!("Saves stay in the launcher's folder: {e:#}")),
+            }
         }
         if !smoke && !s.cfg.ui.skip_splash {
             s.splash = Some(splash::Splash::default());
@@ -684,6 +712,10 @@ impl AppState {
         };
         match loaded {
             Ok(cfg) => {
+                let old = fs::read_to_string(self.root.join("lmb.toml")).is_ok_and(|t| LmbConfig::has_row_overrides(&t));
+                if old && self.writable() && let Err(e) = store::save_lmb(&self.root, &cfg, "Options moved to their own keys") {
+                    self.log(&format!("Options kept as overrides: {e:#}"));
+                }
                 self.saved = cfg.clone();
                 self.cfg = cfg;
             }
@@ -710,6 +742,7 @@ impl AppState {
         {
             self.game = Some(exe);
         }
+        self.mouse_settings_from_keys();
         self.recheck();
         let setup = self.writable() && (!self.cfg.meta.setup_done || self.game.is_none());
         self.goto(if setup { Page::Setup(1) } else { Page::Home });
@@ -952,7 +985,8 @@ impl AppState {
         })();
         match result {
             Ok(id) => {
-                self.saved = self.cfg.clone();
+                let was = std::mem::replace(&mut self.saved, self.cfg.clone());
+                self.mouse_settings_to_keys(&was);
                 self.stamp = file_stamp(&self.root);
                 self.save_error = None;
                 if id.is_some() {
@@ -1103,50 +1137,34 @@ impl AppState {
     fn warp_conflict(&self) -> bool {
         self.guardrails.iter().any(|guard| guard.id == "fg.warp")
     }
-    fn advanced_changes(&self) -> usize {
+    /// How many rows of a heading differ from what the chosen preset sets.
+    fn changes(&self, section: Section) -> usize {
         let mut base = LmbConfig::default();
         if let Some(i) = self.selected() {
             let _ = base.apply_profile(PRESETS[i].0);
         }
-        ROWS.iter()
-            .enumerate()
-            .filter(|(i, r)| {
-                r.section == Section::Advanced
-                    && self.visible(*i)
-                    && (r.get)(&self.cfg) != (r.get)(&base)
-            })
+        rows::layout()
+            .iter()
+            .filter(|place| place.1 == section)
+            .flat_map(|place| &place.2)
+            .filter(|&&i| self.visible(i) && (ROWS[i].get)(&self.cfg) != (ROWS[i].get)(&base))
             .count()
-    }
-    fn sections(&self) -> &'static [Section] {
-        match self.page {
-            Page::Graphics => &[Section::Core, Section::Visuals, Section::Advanced],
-            Page::Display => &[Section::Display],
-            Page::Hdr => &[Section::Hdr],
-            Page::Controls => &[Section::Controls, Section::DualSense],
-            Page::Audio => &[Section::Audio],
-            Page::Overlay => &[Section::Overlay],
-            _ => &[],
-        }
     }
     pub(crate) fn items(&self) -> Vec<Item> {
         let mut out = vec![];
         if self.page == Page::Overlay {
             out.push(Item::Themes);
         }
-        for &section in self.sections() {
-            out.push(Item::Head(section));
-            if section == Section::Advanced && !self.advanced {
+        for (_, section, rows) in rows::layout().iter().filter(|place| place.0 == self.page) {
+            let mut shown = rows.iter().filter(|&&i| self.visible(i)).peekable();
+            if shown.peek().is_none() {
                 continue;
             }
-            if section == Section::Advanced && self.warp_conflict() {
+            out.push(Item::Head(*section));
+            if *section == Section::InputDelay && self.warp_conflict() {
                 out.push(Item::Warp);
             }
-            out.extend(
-                ROWS.iter()
-                    .enumerate()
-                    .filter(|(i, r)| r.section == section && self.visible(*i))
-                    .map(|(i, _)| Item::Row(i)),
-            );
+            out.extend(shown.map(|&i| Item::Row(i)));
         }
         out
     }
@@ -1304,6 +1322,9 @@ impl AppState {
         if let Err(e) = self.commit_edits(false) {
             self.log(&format!("Could not keep typed value: {e:#}"));
         }
+        if page == Page::Controls {
+            self.mouse_settings_from_keys();
+        }
         self.reset_focus();
         self.cleanup.disarm();
         let was = self.page.tab();
@@ -1323,12 +1344,16 @@ impl AppState {
         self.down = None;
         self.mask = 0;
         self.focus = match page {
-            Page::Home | Page::Setup(3) => PLAY,
-            Page::Setup(1) => NEXT,
+            Page::Upscaling
+            | Page::Graphics
+            | Page::Display
+            | Page::Controls
+            | Page::Audio
+            | Page::Overlay
+            | Page::Expert => self.first_row(),
+            Page::Home | Page::Setup(4) => PLAY,
+            Page::Setup(1 | 2) => NEXT,
             Page::Setup(_) => PRESET + self.recommended() as u32,
-            Page::Graphics | Page::Display | Page::Hdr | Page::Controls | Page::Audio | Page::Overlay => {
-                self.first_row()
-            }
             Page::Mods => NAV + 2,
             Page::System => NAV + 4,
             Page::Tools => SHADERS,
@@ -1341,7 +1366,8 @@ impl AppState {
             Page::Hotkeys => hotkeys::HK_GROUP,
             Page::Changelog => changelog::CHANGELOG,
         };
-        if page == Page::Saves {
+        if matches!(page, Page::Saves | Page::Setup(2)) {
+            self.save_note.clear();
             self.refresh_saves();
         }
         if page == Page::Hotkeys {
@@ -1523,13 +1549,8 @@ impl AppState {
             }
             Job::Imported(r) => {
                 self.refresh_saves();
-                self.toast(
-                    format!(
-                        "Copied {} save files · {} kept",
-                        r.copied_files, r.skipped_existing
-                    ),
-                    None,
-                )
+                self.save_note = format!("Copied {} save files · {} kept", r.copied_files, r.skipped_existing);
+                self.toast(self.save_note.clone(), None)
             }
             Job::Backup(dir) => {
                 self.refresh_saves();
@@ -1651,13 +1672,22 @@ impl AppState {
         let root = self.root.clone();
         let tid = saves::import_title_id(&self.title_id(), &dir)?;
         self.start("Importing saves", move |_| {
-            Ok(Job::Imported(saves::import_saves(&root, &tid, &dir, true)?))
+            Ok(Job::Imported(saves::import_saves(&saves::home::ready(&root)?, &tid, &dir, true)?))
         })
+    }
+    /// Moves setup to a step (1 to 4), from NEXT, Skip or the named steps at the top.
+    fn setup_step(&mut self, n: u8) -> Result<()> {
+        ensure!(n == 1 || self.game.is_some(), "Choose your game folder first");
+        if n == 4 && self.selected().is_none() {
+            self.preset(self.recommended())?
+        }
+        self.goto(Page::Setup(n));
+        Ok(())
     }
     fn refresh_saves(&mut self) {
         let tid = self.title_id();
         self.save_sources = saves::discover_save_sources(&self.root, &tid, &[]).unwrap_or_default();
-        self.backups = saves::list_backups(&self.root, &tid).unwrap_or_default();
+        self.backups = saves::list_backups(&saves::home::home(&self.root), &tid).unwrap_or_default();
     }
     pub(crate) fn cache_dir(&self) -> PathBuf {
         frontier::resolved_cache_dir(&self.root, &self.cfg, self.local_app_data.as_deref())
@@ -1876,18 +1906,11 @@ impl AppState {
                 self.choose(dir)?;
             }
             NEXT => match self.page {
-                Setup(1) => {
-                    ensure!(self.game.is_some(), "Choose your game folder first");
-                    self.goto(Setup(2));
-                }
-                Setup(2) => {
-                    if self.selected().is_none() {
-                        self.preset(self.recommended())?
-                    }
-                    self.goto(Setup(3))
-                }
+                Setup(n) if n < 4 => self.setup_step(n + 1)?,
                 _ => {}
             },
+            SETUP_SKIP if self.page == Setup(2) => self.setup_step(3)?,
+            SETUP_TAB..ROW if matches!(self.page, Setup(_)) => self.setup_step((id - SETUP_TAB) as u8 + 1)?,
             BACK if self.page == Setup(1) && !self.cfg.meta.setup_done => return Ok(Action::Quit),
             BACK => self.goto(match self.page {
                 Setup(n) if n > 1 => Setup(n - 1),
@@ -1897,10 +1920,10 @@ impl AppState {
             }),
             PLAY | DONE => {
                 ensure!(!self.busy(), "Wait for the current operation");
-                if self.page == Setup(3) {
+                if self.page == Setup(4) {
                     self.finish_setup()?;
                 }
-                if self.page == Setup(3) && self.first_steam {
+                if self.page == Setup(4) && self.first_steam {
                     if let Err(e) = self.tool() {
                         self.optional_failed(e)
                     } else {
@@ -1928,10 +1951,6 @@ impl AppState {
                 }
             }
             id if (PRESET..PRESET + PRESETS.len() as u32).contains(&id) => self.preset((id - PRESET) as usize)?,
-            ADV_TOGGLE => {
-                self.advanced = !self.advanced;
-                self.focus = ADV_TOGGLE;
-            }
             WARP_FG_OFF => self.save_now("Frame generation off", |c| {
                 frontier::apply_guardrail_fix(c, &frontier::GuardrailFixAction::DisableFg);
                 Ok(())
@@ -2062,8 +2081,13 @@ impl AppState {
                 ensure!(self.writable(), "Read only");
                 let tid = self.title_id();
                 self.start("Backing up saves", move |_| {
-                    Ok(Job::Backup(saves::backup_saves(&root, &tid)?))
+                    Ok(Job::Backup(saves::backup_saves(&saves::home::ready(&root)?, &tid)?))
                 })?;
+            }
+            SAVE_FOLDER => {
+                let dir = saves::home::ready(&root)?.join("data").join(self.title_id()).join("saves");
+                fs::create_dir_all(&dir)?;
+                return Ok(Action::Open(dir));
             }
             SAVE_PICK if self.writable() => return Ok(Action::PickSave),
             SAVE_SOURCE..BACKUP => {
@@ -2084,7 +2108,7 @@ impl AppState {
                     .clone();
                 let tid = self.title_id();
                 self.start("Restoring saves", move |_| {
-                    Ok(Job::Imported(saves::restore_backup(&root, &tid, &dir)?))
+                    Ok(Job::Imported(saves::restore_backup(&saves::home::ready(&root)?, &tid, &dir)?))
                 })?;
             }
             LOGS => {
@@ -2132,7 +2156,7 @@ impl AppState {
                 self.toast("Settings restored".into(), restored)
             }
             ROW..TITLE => self.row_activate((id - ROW) as usize, dir, fraction)?,
-            STEAM if self.page == Setup(3) => self.first_steam = !self.first_steam,
+            STEAM if self.page == Setup(4) => self.first_steam = !self.first_steam,
             CONSENT => self.close_steam = !self.close_steam,
             STEAM => self.tool()?,
             ACCOUNT => {
@@ -2291,7 +2315,7 @@ impl AppState {
                 self.game = None;
                 self.goto(Page::Setup(1));
             } else if reason.contains("conflict") {
-                self.goto(Page::Graphics);
+                self.goto(Page::Upscaling);
             } else if reason.contains("Refresh") || reason.contains("display rate") {
                 self.goto(Page::Display)
             }
@@ -2323,7 +2347,6 @@ impl AppState {
             .iter()
             .filter_map(|item| match item {
                 Item::Row(i) => Some(ROW + *i as u32),
-                Item::Head(Section::Advanced) => Some(ADV_TOGGLE),
                 Item::Warp => Some(WARP_FG_OFF),
                 Item::Head(_) | Item::Themes => None,
             })
@@ -2476,6 +2499,11 @@ impl AppState {
                 _ => 0,
             },
             Input::Key(k) => k,
+            Input::Bind(name) => {
+                self.hover = None;
+                self.hk_bind(name)?;
+                return Ok(Action::None);
+            }
         };
         if self.presets_key(key)? {
             return Ok(Action::None);

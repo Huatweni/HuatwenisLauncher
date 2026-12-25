@@ -981,8 +981,8 @@ fn play_inner(
     }
     if !preload && let Some(dir) = argv.get(1).and_then(|title| Path::new(title).parent()) {
         let on = env.get(crate::truekeys::OVERRIDE).is_none_or(|v| v.trim() != "0");
-        match crate::truekeys::apply(dir, on) {
-            Ok(true) => launcher_log(root, &format!("truekeys: hit and pick up on separate keys: {on}")),
+        match crate::truekeys::apply(dir, on, crate::truekeys::chosen_walk(&env)) {
+            Ok(true) => launcher_log(root, &format!("truekeys: keys brought in line (hit and pick up on separate keys: {on})")),
             Ok(false) => {}
             Err(err) => launcher_log(root, &format!("truekeys: {err:#}")),
         }
@@ -990,6 +990,20 @@ fn play_inner(
     let palette = larp_settings::theme::palette(id);
     if !larp_settings::theme::is_builtin(palette.id) {
         vars.insert("LARP_UI_PALETTE".into(), larp_settings::theme::to_theme_file(palette));
+    }
+    // Last, with the start lock held and no game of this folder running.
+    if !env.contains_key("LARP_DATA_DIR") && !env.contains_key(crate::saves::home::ENGINE) {
+        match crate::saves::home::settle(root).and_then(|done| Ok((done, crate::saves::home::ready(root)?))) {
+            Ok((done, home)) => {
+                for settled in done {
+                    launcher_log(root, &settled.note());
+                }
+                if home != root {
+                    vars.insert(crate::saves::home::ENGINE.into(), home.join("data").to_string_lossy().into_owned());
+                }
+            }
+            Err(err) => launcher_log(root, &format!("Saves stay in the launcher's folder this time: {err:#}")),
+        }
     }
     let play_log = crate::session_log::Session::start(root);
     let mut child = match spawn(root, &r.exe, &argv, &vars, &env, files) {

@@ -281,6 +281,7 @@ thread_local! {
     static VIEW:RefCell<Weak<RefCell<View>>>=const { RefCell::new(Weak::new()) };
     static QUEUE:RefCell<VecDeque<Event>>=const{RefCell::new(VecDeque::new())};
     static HIGH:Cell<Option<u16>>=const{Cell::new(None)};
+    static TAKEN:Cell<bool>=const{Cell::new(false)};
 }
 fn send(event: Event) {
     QUEUE.with_borrow_mut(|q| q.push_back(event));
@@ -298,6 +299,18 @@ fn character(unit: u16) {
             }
         }
     })
+}
+/// An action is picked on the key page and waits for its key.
+fn wants_key() -> bool {
+    VIEW.with_borrow(Weak::upgrade).is_some_and(|v| v.try_borrow().is_ok_and(|v| v.app.waits_for_key()))
+}
+fn pressed_name(msg: u32, w: usize, l: isize) -> Option<&'static str> {
+    match msg {
+        WM_RBUTTONDOWN => Some("Mouse2"),
+        WM_MBUTTONDOWN => Some("Mouse3"),
+        WM_XBUTTONDOWN => Some(if (w >> 16) & 1 != 0 { "Mouse4" } else { "Mouse5" }),
+        _ => crate::gui::key_name(w as u32, (l >> 16) as u8, l & (1 << 24) != 0),
+    }
 }
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
@@ -361,6 +374,23 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 send(Event::Clear(false));
                 DefWindowProcW(hwnd, msg, w, l)
             }
+            // The action picked on the key page takes the next key or mouse button.
+            WM_KEYDOWN | WM_SYSKEYDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+                if wants_key() && pressed_name(msg, w.0, l.0).is_some() =>
+            {
+                let key = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+                TAKEN.with(|t| t.set(key));
+                // Not a key that was already down when the action was picked.
+                if !(key && l.0 & (1 << 30) != 0)
+                    && let Some(name) = pressed_name(msg, w.0, l.0)
+                {
+                    send(Event::Input(Input::Bind(name)));
+                }
+                LRESULT(0)
+            }
+            // What the taken key types is not for the page.
+            WM_CHAR | WM_SYSCHAR if TAKEN.with(Cell::get) => LRESULT(0),
+            WM_KEYUP | WM_SYSKEYUP if TAKEN.with(|t| t.replace(false)) => LRESULT(0),
             WM_CHAR => {
                 character(w.0 as u16);
                 LRESULT(0)

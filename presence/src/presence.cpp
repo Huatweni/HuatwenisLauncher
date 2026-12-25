@@ -33,6 +33,8 @@ struct Config {
     std::string mode = "full";
 };
 Config g_cfg;
+// VIrage started this game for a benchmark; it closes the game when it is done.
+bool g_benchmark = false;
 
 std::mutex g_lock;
 std::string g_details = "Loading into Leonida";
@@ -90,6 +92,15 @@ void loadConfig() {
     g_cfg.mode = iniGet(L"mode", "full");
     for (auto& c : g_cfg.mode) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
     if (g_cfg.mode != "game" && g_cfg.mode != "off") g_cfg.mode = "full";
+}
+
+// VIrage sets one of these to 1 in the game it starts: a benchmark run, or its route scout.
+bool benchmarkRun() {
+    for (const wchar_t* name : {L"VIRAGE_FLIGHT", L"VIRAGE_SCOUT"}) {
+        wchar_t v[4] = {};
+        if (GetEnvironmentVariableW(name, v, 4) == 1 && v[0] == L'1') return true;
+    }
+    return false;
 }
 
 std::string jsonEscape(const std::string& s) {
@@ -375,11 +386,17 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
         g_dir.erase(g_dir.find_last_of(L"\\/") + 1);
         loadConfig();
         logLine("Huatweni Presence loaded (client_id %s)", g_cfg.clientId.empty() ? "not set" : "set");
+        g_benchmark = benchmarkRun();
+        if (g_benchmark) {
+            g_details = "Benchmarking..";
+            logLine("VIrage benchmark: the status says %s", g_details.c_str());
+        }
         g_ipc = std::thread(ipcThread);
-        scriptRegister(module, scriptMain);
+        // In a benchmark there is nothing to read from the game, so no script runs beside it.
+        if (!g_benchmark) scriptRegister(module, scriptMain);
     } else if (reason == DLL_PROCESS_DETACH) {
         g_quit = true;
-        scriptUnregister(module);
+        if (!g_benchmark) scriptUnregister(module);
         // Joining in DllMain would deadlock on the loader lock: the thread sees g_quit and ends by itself.
         (void)reserved;
         if (g_ipc.joinable()) g_ipc.detach();

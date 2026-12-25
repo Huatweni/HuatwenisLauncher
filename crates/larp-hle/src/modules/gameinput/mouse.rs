@@ -259,6 +259,52 @@ impl TrueKeysProbe {
     }
 }
 
+/// The truekeys names of the keys this window has a use of its own for.
+fn own_key_name(vk: usize) -> Option<&'static str> {
+    Some(match vk {
+        0x74 => "F5",
+        0x75 => "F6",
+        0x77 => "F8",
+        0xDB => "LBracket",
+        0xDD => "RBracket",
+        _ => return None,
+    })
+}
+
+/// Whether a truekeys file gives `key` something to do in any state.
+fn keys_file_uses(text: &str, key: &str) -> bool {
+    let mut binds = false;
+    text.lines().any(|line| {
+        let line = line.trim();
+        if let Some(section) = line.strip_prefix('[') {
+            let name = section.split([']', ':']).next().unwrap_or("").trim().to_ascii_lowercase();
+            binds = !matches!(name.as_str(), "options" | "mouse" | "groups");
+            return false;
+        }
+        binds
+            && line.split_once('=').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case(key) && !v.split('#').next().unwrap_or("").trim().is_empty()
+            })
+    })
+}
+
+/// The player put an action on this key (Settings > Hotkeys in the launcher), so it does that
+/// and nothing else. Read at the press: truekeys takes changes while the game runs too.
+fn key_is_the_players(vk: usize) -> bool {
+    if larp_ingame_ui::keys::chosen().iter().any(|k| usize::from(*k) == vk) {
+        return true;
+    }
+    let Some(name) = own_key_name(vk).filter(|_| truekeys_active()) else {
+        return false;
+    };
+    truekeys_file().and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|text| keys_file_uses(&text, name))
+}
+
+fn truekeys_file() -> Option<PathBuf> {
+    let image = crate::runtime::main_image().and_then(crate::runtime::image_path)?;
+    Some(image.parent()?.join("truekeys.ini"))
+}
+
 /// TrueKeys owns native keyboard readings when detected or explicitly enabled.
 pub(super) fn truekeys_active() -> bool {
     static FORCED: OnceLock<Option<bool>> = OnceLock::new();
@@ -2390,13 +2436,63 @@ pub(crate) fn set_live_enabled(on: bool) -> Result<PathBuf, String> {
 
 pub(crate) fn set_sensitivity(sens: f32) -> Result<PathBuf, String> {
     let clamped = sens.clamp(MIN_SENS, MAX_SENS);
-    mutate_and_save(|s| {
+    let kept = mutate_and_save(|s| {
         s.sens = clamped;
         let val = format!("{clamped:.2}");
         s.entries.insert("sensitivity".to_owned(), val.clone());
         s.entries.remove("mouse_sensitivity");
         s.raw_text = upsert_ini_key(&s.raw_text, "sensitivity", &["mouse_sensitivity"], &val);
-    })
+    })?;
+    tell_truekeys("sensitivity", &format!("{clamped:.2}"));
+    Ok(kept)
+}
+
+/// The aiming share of the mouse speed, at once.
+pub(crate) fn set_ads_sensitivity(share: f32) {
+    let share = share.clamp(0.1, 2.0);
+    ADS_SENS_BITS.store(share.to_bits(), Ordering::Relaxed);
+    tell_truekeys("aim_sensitivity", &format!("{share:.2}"));
+}
+
+/// Sets `key` in a truekeys file's `[mouse]`, `None` when it has it so already.
+fn with_mouse_value(text: &str, key: &str, value: &str) -> Option<String> {
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let head = |l: &str| l.trim().strip_prefix('[').and_then(|l| l.split([']', ':']).next()).map(|l| l.trim().to_ascii_lowercase());
+    let at = lines.iter().position(|l| head(l).as_deref() == Some("mouse"))?;
+    let end = lines[at + 1..].iter().position(|l| head(l).is_some()).map_or(lines.len(), |n| at + 1 + n);
+    let line = format!("{key} = {value}");
+    match lines[at + 1..end].iter().position(|l| l.split_once('=').is_some_and(|(k, _)| k.trim() == key)) {
+        Some(i) => {
+            let now = lines[at + 1 + i].split('#').next().unwrap_or("").split_once('=').map(|(_, v)| v.trim().to_owned());
+            let same = now.is_some_and(|now| {
+                now == value || matches!((now.parse::<f32>(), value.parse::<f32>()), (Ok(a), Ok(b)) if (a - b).abs() < 1e-4)
+            });
+            if same {
+                return None;
+            }
+            lines[at + 1 + i] = line;
+        }
+        None => lines.insert(at + 1, line),
+    }
+    Some(lines.join(eol) + if text.ends_with('\n') { eol } else { "" })
+}
+
+/// TrueKeys turns the camera itself where it is installed and reads its file anew within a
+/// second: what is chosen here goes there too, or it would change nothing.
+fn tell_truekeys(key: &str, value: &str) {
+    if !truekeys_active() {
+        return;
+    }
+    let Some(path) = truekeys_file() else { return };
+    let Some(new) = std::fs::read_to_string(&path).ok().and_then(|text| with_mouse_value(&text, key, value)) else {
+        return;
+    };
+    let part = path.with_extension("ini.part");
+    match std::fs::write(&part, new).and_then(|()| std::fs::rename(&part, &path)) {
+        Ok(()) => tracing::info!(key, value, "truekeys.ini follows the mouse setting"),
+        Err(err) => tracing::warn!(key, %err, "truekeys.ini could not be changed"),
+    }
 }
 
 pub(crate) fn adjust_sensitivity(factor: f32) -> f32 {
@@ -2407,6 +2503,7 @@ pub(crate) fn adjust_sensitivity(factor: f32) -> f32 {
 }
 
 pub(crate) fn set_invert_y(on: bool) -> Result<PathBuf, String> {
+    tell_truekeys("invert_y", if on { "true" } else { "false" });
     mutate_and_save(|s| {
         s.invert_y = on;
         let val = if on { "1" } else { "0" };
@@ -2430,6 +2527,14 @@ pub(crate) fn set_wheel_invert(on: bool) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn set_vehicle_auto_center_mode(mode: AutoCenterMode) -> Result<PathBuf, String> {
+    tell_truekeys(
+        "vehicle_auto_center",
+        match mode {
+            AutoCenterMode::On => "on",
+            AutoCenterMode::Auto => "auto",
+            AutoCenterMode::Off => "off",
+        },
+    );
     mutate_and_save(|s| {
         s.vehicle_auto_center = mode;
         let val = mode.ini_value();
@@ -3802,6 +3907,29 @@ fn sync_cursor(hidden: bool) {
     }
 }
 
+/// TrueKeys pinned the cursor to the middle and hid it for play. While our menu is open the pin
+/// is gone (it does not come back: see [`super::warmup_mouse`]) and the arrow shows; afterwards
+/// the count is as TrueKeys left it. On the window's thread.
+#[cfg(windows)]
+fn lend_cursor(open: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    thread_local!(static RAISED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+    if open && RAISED.get() == 0 {
+        // SAFETY: the cursor's clip and this thread's show count.
+        unsafe { wm::ClipCursor(std::ptr::null()) };
+        while RAISED.get() < 16 {
+            RAISED.set(RAISED.get() + 1);
+            if unsafe { wm::ShowCursor(1) } >= 0 {
+                break;
+            }
+        }
+    } else if !open {
+        for _ in 0..RAISED.take() {
+            unsafe { wm::ShowCursor(0) };
+        }
+    }
+}
+
 #[cfg(windows)]
 fn sync_cursor_at_pointer(hwnd: windows_sys::Win32::Foundation::HWND, hide: bool) {
     use windows_sys::Win32::Foundation::{POINT, RECT};
@@ -3888,6 +4016,13 @@ pub(super) fn refresh_overlay_cursor() {
     use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
     static WAS_OPEN: AtomicBool = AtomicBool::new(false);
     let open = crate::settings::is_open();
+    if WAS_OPEN.load(Ordering::Relaxed) != open && truekeys_active() {
+        if open {
+            super::warmup_mouse::gate_truekeys();
+        } else {
+            super::warmup_mouse::menu_closed();
+        }
+    }
     if WAS_OPEN.swap(open, Ordering::Relaxed) != open
         && let Some(&message) = CURSOR_REFRESH_MESSAGE.get()
         && message != 0
@@ -4150,6 +4285,9 @@ fn window_message(
         if settings_open {
             set_capture(hwnd, false);
         }
+        if truekeys_active() {
+            lend_cursor(settings_open);
+        }
         sync_cursor_at_pointer(hwnd, arrow_may_hide(settings_open, USER_RELEASED.load(Ordering::Relaxed)));
         return true;
     }
@@ -4384,12 +4522,13 @@ fn window_message(
             // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
             // and '[' / ']' adjust look sensitivity live.
             let is_repeat = (lparam & (1 << 30)) != 0;
-            if wparam == 0x79 /* VK_F10 */ {
+            if wparam == usize::from(larp_ingame_ui::keys::menu()) {
                 set_capture(hwnd, false);
                 sync_cursor_at_pointer(hwnd, false);
             } else if !is_repeat
                 && !crate::settings::is_open()
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
+                && !key_is_the_players(wparam)
             {
                 if wparam == 0x74 /* VK_F5 */ {
                     let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, Ordering::SeqCst);
@@ -5142,6 +5281,27 @@ pub(super) fn mnk_pad(keys: &[KeyState], seat: SeatContext) -> PadState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mouse_setting_reaches_the_keys_file() {
+        let text = "[mouse]\r\n# speed\r\nsensitivity = 1.0   # own\r\ninvert_y = false\r\n\r\n[foot : common]\r\nsensitivity = 3\r\n";
+        assert_eq!(with_mouse_value(text, "sensitivity", "1.00"), None);
+        let new = with_mouse_value(text, "sensitivity", "1.50").unwrap();
+        assert_eq!(new, text.replace("sensitivity = 1.0   # own", "sensitivity = 1.50"));
+        let new = with_mouse_value(text, "aim_sensitivity", "0.70").unwrap();
+        assert_eq!(new, text.replace("[mouse]\r\n", "[mouse]\r\naim_sensitivity = 0.70\r\n"));
+        assert_eq!(with_mouse_value("[native]\nW = MOVE", "sensitivity", "2"), None);
+    }
+
+    #[test]
+    fn a_key_the_player_uses_is_not_ours() {
+        let text = "[mouse]\nF8 = 1\n[native]\nF5 = PHONE # note\nF6 =\n[vehicle: car]\nlbracket = HORN\n# RBracket = X";
+        assert!(keys_file_uses(text, "F5"));
+        assert!(keys_file_uses(text, "LBracket"));
+        for free in ["F6", "F8", "RBracket"] {
+            assert!(!keys_file_uses(text, free), "{free}");
+        }
+    }
 
     #[test]
     fn keys_the_virtual_pad_presses_are_not_forwarded_to_the_title_keyboard() {

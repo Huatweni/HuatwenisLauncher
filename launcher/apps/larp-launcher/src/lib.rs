@@ -246,17 +246,42 @@ fn replace_existing(
     temp: &Path,
     replace: impl FnOnce(&Path, &Path) -> windows::core::Result<()>,
 ) -> Result<()> {
-    use windows::{Win32::Storage::FileSystem::*, core::HSTRING};
-    if let Err(error) = replace(path, temp) {
-        unsafe {
+    use windows::{Win32::Foundation::*, Win32::Storage::FileSystem::*, core::HSTRING};
+    let Err(error) = replace(path, temp) else { return Ok(()) };
+    // A virus scanner or a sync client opens a file as soon as it is there and lets go in a
+    // moment: such a refusal is tried again for a second.
+    let since = std::time::Instant::now();
+    loop {
+        let moved = unsafe {
             MoveFileExW(
                 &HSTRING::from(temp),
                 &HSTRING::from(path),
                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
             )
+        };
+        let Err(last) = moved else { return Ok(()) };
+        let passing = [ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION].iter().any(|e| last.code() == e.to_hresult());
+        if !passing || since.elapsed() > std::time::Duration::from_secs(1) {
+            return Err(last).with_context(|| format!("ReplaceFileW failed ({error}), then MoveFileExW failed"));
         }
-        .with_context(|| format!("ReplaceFileW failed ({error}), then MoveFileExW failed"))?;
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+#[cfg(all(test, windows))]
+#[test]
+fn a_replacement_waits_for_another_program_to_let_go() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let d = tempfile::tempdir()?;
+    let path = d.path().join("lmb.toml");
+    fs::write(&path, b"old")?;
+    let open = fs::OpenOptions::new().read(true).share_mode(1).open(&path)?;
+    let scanner = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        drop(open);
+    });
+    atomic(&path, b"new")?;
+    scanner.join().unwrap();
+    assert_eq!(fs::read(path)?, b"new");
     Ok(())
 }
 #[cfg(all(test, windows))]

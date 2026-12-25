@@ -245,7 +245,7 @@ fn named_falls_back() -> bool {
 
 /// The generator [`ask_generator`] named, DLSS as [`falls_to_fsr`] has it; unless it named one,
 /// DLSS where it can generate, else FSR where it can.
-fn chosen() -> Generator {
+pub(crate) fn chosen() -> Generator {
     match ASKED_GENERATOR.load(Relaxed) {
         1 if falls_to_fsr(cannot(Generator::Dlss), can(Generator::Fsr), crate::slfg::live()) && named_falls_back() => {
             Generator::Fsr

@@ -14,17 +14,6 @@ pub(crate) fn content(x: f32) -> Rect {
     Rect::new(x + 48., CONTENT_TOP + 8., 1184., BOTTOM_TOP - CONTENT_TOP - 16.)
 }
 
-fn section_page(section: Section) -> Page {
-    match section {
-        Section::Core | Section::Visuals | Section::Advanced => Page::Graphics,
-        Section::Display => Page::Display,
-        Section::Hdr => Page::Hdr,
-        Section::Controls | Section::DualSense => Page::Controls,
-        Section::Audio => Page::Audio,
-        Section::Overlay => Page::Overlay,
-    }
-}
-
 impl AppState {
     pub(crate) fn sub_tabs(&self) -> &'static [&'static str] {
         match self.page.tab() {
@@ -191,11 +180,7 @@ impl AppState {
         let Some(&i) = self.found().get(n) else {
             return;
         };
-        let section = ROWS[i].section;
-        if section == Section::Advanced {
-            self.advanced = true;
-        }
-        self.goto(section_page(section));
+        self.goto(rows::place(i).0);
         self.focus = ROW + i as u32;
         self.reveal = true;
     }
@@ -313,7 +298,7 @@ impl AppState {
         let names: Vec<String> = found
             .iter()
             .map(|&i| {
-                let page = SETTINGS_TABS[section_page(ROWS[i].section).settings_tab().unwrap_or(0)];
+                let page = SETTINGS_TABS[rows::place(i).0.settings_tab().unwrap_or(0)];
                 format!("{}  ·  {page}", ROWS[i].title)
             })
             .collect();

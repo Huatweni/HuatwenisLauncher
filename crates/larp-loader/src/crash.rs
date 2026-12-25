@@ -393,7 +393,7 @@ fn sse4a(code: &[u8], xmm: &mut [M128A; 16]) -> Option<usize> {
     Some(len)
 }
 
-unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if info.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
     }
@@ -401,6 +401,22 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     let pointers = unsafe { &*info };
     if pointers.ExceptionRecord.is_null() || pointers.ContextRecord.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    // Faults of the title we know a way on from: nothing else is touched.
+    // SAFETY: the record and the faulting thread's context of this exception, both non-null above.
+    let known = unsafe {
+        let (fault, context) = (&*pointers.ExceptionRecord, &mut *pointers.ContextRecord);
+        match fault.ExceptionCode {
+            EXCEPTION_ACCESS_VIOLATION => {
+                crate::parachute_guard::recover(fault, context) || crate::script_guard::recover(fault, context)
+            }
+            EXCEPTION_BREAKPOINT => crate::frame_batch_take::recover(fault, context),
+            _ => false,
+        }
+    };
+    if known {
+        return EXCEPTION_CONTINUE_EXECUTION;
     }
 
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
@@ -432,6 +448,28 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         larp_core::logging::flush(std::time::Duration::from_secs(2));
     }
     EXCEPTION_CONTINUE_SEARCH
+}
+
+/// `N` bytes at an address that may not be there: Windows checks the range, so a stale pointer is no second fault.
+pub(crate) fn diagnostic_bytes<const N: usize>(address: usize) -> Option<[u8; N]> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut bytes = [0u8; N];
+    address.checked_add(N).filter(|_| address != 0)?;
+    let mut copied = 0;
+    // SAFETY: the destination is `bytes`; Windows checks the source.
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), address as *const _, bytes.as_mut_ptr().cast(), N, &mut copied) };
+    (ok != 0 && copied == N).then_some(bytes)
+}
+
+/// One line for a script's access to a field of no object ([`crate::script_guard`]), to stderr only and without the
+/// allocator, whose lock the interrupted thread may hold.
+pub(crate) fn report_script_guard(write: bool, field: usize, program: u32, at: usize, n: u32) {
+    eprintln!(
+        "script guard: a script ({program:#010x}) {} field {field:#x} of no object at {at:#x}: {}, and the title goes on ({n} so far)",
+        if write { "wrote" } else { "read" },
+        if write { "left out" } else { "read as zero" }
+    );
 }
 
 /// A write to address 0: how the title kills itself on purpose. Its

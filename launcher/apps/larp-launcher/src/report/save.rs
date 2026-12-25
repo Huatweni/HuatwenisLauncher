@@ -183,13 +183,15 @@ fn committed(root: &Path, base: &Path, config: &str, folder: &str) -> Result<Opt
     Ok(None)
 }
 
-pub(super) fn load(root: &Path, entries: &mut Map<Vec<u8>>) -> Result<()> {
+/// The newest saves of `home` (see `saves::home`), for the game `root` is set up for.
+pub(super) fn load(root: &Path, home: &Path, entries: &mut Map<Vec<u8>>) -> Result<()> {
+    let id = discover::title_id(&resolved_root(root)?, None);
+    let root = home;
     no_cache(root)?;
     for path in root.ancestors().filter(|p| !p.as_os_str().is_empty()) {
         no_link(path)?;
     }
     let root = resolved_root(root)?;
-    let id = discover::title_id(&root, None);
     let scid = discover::scid(&id);
     let base = PathBuf::from(discover::saves_rel(&id));
     let mut found = Vec::new();
@@ -737,7 +739,7 @@ mod tests {
                 .set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_000 + time))?;
         }
         let mut entries = Map::new();
-        load(root, &mut entries)?;
+        load(root, root, &mut entries)?;
         assert_eq!(entries.len(), 4);
         assert!(
             entries

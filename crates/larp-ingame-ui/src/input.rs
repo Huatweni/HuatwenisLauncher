@@ -205,6 +205,8 @@ pub enum Action {
     Scroll(i8),
     Click { x: f32, y: f32, displayed: Stamp },
     Hover { x: f32, y: f32 },
+    /// The press a [`Action::Click`] began is over.
+    Release,
     Device(Device),
 }
 
@@ -618,7 +620,10 @@ impl InputController {
     ) -> Verdict {
         if !down {
             return match self.pointer.take() {
-                Some(Owner::Overlay) => Verdict::Consume,
+                Some(Owner::Overlay) => {
+                    out.push(Action::Release);
+                    Verdict::Consume
+                }
                 _ => Verdict::Pass,
             };
         }

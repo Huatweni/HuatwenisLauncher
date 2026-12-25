@@ -41,6 +41,23 @@ impl Config {
     }
 }
 
+/// The folder of the title's saves and achievements: `title_dir` (`<data>/<title id>`), or the
+/// same title's folder under `LARP_SAVES_DIR`, a data folder of its own for what must not be
+/// lost with the program's folder. Test flights (`VIRAGE_FLIGHT`, `VIRAGE_SCOUT`) always keep to
+/// `title_dir`: they play on a made up save and must never reach the player's.
+pub fn progress_dir(title_dir: &Path) -> PathBuf {
+    progress_dir_with(title_dir, |k| std::env::var_os(k))
+}
+
+fn progress_dir_with(title_dir: &Path, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    let flight = ["VIRAGE_FLIGHT", "VIRAGE_SCOUT"].into_iter().any(|k| env(k).is_some_and(|v| v == "1"));
+    let kept = env("LARP_SAVES_DIR").map(PathBuf::from).filter(|p| !flight && p.is_absolute());
+    match (kept, title_dir.file_name()) {
+        (Some(kept), Some(title)) => kept.join(title),
+        _ => title_dir.to_path_buf(),
+    }
+}
+
 fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     let dir = root.join(sub);
     ensure_outside_repo(&dir)?;
@@ -104,6 +121,24 @@ mod tests {
 
     fn env(v: &str) -> Option<&OsStr> {
         Some(OsStr::new(v))
+    }
+
+    #[test]
+    fn saves_follow_their_own_folder_except_in_test_flights() {
+        let at = |vars: &[(&str, &str)]| {
+            progress_dir_with(Path::new(r"D:\port\data\1234ABCD"), |k| {
+                vars.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).into())
+            })
+        };
+        let own = PathBuf::from(r"D:\port\data\1234ABCD");
+        let kept = ("LARP_SAVES_DIR", r"C:\Roaming\data");
+        assert_eq!(at(&[]), own);
+        assert_eq!(at(&[("LARP_SAVES_DIR", "")]), own);
+        assert_eq!(at(&[("LARP_SAVES_DIR", "data")]), own, "only a whole path");
+        assert_eq!(at(&[kept]), PathBuf::from(r"C:\Roaming\data\1234ABCD"));
+        assert_eq!(at(&[kept, ("VIRAGE_FLIGHT", "1")]), own);
+        assert_eq!(at(&[kept, ("VIRAGE_SCOUT", "1")]), own);
+        assert_eq!(at(&[kept, ("VIRAGE_FLIGHT", "0")]), PathBuf::from(r"C:\Roaming\data\1234ABCD"));
     }
 
     #[test]

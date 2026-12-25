@@ -6,6 +6,8 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 pub(crate) mod reflection_tiles;
+pub(crate) mod plant_models;
+pub(crate) mod screen_effects;
 pub(crate) mod plants;
 pub(crate) mod stream_speed;
 pub(crate) mod texture_hold;

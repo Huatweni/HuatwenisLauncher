@@ -4,8 +4,10 @@ pub mod achievements;
 pub mod anim;
 pub mod bundle;
 pub mod conflict;
+pub mod extra;
 pub mod host;
 pub mod input;
+pub mod keys;
 pub mod line;
 pub mod paint;
 pub mod prewarm;
@@ -21,6 +23,7 @@ pub use achievements::{
 };
 pub use bundle::BundleNotice;
 pub use conflict::{Conflict, ConflictSet};
+pub use extra::{ExtraRow, Extras};
 pub use host::{DisplayInfo, GamePauseState, HostError, OverlayHost, ToastKind};
 pub use input::{
     Device, InputController, InputEvent, InputKind, Key, Owner, PadButton, PadFamily, Replay,

@@ -4,6 +4,7 @@ use larp_ui::text::TextSystem;
 
 use crate::achievements::{AchievementNotice, AchievementSettingsView, AchievementsSnapshot};
 use crate::bundle::BundleNotice;
+use crate::extra::Extras;
 use crate::host::{DisplayInfo, HostError, OverlayHost, ScreenshotNotice, ToastKind};
 use crate::input::{InputEvent, InputKind, Key, PadButton, PadFamily};
 use crate::settings::{SettingId, Settings, When, value};
@@ -43,6 +44,8 @@ pub struct RecordingHost {
     pub ach_toasts: Vec<AchievementNotice>,
     pub ach_settings_saved: Vec<AchievementSettingsView>,
     pub ach_test_toasts: usize,
+    pub extras: Extras,
+    pub extra_sets: Vec<(&'static str, u16, bool)>,
 }
 
 impl RecordingHost {
@@ -108,6 +111,17 @@ impl OverlayHost for RecordingHost {
 
     fn snapshot(&self) -> Option<Settings> {
         self.held
+    }
+
+    fn extras(&self) -> Extras {
+        self.extras.clone()
+    }
+
+    fn set_extra(&mut self, key: &'static str, value: u16, keep: bool) -> Result<When, HostError> {
+        let i = self.extras.find(key).ok_or(HostError::Unavailable)?;
+        self.extras.show(i, value);
+        self.extra_sets.push((key, value, keep));
+        Ok(self.extras.get(i).map_or(When::Now, |r| r.when))
     }
 
     fn poll_achievement_toast(&mut self) -> Option<AchievementNotice> {
@@ -426,6 +440,7 @@ mod tests {
         d.wait(0.3);
         d.pad(PadButton::Rb);
         d.pad(PadButton::Rb);
+        d.pad(PadButton::Rb);
         let id = SettingId::AdaptivePacing;
         for _ in 0..SettingId::ALL.len() {
             if d.shell.focused() == Some(id) {
@@ -549,9 +564,7 @@ mod tests {
                     let margin = (crate::paint::HUD_MARGIN * ui_scale(SPEC.width, SPEC.height)) as i32;
                     assert_eq!(corner.rect[1], margin);
                     if crate::paint::classic_counter() {
-                        let scale = ui_scale(SPEC.width, SPEC.height);
-                        let sheet = v.sheet_visible_w(SPEC.width as f32 / scale) * scale;
-                        assert!((corner.rect[2] - (SPEC.width as i32 - margin - sheet.round() as i32)).abs() <= 1);
+                        assert!((corner.rect[2] - (SPEC.width as i32 - margin)).abs() <= 1);
                     } else {
                         assert_eq!(corner.rect[0], margin);
                     }

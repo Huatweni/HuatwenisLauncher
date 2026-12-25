@@ -116,9 +116,16 @@ impl Title {
     }
 
     /// Where game saves live: next to persistent local storage, under the
-    /// data directory, never the cache.
+    /// data directory (or the one `LARP_SAVES_DIR` names), never the cache.
     pub fn saves(&self) -> PathBuf {
-        self.storage.with_file_name("saves")
+        self.progress("saves")
+    }
+
+    fn progress(&self, name: &str) -> PathBuf {
+        match self.storage.parent() {
+            Some(dir) => larp_core::config::progress_dir(dir).join(name),
+            None => self.storage.with_file_name(name),
+        }
     }
 
     /// The layer's settings file for the title (`crate::settings`): beside
@@ -127,10 +134,9 @@ impl Title {
         self.storage.with_file_name("settings.ini")
     }
 
-    /// Per-title achievements store (`crate::achievements`): beside `settings.ini`
-    /// and `saves/`.
+    /// Per-title achievements store (`crate::achievements`): beside `saves/`.
     pub fn achievements_file(&self) -> PathBuf {
-        self.storage.with_file_name("achievements.json")
+        self.progress("achievements.json")
     }
 }
 

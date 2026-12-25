@@ -408,7 +408,7 @@ pub fn build(plan: ReportPlan<'_>) -> Result<PathBuf> {
         )?)?,
     );
     let blocked = if plan.include_save {
-        save::load(root, &mut entries)?;
+        save::load(root, &crate::saves::home::home(root), &mut entries)?;
         Some(save::patterns(plan.canaries)?)
     } else {
         None

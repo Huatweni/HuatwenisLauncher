@@ -7,6 +7,25 @@ pub(crate) const CHANGELOG: u32 = 1070;
 /// (version, date, changes), newest first. The first entry is this build's version.
 pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
     (
+        "2.2.1-rc.1",
+        "25 Dec 2026",
+        &[
+            "Trees, palms and bushes stay 3D models three times as far away, so you no longer see flat pictures turn into trees while you come closer. A new option, Trees in 3D, sets how far.",
+            "Finer tree models reach farther too, and change softly.",
+            "F10 is now a window with tabs that you use with your mouse. It holds every option of the engine, and the launcher's Settings follow the same order.",
+            "Keys chosen in the launcher now change in the game as well: menu, counter and screenshot key, walking, camera, horn and lock-on. You can pick a key by pressing it.",
+            "Mouse speed, aiming speed and inverted mouse from the launcher now work in the game.",
+            "Saves are kept in your Windows user folder (AppData, Roaming), so they stay when the launcher's folder goes. Your saves are copied there once. The old ones stay where they are.",
+            "New switches: dark edges while aiming, lens flare and black bars in cutscenes.",
+            "FSR and MVFG frame generation start again when Streamline is chosen in the settings. Before, no pictures were generated.",
+            "The edge of the sun's shadow behind moving cars is steadier.",
+            "Three more known crashes of the game are caught, one of them in the parachute mission.",
+            "A save no longer fails while a virus scanner looks at its files.",
+            "Setup has a step for your saves and shows where other ports keep theirs.",
+            "Discord says Benchmarking.. while a VIrage benchmark runs.",
+        ],
+    ),
+    (
         "2.2.0",
         "25 Dec 2026",
         &[

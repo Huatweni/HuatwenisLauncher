@@ -1,3 +1,5 @@
+use crate::extra::{Extras, MAX_EXTRAS};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum When {
     Now,
@@ -19,41 +21,50 @@ impl When {
 pub enum Tab {
     Quick,
     Upscaling,
+    Visuals,
     Display,
     Controls,
-    Visuals,
+    Interface,
     Achievements,
+    Expert,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [
+    /// In the order of the launcher's Settings page.
+    pub const ALL: [Tab; 8] = [
         Tab::Quick,
         Tab::Upscaling,
+        Tab::Visuals,
         Tab::Display,
         Tab::Controls,
-        Tab::Visuals,
+        Tab::Interface,
         Tab::Achievements,
+        Tab::Expert,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Tab::Quick => "Quick",
-            Tab::Upscaling => "Graphics & Upscaling",
-            Tab::Display => "Display & HDR",
-            Tab::Controls => "Controls & Audio",
-            Tab::Visuals => "Visuals & Post-FX",
+            Tab::Upscaling => "Upscaling",
+            Tab::Visuals => "Graphics",
+            Tab::Display => "Display",
+            Tab::Controls => "Controls",
+            Tab::Interface => "Interface",
             Tab::Achievements => "Achievements",
+            Tab::Expert => "Expert",
         }
     }
 
-    pub(crate) fn short_label(self) -> &'static str {
+    pub fn about(self) -> &'static str {
         match self {
-            Tab::Quick => "Quick",
-            Tab::Upscaling => "Graphics",
-            Tab::Display => "Display",
-            Tab::Controls => "Controls",
-            Tab::Visuals => "Visuals",
-            Tab::Achievements => "Achievements",
+            Tab::Quick => "The options most players change",
+            Tab::Upscaling => "Upscaling, frame generation and input delay",
+            Tab::Visuals => "Ray tracing, textures, distance and effects",
+            Tab::Display => "Window, frame rate, HDR and game HUD",
+            Tab::Controls => "Keyboard, mouse, camera and controller",
+            Tab::Interface => "Performance counter and this menu",
+            Tab::Achievements => "Your progress and its messages",
+            Tab::Expert => "The game's own hidden settings; some can cost a lot or change nothing you see",
         }
     }
 
@@ -371,7 +382,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
     SettingSpec {
         id: SettingId::RtQuality,
         label: "RT denoiser tuning",
-        home: Tab::Display,
+        home: Tab::Visuals,
         quick: false,
         advanced: false,
         when: When::Start,
@@ -445,7 +456,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
     SettingSpec {
         id: SettingId::Sharpening,
         label: "Sharpening",
-        home: Tab::Display,
+        home: Tab::Upscaling,
         quick: true,
         advanced: false,
         when: When::Now,
@@ -460,7 +471,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
     SettingSpec {
         id: SettingId::TextureDetail,
         label: "Texture Detail",
-        home: Tab::Display,
+        home: Tab::Visuals,
         quick: true,
         advanced: false,
         when: When::Now,
@@ -490,7 +501,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
     SettingSpec {
         id: SettingId::PerfHud,
         label: "Performance Overlay",
-        home: Tab::Controls,
+        home: Tab::Interface,
         quick: true,
         advanced: false,
         when: When::Now,
@@ -499,7 +510,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         default: value::HUD_COMPACT,
         blurb: [
             "Shows frame rate and frame time on screen while you play.",
-            "Press F9 to cycle it at any time.",
+            "The counter key (F9) cycles it at any time.",
         ],
     },
     SettingSpec {
@@ -520,7 +531,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
     SettingSpec {
         id: SettingId::ReduceMotion,
         label: "Reduce Motion",
-        home: Tab::Controls,
+        home: Tab::Interface,
         quick: false,
         advanced: false,
         when: When::Now,
@@ -535,7 +546,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
     SettingSpec {
         id: SettingId::BootHint,
         label: "Boot Hint",
-        home: Tab::Controls,
+        home: Tab::Interface,
         quick: false,
         advanced: true,
         when: When::Now,
@@ -550,7 +561,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
     SettingSpec {
         id: SettingId::MenuStyle,
         label: "In-game menu style",
-        home: Tab::Controls,
+        home: Tab::Interface,
         quick: false,
         advanced: false,
         when: When::Now,
@@ -558,7 +569,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["Quick Panel", "Full Menu"],
         default: 0,
         blurb: [
-            "Picks which menu F10 and the controller chord open.",
+            "Picks which menu the menu key (F10) and the controller chord open.",
             "Full Menu opens every game and layer setting.",
         ],
     },
@@ -573,7 +584,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: OFF_ON,
         default: 1,
         blurb: [
-            "Off: Start and Select act instantly; F10 opens this menu.",
+            "Off: Start and Select act instantly; the menu key opens this menu.",
             "On: Start+Select also opens it, with a short wait on each press.",
         ],
     },
@@ -730,7 +741,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
     SettingSpec {
         id: SettingId::RtGiUltra,
         label: "RT GI Ultra",
-        home: Tab::Upscaling,
+        home: Tab::Visuals,
         quick: false,
         advanced: false,
         when: When::Start,
@@ -991,33 +1002,225 @@ impl Settings {
     }
 }
 
-pub const MAX_ROWS: usize = SETTING_COUNT;
+/// A row of a tab: one of the catalog's, or one the host adds (its place in [`Extras`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowRef {
+    Setting(SettingId),
+    Extra(u8),
+}
 
+/// Where a row stands: a catalog setting, a host's row by its key, or one shown only in Advanced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    S(SettingId),
+    X(&'static str),
+    A(&'static str),
+}
+
+use Place::{A, S, X};
+
+pub type Section = (&'static str, &'static [Place]);
+
+/// The tabs with their headings, related options side by side. The launcher's
+/// Settings page keeps the same order. A key the engine does not have is passed
+/// over; a row of the host with no place here goes to the Expert tab.
+pub const LAYOUT: &[(Tab, &[Section])] = &[
+    (Tab::Upscaling, &[
+        ("Upscaling", &[
+            S(SettingId::Upscaler), S(SettingId::UpscaleQuality), S(SettingId::DlssPreset), A("scaling_mode"), A("taa"),
+        ]),
+        ("Ray Reconstruction", &[S(SettingId::RayReconstruction), S(SettingId::RrMode), A("rr_preset")]),
+        ("Sharpness", &[
+            S(SettingId::Sharpening), S(SettingId::SharpenMode), S(SettingId::Stabilise), X("texture_bias"),
+        ]),
+        ("Frame generation", &[
+            S(SettingId::FrameGen), X("frame_generator"), S(SettingId::StreamlineFg), A("mfg_unlocker"), A("LARP_FG_HUDLESS"),
+        ]),
+        ("Input delay", &[S(SettingId::Reflex), S(SettingId::FrameWarp), S(SettingId::DlssNr)]),
+    ]),
+    (Tab::Visuals, &[
+        ("Ray tracing", &[S(SettingId::RtQuality), S(SettingId::RtGiUltra)]),
+        ("Distance and streets", &[
+            X("LARP_LOD_SCALE_DEFAULT"), X("LARP_PLANT_DISTANCE"), X("LARP_PLANT_MODELS"), A("LARP_PLANT_FADE"),
+            X("crowd_density"), X("traffic_density"),
+        ]),
+        ("Textures and memory", &[
+            S(SettingId::TextureDetail), X("LARP_MIP_FADE"), X("LARP_DRIVING_DETAIL"), X("vram_limit"), A("stream_budget"),
+            A("card_budget"), A("nvapi_cvv"),
+        ]),
+        ("Effects", &[
+            S(SettingId::MotionBlur), A("motion_blur_limit"), S(SettingId::DepthOfField), S(SettingId::Vignette),
+            X("LARP_AIM_VIGNETTE"), S(SettingId::HeatHaze), X("LARP_LENS_FLARE"), X("LARP_CUTSCENE_BARS"),
+        ]),
+        ("Brightness", &[X("exposure"), X("gamma")]),
+    ]),
+    (Tab::Display, &[
+        ("Window", &[S(SettingId::WindowMode), S(SettingId::Resolution), X("stretch"), A("console")]),
+        ("Frame rate", &[S(SettingId::Refresh), S(SettingId::Vsync), S(SettingId::AdaptivePacing), A("sync_interval")]),
+        ("HDR", &[
+            S(SettingId::Hdr), S(SettingId::HdrPeak), S(SettingId::HdrPaperWhite), S(SettingId::HdrBrightness),
+            X("hdr_tonemap"), A("hdr_exposure"), A("hdr_highlights"), A("hdr_shadows"), A("hdr_contrast"),
+            A("hdr_saturation"), A("hdr_highlight_saturation"), A("hdr_blowout"), A("hdr_hue_correction"),
+            A("hdr_grade_strength"), A("hdr_white_clip"), A("hdr_gamma_correction"), A("hdr_black_floor"),
+            A("hdr_vignette"), A("hdr_dither"), A("hdr_hue_processor"), A("hdr_per_channel"),
+            A("hdr_blowout_restoration"), A("hdr_saturation_correction"), A("hdr_grade_hue_correction"),
+            A("hdr_renodx_upgrade"),
+        ]),
+        ("Game HUD", &[X("hud_scale"), X("hud_placement")]),
+    ]),
+    (Tab::Controls, &[
+        ("Keyboard and mouse", &[
+            S(SettingId::KbmEnabled), S(SettingId::ControlPreset), X("sensitivity"), X("LARP_ADS_SENS"), X("invert_y"),
+            X("wheel_invert"), X("controls"), X("mixed_input"),
+        ]),
+        ("On foot", &[X("LARP_WALK_KEY"), X("LARP_WALK_SCALE"), X("LARP_LMB_MELEE")]),
+        ("Driving and camera", &[
+            S(SettingId::KeyboardDriving), X("vehicle_auto_center"), S(SettingId::FirstPerson), S(SettingId::FirstPersonFov),
+        ]),
+        ("Controller", &[
+            S(SettingId::Prompts), S(SettingId::PadChord), S(SettingId::PadFirstPerson), S(SettingId::DsTriggers),
+            S(SettingId::DsHaptics), S(SettingId::TouchpadMap),
+        ]),
+    ]),
+    (Tab::Interface, &[
+        ("Performance counter", &[
+            S(SettingId::PerfHud), X("panel_corner"), X("panel_scale"), X("panel_opacity"), X("panel_color"),
+            X("panel_small_detail"),
+        ]),
+        ("Menu and keys", &[
+            X("LARP_MENU_KEY"), X("LARP_PANEL_KEY"), X("LARP_SHOT_KEY"),
+            S(SettingId::MenuStyle), S(SettingId::ReduceMotion), S(SettingId::BootHint), X("advisor"), X("language"),
+        ]),
+    ]),
+];
+
+fn placed(key: &str) -> bool {
+    LAYOUT.iter().flat_map(|(_, sections)| *sections).flat_map(|(_, places)| *places).any(|p| matches!(p, X(k) | A(k) if *k == key))
+}
+
+pub const MAX_ROWS: usize = SETTING_COUNT + MAX_EXTRAS;
+/// Headings on one tab at most.
+const MAX_HEADS: usize = 24;
+pub const ROW_H: f32 = 58.0;
+pub const HEAD_H: f32 = 38.0;
+
+/// The rows of a tab from top to bottom, with the headings above some of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rows {
-    ids: [SettingId; MAX_ROWS],
+    refs: [RowRef; MAX_ROWS],
+    /// 1 and up: the heading above the row; 0: none.
+    heads: [u8; MAX_ROWS],
     len: usize,
+    ids: [SettingId; SETTING_COUNT],
+    id_len: usize,
+    titles: [&'static str; MAX_HEADS],
+    title_len: usize,
 }
 
 impl Rows {
+    const EMPTY: Self = Self {
+        refs: [RowRef::Extra(u8::MAX); MAX_ROWS],
+        heads: [0; MAX_ROWS],
+        len: 0,
+        ids: [SettingId::Upscaler; SETTING_COUNT],
+        id_len: 0,
+        titles: [""; MAX_HEADS],
+        title_len: 0,
+    };
+
+    /// The catalog's rows alone.
     pub fn for_tab(tab: Tab, advanced: bool) -> Self {
-        let mut ids = [SettingId::Upscaler; MAX_ROWS];
-        let mut len = 0;
-        for s in &CATALOG {
-            let on_tab = match tab {
-                Tab::Quick => s.quick,
-                t => s.home == t,
-            };
-            if on_tab && (advanced || !s.advanced) && s.id.listed() {
-                ids[len] = s.id;
-                len += 1;
-            }
-        }
-        Self { ids, len }
+        static NONE: std::sync::LazyLock<Extras> = std::sync::LazyLock::new(Extras::default);
+        Self::build(tab, advanced, &NONE)
     }
 
+    pub fn build(tab: Tab, advanced: bool, extras: &Extras) -> Self {
+        let mut rows = Self::EMPTY;
+        match tab {
+            Tab::Quick => {
+                for s in CATALOG.iter().filter(|s| s.quick && s.id.listed()) {
+                    rows.push(RowRef::Setting(s.id), "");
+                }
+            }
+            Tab::Achievements => {}
+            Tab::Expert => {
+                // Each heading once, its rows below it.
+                let loose = |r: &crate::extra::ExtraRow| !placed(r.key);
+                for (i, first) in extras.rows().iter().enumerate().filter(|(_, r)| loose(r)) {
+                    if extras.rows()[..i].iter().any(|r| loose(r) && r.group == first.group) {
+                        continue;
+                    }
+                    for (j, r) in extras.rows().iter().enumerate().skip(i) {
+                        if loose(r) && r.group == first.group {
+                            rows.push(RowRef::Extra(j as u8), r.group);
+                        }
+                    }
+                }
+            }
+            _ => {
+                let sections = LAYOUT.iter().find(|(t, _)| *t == tab).map_or(&[][..], |(_, s)| *s);
+                for (title, places) in sections {
+                    for place in *places {
+                        let row = match *place {
+                            S(id) => ((advanced || !id.spec().advanced) && id.listed()).then_some(RowRef::Setting(id)),
+                            X(key) => extras.find(key).map(RowRef::Extra),
+                            A(key) => extras.find(key).filter(|_| advanced).map(RowRef::Extra),
+                        };
+                        if let Some(row) = row {
+                            rows.push(row, title);
+                        }
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    fn push(&mut self, row: RowRef, title: &'static str) {
+        if self.len == MAX_ROWS {
+            return;
+        }
+        if !title.is_empty() && self.titles[..self.title_len].last() != Some(&title) && self.title_len < MAX_HEADS {
+            self.titles[self.title_len] = title;
+            self.title_len += 1;
+            self.heads[self.len] = self.title_len as u8;
+        }
+        if let RowRef::Setting(id) = row {
+            self.ids[self.id_len] = id;
+            self.id_len += 1;
+        }
+        self.refs[self.len] = row;
+        self.len += 1;
+    }
+
+    /// Every row, top to bottom.
+    pub fn refs(&self) -> &[RowRef] {
+        &self.refs[..self.len]
+    }
+
+    /// The catalog's rows among them.
     pub fn as_slice(&self) -> &[SettingId] {
-        &self.ids[..self.len]
+        &self.ids[..self.id_len]
+    }
+
+    pub fn position(&self, row: RowRef) -> Option<usize> {
+        self.refs().iter().position(|&r| r == row)
+    }
+
+    /// The heading above row `i`.
+    pub fn head(&self, i: usize) -> Option<&'static str> {
+        self.heads.get(i).filter(|&&h| h > 0).map(|&h| self.titles[usize::from(h) - 1])
+    }
+
+    /// How far below the list's top row `i` begins (the end of the list for `len`).
+    pub fn top(&self, i: usize) -> f32 {
+        let i = i.min(self.len);
+        let heads = self.heads[..(i + 1).min(self.len)].iter().filter(|&&h| h > 0).count();
+        i as f32 * ROW_H + heads as f32 * HEAD_H
+    }
+
+    pub fn height(&self) -> f32 {
+        self.top(self.len)
     }
 
     pub fn len(&self) -> usize {
@@ -1048,7 +1251,7 @@ mod tests {
     #[test]
     fn every_tab_has_rows_and_quick_holds_ten() {
         for tab in Tab::ALL {
-            if tab == Tab::Achievements {
+            if matches!(tab, Tab::Achievements | Tab::Expert) {
                 continue;
             }
             for advanced in [false, true] {
@@ -1084,7 +1287,7 @@ mod tests {
             ]
         );
         assert!(Rows::for_tab(Tab::Upscaling, false).as_slice().contains(&SettingId::StreamlineFg));
-        assert!(Rows::for_tab(Tab::Display, false).as_slice().contains(&SettingId::RtQuality));
+        assert!(Rows::for_tab(Tab::Visuals, false).as_slice().contains(&SettingId::RtQuality));
         assert!(Rows::for_tab(Tab::Upscaling, true).as_slice().contains(&SettingId::RrMode));
         assert!(!Rows::for_tab(Tab::Upscaling, false).as_slice().contains(&SettingId::RrMode));
     }
@@ -1189,7 +1392,7 @@ mod tests {
         assert_eq!((spec.home, spec.when, spec.control), (Tab::Controls, When::Now, Control::Toggle));
         assert!(Rows::for_tab(Tab::Controls, false).as_slice().contains(&SettingId::PadChord));
         assert!(!Rows::for_tab(Tab::Quick, true).as_slice().contains(&SettingId::PadChord));
-        assert!(spec.blurb[0].contains("F10") && spec.blurb[1].contains("Start+Select"));
+        assert!(spec.blurb[0].contains("menu key") && spec.blurb[1].contains("Start+Select"));
     }
 
     #[test]
@@ -1210,19 +1413,60 @@ mod tests {
         assert_eq!(UNLISTED, [SettingId::DlssNr]);
         for tab in Tab::ALL {
             for advanced in [false, true] {
-                let expected: Vec<SettingId> = CATALOG
-                    .iter()
-                    .filter(|s| match tab {
-                        Tab::Quick => s.quick,
-                        t => s.home == t,
-                    })
-                    .filter(|s| advanced || !s.advanced)
-                    .map(|s| s.id)
-                    .filter(|&id| id != SettingId::DlssNr)
-                    .collect();
-                assert_eq!(Rows::for_tab(tab, advanced).as_slice(), expected.as_slice(), "{tab:?} {advanced}");
+                assert!(!Rows::for_tab(tab, advanced).as_slice().contains(&SettingId::DlssNr), "{tab:?} {advanced}");
             }
         }
         assert!(SettingId::ALL.into_iter().filter(|&id| !id.listed()).eq([SettingId::DlssNr]));
+    }
+
+    #[test]
+    fn every_setting_stands_once_on_its_home_tab_and_every_heading_once() {
+        let mut seen = Vec::new();
+        for (tab, sections) in LAYOUT {
+            for (title, places) in *sections {
+                assert!(!title.is_empty() && !places.is_empty(), "{tab:?}");
+                for place in *places {
+                    assert!(!seen.contains(place), "{place:?} stands twice");
+                    if let S(id) = place {
+                        assert_eq!(id.spec().home, *tab, "{id:?}");
+                    }
+                    seen.push(*place);
+                }
+            }
+        }
+        for id in SettingId::ALL {
+            assert!(seen.contains(&S(id)), "{id:?} has no place");
+        }
+    }
+
+    #[test]
+    fn host_rows_stand_beside_related_settings_and_the_rest_goes_to_expert() {
+        use crate::extra::sample;
+        let extras = Extras::new([
+            sample("tree_quality", &["low", "high"], 0, Control::Choice),
+            sample("exposure", &["0", "1"], 0, Control::Choice),
+            sample("taa", &["0", "1"], 0, Control::Choice),
+            sample("LARP_PLANT_MODELS", &["1", "2"], 0, Control::Choice),
+        ]);
+        let graphics = Rows::build(Tab::Visuals, false, &extras);
+        let plants = graphics.position(RowRef::Extra(3)).expect("plants");
+        assert_eq!(graphics.head(plants), Some("Distance and streets"));
+        assert!(graphics.position(RowRef::Extra(1)).is_some());
+        let at = |advanced| Rows::build(Tab::Upscaling, advanced, &extras).position(RowRef::Extra(2));
+        assert!(at(false).is_none() && at(true).is_some(), "advanced rows wait for Advanced");
+        let expert = Rows::build(Tab::Expert, false, &extras);
+        assert_eq!(expert.refs(), &[RowRef::Extra(0)]);
+        assert_eq!(expert.head(0), Some("Other"));
+    }
+
+    #[test]
+    fn rows_begin_below_their_headings() {
+        let rows = Rows::for_tab(Tab::Interface, false);
+        assert_eq!(rows.head(0), Some("Performance counter"));
+        assert_eq!(rows.head(1), Some("Menu and keys"));
+        assert_eq!(rows.top(0), HEAD_H);
+        assert_eq!(rows.top(1), ROW_H + 2.0 * HEAD_H);
+        assert_eq!(rows.height(), rows.len() as f32 * ROW_H + 2.0 * HEAD_H);
+        assert_eq!(Rows::for_tab(Tab::Quick, false).top(3), 3.0 * ROW_H);
     }
 }
