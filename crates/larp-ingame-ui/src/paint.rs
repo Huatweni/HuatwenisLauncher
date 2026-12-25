@@ -1,7 +1,7 @@
 use larp_ui::hits::Part;
 use larp_ui::primitives::{Rect, SLOT_CORNER, SLOT_MIDDLE, SLOT_TOP, Shape};
 use larp_ui::theme::{Rgba, TypeToken, ty, vd};
-use larp_ui::views::{Painter, SHEET_MAX_W, SHEET_MIN_W};
+use larp_ui::views::Painter;
 
 use crate::achievements::{
     AchievementFilter, AchievementNotice, AchievementRowView, AchievementTier,
@@ -9,18 +9,17 @@ use crate::achievements::{
 };
 use crate::bundle;
 use crate::conflict::ConflictSet;
+use crate::extra::Extras;
 use crate::host::{DisplayInfo, ScreenshotNotice, ToastKind};
 use crate::input::Device;
 use crate::line::Line;
 use crate::prewarm::{self, PrewarmLook, PrewarmView};
 use crate::restart::PendingSet;
-use crate::settings::{Control, Rows, SETTING_COUNT, SettingId, Settings, Tab, When, row_disabled_reason};
-use crate::shell::{UndoRecord, ViewMode, node};
+use crate::settings::{Control, HEAD_H, ROW_H, RowRef, Rows, SETTING_COUNT, SettingId, Settings, Tab, When, row_disabled_reason};
+use crate::shell::{UndoRecord, ViewMode, node, row_code};
 use crate::telemetry::{FgHealth, PerfStats, PerfStatus, SPARK_FRAMES, VRAM_PARTS, base_and_output_fps};
 
-pub const ROW_H: f32 = 64.0;
 pub const ACH_ROW_H: f32 = 64.0;
-pub const ROWS_TOP: f32 = 192.0;
 pub const HUD_MARGIN: f32 = 28.0;
 pub const HUD_COMPACT_H: f32 = 48.0;
 pub const HUD_EXPANDED_W: f32 = 340.0;
@@ -32,17 +31,14 @@ pub const VRAM_CORAL: f32 = 0.93;
 /// The HUD glass: the v0.6.3 look, tinted deep enough that white text keeps
 /// 4.5:1 over a 1000-nit HDR sky.
 pub const HUD_GLASS: Rgba = Rgba::hex(0x07141A).with_alpha(252);
-pub const MENU_KEYS: &str = "F10";
-pub const MENU_KEYS_WITH_CHORD: &str = "F10 / Start+Select";
-const PAD: f32 = 40.0;
-const FOOTER_H: f32 = 64.0;
-const BANNER_H: f32 = 76.0;
-const CARD_H: f32 = 100.0;
+const PAD_CHORD: &str = " / Start+Select";
+const PAD: f32 = 28.0;
+const FOOTER_H: f32 = 60.0;
 const GAP: f32 = 12.0;
 const WHITE: Rgba = Rgba::hex(0xFFFFFF);
 const VISIBLE: f32 = 0.002;
-const BLURB_H: f32 = 92.0;
-const FULL_MENU_H: f32 = 34.0;
+const BUTTON_H: f32 = 34.0;
+const BUTTON_W: f32 = 118.0;
 pub const FULL_MENU_LABEL: &str = "Full Menu";
 pub const EXIT_GAME_LABEL: &str = "Exit Game";
 const FOOTER_TYPE: TypeToken = TypeToken {
@@ -52,15 +48,43 @@ const FOOTER_TYPE: TypeToken = TypeToken {
 };
 const PILL_PLATE: f32 = 0.9;
 const PILL_TINT: f32 = 0.063;
-pub const BOX_FRACTION: f32 = 0.30;
-pub const BOX_MARGIN: f32 = 24.0;
+/// The window at its largest, and the least room left around it.
+pub const WIN_W: f32 = 1180.0;
+pub const WIN_H: f32 = 860.0;
+pub const WIN_MARGIN: f32 = 28.0;
+const HEADER_H: f32 = 96.0;
+const TABS_H: f32 = 44.0;
+/// From the window's top to what its tab shows.
+const BODY_TOP: f32 = HEADER_H + TABS_H + 16.0;
+const COLUMN_GAP: f32 = 22.0;
+const SCROLL_W: f32 = 6.0;
 pub const OBSIDIAN: Rgba = vd::SURFACE_VOID.with_alpha(224);
 
-pub fn box_width(full_w: f32) -> f32 {
-    (full_w * BOX_FRACTION)
-        .clamp(SHEET_MIN_W, SHEET_MAX_W)
-        .min(full_w - 2.0 * BOX_MARGIN)
-        .max(0.0)
+/// The window, in the middle of a screen of this size.
+pub fn window(fw: f32, fh: f32) -> Rect {
+    let w = WIN_W.min(fw - 2.0 * WIN_MARGIN).max(0.0);
+    let h = WIN_H.min(fh - 2.0 * WIN_MARGIN).max(0.0);
+    Rect::new(((fw - w) * 0.5).round(), ((fh - h) * 0.5).round(), w, h)
+}
+
+fn side_w(win: Rect) -> f32 {
+    (win.w * 0.31).clamp(260.0, 360.0)
+}
+
+fn list_rect(win: Rect) -> Rect {
+    let y = win.y + BODY_TOP;
+    let w = win.w - 2.0 * PAD - side_w(win) - COLUMN_GAP;
+    Rect::new(win.x + PAD, y, w, (win.bottom() - FOOTER_H - 14.0 - y).max(ROW_H))
+}
+
+/// How much of the list shows on a screen this high.
+pub fn list_view_h(fh: f32) -> f32 {
+    list_rect(window(1920.0, fh)).h
+}
+
+/// The scrollbar's thumb in a track of height `track` while `shown` of the list is in view.
+pub fn thumb_h(track: f32, shown: f32) -> f32 {
+    track * shown.clamp(0.08, 1.0)
 }
 
 pub fn delta_label(delta: f32) -> Option<(Line<16>, Rgba)> {
@@ -91,21 +115,15 @@ impl Tone {
     }
 }
 
-pub fn menu_keys(settings: &Settings) -> &'static str {
-    if settings.is_on(SettingId::PadChord) {
-        MENU_KEYS_WITH_CHORD
-    } else {
-        MENU_KEYS
-    }
-}
-
-pub fn hint_segments(settings: &Settings) -> [(&'static str, Tone); 5] {
+pub fn hint_segments(settings: &Settings) -> [(&'static str, Tone); 6] {
+    use crate::keys;
     [
         ("Graphics: ", Tone::Muted),
-        (menu_keys(settings), Tone::Strong),
+        (keys::name(keys::menu()), Tone::Strong),
+        (if settings.is_on(SettingId::PadChord) { PAD_CHORD } else { "" }, Tone::Strong),
         ("  ·  ", Tone::Faint),
         ("Perf HUD: ", Tone::Muted),
-        ("F9", Tone::Strong),
+        (keys::name(keys::counter()), Tone::Strong),
     ]
 }
 
@@ -145,6 +163,9 @@ pub struct View {
     pub mode: ViewMode,
     pub mode_pos: f32,
     pub rows: Rows,
+    pub scroll: f32,
+    /// The mouse holds a slider or the scrollbar.
+    pub held: bool,
     pub hover: Option<usize>,
     pub focus_visible: bool,
     pub fps_delta: Option<f32>,
@@ -181,23 +202,13 @@ impl View {
         if self.reduce_motion { 0.0 } else { 1.0 }
     }
 
-    pub(crate) fn sheet_visible_w(&self, fw: f32) -> f32 {
-        let lane = box_width(fw) + BOX_MARGIN;
-        if self.sheet <= VISIBLE {
-            0.0
-        } else if self.reduce_motion {
-            lane
-        } else {
-            lane * self.sheet.clamp(0.0, 1.0)
-        }
-    }
-
-    pub(crate) fn explained(&self) -> Option<SettingId> {
-        let rows = self.rows.as_slice();
-        if !self.sheet_open {
+    /// The row the card at the side explains: the one under the mouse, else the chosen one.
+    pub(crate) fn explained(&self) -> Option<RowRef> {
+        if !self.sheet_open || self.tab == Tab::Achievements {
             return None;
         }
-        self.hover.or(Some(self.focus)).and_then(|i| rows.get(i).copied())
+        let at = self.hover.filter(|_| !self.held).unwrap_or(self.focus);
+        self.rows.refs().get(at).copied()
     }
 }
 
@@ -210,13 +221,14 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 }
 
 pub fn overlay(p: &mut Painter, v: &View) {
-    overlay_with_achievements(p, v, None);
+    overlay_with(p, v, None, &Extras::default());
 }
 
-pub fn overlay_with_achievements(
+pub fn overlay_with(
     p: &mut Painter,
     v: &View,
     achievements: Option<&AchievementsSnapshot>,
+    extras: &Extras,
 ) {
     p.set_screen_origin();
     let fw = p.full_w();
@@ -228,7 +240,7 @@ pub fn overlay_with_achievements(
             prewarm::paint_boot(p, &w);
         }
         if v.sheet > VISIBLE {
-            sheet(p, v, achievements);
+            sheet(p, v, achievements, extras);
         }
     }
     if v.hud_vis > VISIBLE {
@@ -241,9 +253,8 @@ pub fn overlay_with_achievements(
         if let Some(w) = banner {
             prewarm::paint_banner(p, &w);
         }
-        let sheet_w = v.sheet_visible_w(fw);
         let lane = ToastLane {
-            center: (fw - sheet_w) * 0.5,
+            center: fw * 0.5,
             avoid: hud_footprint(p, v),
         };
         let other_top = v.hint > VISIBLE || v.notice > VISIBLE;
@@ -254,7 +265,7 @@ pub fn overlay_with_achievements(
             notice_toast(p, v, lane);
         }
         if let Some(notice) = v.ach_toast.filter(|_| v.ach_toast_level > VISIBLE) {
-            achievement_toast(p, v, notice, lane, sheet_w, other_top);
+            achievement_toast(p, v, notice, lane, 0.0, other_top);
         }
     }
     p.set_opacity(1.0);
@@ -266,17 +277,11 @@ fn sheen_line(p: &mut Painter, r: Rect, strength: f32) {
     p.gradient(Rect::new(r.x, r.y, r.w, 1.0), [edge, mid, edge], 90.0, 0.0);
 }
 
-fn sheet(p: &mut Painter, v: &View, achievements: Option<&AchievementsSnapshot>) {
+fn sheet(p: &mut Painter, v: &View, achievements: Option<&AchievementsSnapshot>, extras: &Extras) {
     let (fw, fh) = (p.full_w(), p.full_h());
-    let sw = box_width(fw);
     let level = v.sheet.clamp(0.0, 1.0);
-    let slide = (1.0 - v.sheet.min(1.02)) * (sw + BOX_MARGIN) * v.motion();
-    let sheet = Rect::new(
-        fw - BOX_MARGIN - sw + slide,
-        BOX_MARGIN,
-        sw,
-        (fh - 2.0 * BOX_MARGIN).max(0.0),
-    );
+    let mut win = window(fw, fh);
+    win.y += (1.0 - v.sheet.min(1.02)) * 28.0 * v.motion();
 
     p.set_opacity(1.0);
     p.hit(node::SCRIM, Part::Button, Rect::new(0.0, 0.0, fw, fh));
@@ -285,87 +290,49 @@ fn sheet(p: &mut Painter, v: &View, achievements: Option<&AchievementsSnapshot>)
     } else {
         (level * 2.5).min(1.0)
     });
-    let radius = 10.0;
+    let radius = 12.0;
     // The glass pass dims its backdrop even for light themes. Tint the surface separately.
-    p.glass(sheet, OBSIDIAN, [radius; 4], 0.08);
-    p.rect(sheet, OBSIDIAN, radius);
-    p.border(sheet, vd::BORDER_HAIRLINE, 1.0, radius, None);
-    p.hit(node::SHEET, Part::Row, sheet);
-    p.push_clip(sheet);
+    p.glass(win, OBSIDIAN, [radius; 4], 0.08);
+    p.rect(win, OBSIDIAN, radius);
+    p.border(win, vd::BORDER_HAIRLINE, 1.0, radius, None);
+    p.hit(node::SHEET, Part::Row, win);
+    p.push_clip(win);
+    // Between the rounded corners.
+    p.gradient(Rect::new(win.x + radius, win.y, win.w - radius * 2.0, 2.0), vd::SUNSET_STOPS, 90.0, 0.0);
 
-    let x = sheet.x + PAD;
-    let right = sheet.right() - PAD;
-    header(p, v, x, right);
-    tabs(p, v, x, right);
+    let x = win.x + PAD;
+    let right = win.right() - PAD;
+    header(p, v, win.y, x, right);
+    tabs(p, v, win.y + HEADER_H, x, right);
 
-    let footer_top = sheet.bottom() - FOOTER_H;
-    let full_menu_y = footer_top - GAP - FULL_MENU_H;
+    let footer_top = win.bottom() - FOOTER_H;
     if v.tab == Tab::Achievements {
-        achievements_tab(p, v, achievements, sheet, x, right, full_menu_y);
+        achievements_tab(p, v, achievements, win, x + 12.0, right - 12.0, win.y + BODY_TOP, footer_top);
     } else {
-        let banner_y = full_menu_y - GAP - BANNER_H;
-        let mut stack_top = full_menu_y;
-        if v.banner {
-            stack_top = banner_y;
-        }
-        let card_y = stack_top - GAP - CARD_H;
-        if !v.conflicts.is_empty() {
-            stack_top = card_y;
-        }
-        let explained = v.explained();
-        let blurb_y = stack_top - GAP - BLURB_H;
-        if explained.is_some() {
-            stack_top = blurb_y;
-        }
-
-        p.push_clip(Rect::new(
-            sheet.x,
-            ROWS_TOP - 4.0,
-            sw,
-            stack_top - ROWS_TOP - 4.0,
-        ));
-        let scroll = row_scroll(v.focus_y, v.rows.len(), stack_top - 8.0 - ROWS_TOP);
-        rows(p, v, x, right, scroll);
+        let list = list_rect(win);
+        p.push_clip(Rect::new(win.x, list.y - 6.0, list.right() - win.x, list.h + 8.0));
+        rows(p, v, extras, list);
         p.pop_clip();
+        scrollbar(p, v, list);
+        let side = Rect::new(right - side_w(win), list.y, side_w(win), list.h);
+        inspector(p, v, extras, side);
+    }
 
-        if let Some(id) = explained {
-            blurb_card(p, id, Rect::new(x - 12.0, blurb_y, right - x + 24.0, BLURB_H));
-        }
-        if !v.conflicts.is_empty() {
-            conflict_card(p, v, Rect::new(x - 12.0, card_y, right - x + 24.0, CARD_H));
-        }
-        if v.banner {
-            restart_banner(
-                p,
-                v,
-                Rect::new(x - 12.0, banner_y, right - x + 24.0, BANNER_H),
-            );
-        }
-    }
-    let total_w = right - x + 24.0;
-    let third = (total_w - GAP * 2.0) / 3.0;
-    full_menu_button(p, v, Rect::new(x - 12.0, full_menu_y, third, FULL_MENU_H));
-    bundle_button(
-        p,
-        v,
-        Rect::new(x - 12.0 + third + GAP, full_menu_y, third, FULL_MENU_H),
-    );
-    exit_game_button(
-        p,
-        v,
-        Rect::new(x - 12.0 + (third + GAP) * 2.0, full_menu_y, third, FULL_MENU_H),
-    );
-    p.rect(
-        Rect::new(x, footer_top, right - x, 1.0),
-        vd::BORDER_HAIRLINE,
-        0.0,
-    );
+    p.rect(Rect::new(x, footer_top, right - x, 1.0), vd::BORDER_HAIRLINE, 0.0);
     let cy = footer_top + FOOTER_H * 0.5;
+    let step = BUTTON_W + 10.0;
+    let y = cy - BUTTON_H * 0.5;
+    full_menu_button(p, v, Rect::new(right - step * 3.0 + 10.0, y, BUTTON_W, BUTTON_H));
+    bundle_button(p, v, Rect::new(right - step * 2.0 + 10.0, y, BUTTON_W, BUTTON_H));
+    exit_game_button(p, v, Rect::new(right - BUTTON_W, y, BUTTON_W, BUTTON_H));
+    let hints = Rect::new(x, footer_top, right - step * 3.0 - x, FOOTER_H);
+    p.push_clip(hints);
     if v.exit_confirm {
-        p.text("Exit to Desktop? Press Enter/A again to confirm", x, cy + 5.0, FOOTER_TYPE, vd::TEXT_PRIMARY, false);
+        p.text("Exit to the desktop? Press Exit Game again to confirm", x, cy + 5.0, FOOTER_TYPE, vd::TEXT_PRIMARY, false);
     } else {
-        glyph_bar(p, v, x, cy);
+        glyph_bar(p, v, x, cy, hints.right());
     }
+    p.pop_clip();
     p.pop_clip();
 }
 
@@ -397,44 +364,21 @@ fn footer_button(p: &mut Painter, v: &View, r: Rect, slot: usize, label: &str, n
     p.hit(node, Part::Button, r);
 }
 
-/// How far the rows scroll up so the focused one shows whole in `view_h`; none while every row fits.
-pub fn row_scroll(focus_y: f32, rows: usize, view_h: f32) -> f32 {
-    let content = rows as f32 * ROW_H - 6.0;
-    let max = (content - view_h).max(0.0);
-    (focus_y + ROW_H - 6.0 - view_h).clamp(0.0, max)
-}
-
-fn header(p: &mut Painter, v: &View, x: f32, right: f32) {
-    p.text(
-        "HUATWENI'S LAUNCHER",
-        x,
-        54.0,
-        ty::OVERLINE,
-        vd::ACCENT_CYAN,
-        false,
-    );
-    let heading = if v.tab == Tab::Achievements { "Achievements" } else { "Graphics" };
-    p.text(heading, x, 88.0, ty::TITLE_L, vd::TEXT_PRIMARY, false);
-    let rate_left = rate_badge(p, v, right, 114.0);
-    let long = display_line(&v.display, true);
-    let fits = x + p.measure(long.as_str(), ty::CAPTION, true) + GAP <= rate_left;
-    let line = if fits {
-        long
-    } else {
-        display_line(&v.display, false)
-    };
-    p.text(
-        line.as_str(),
-        x,
-        114.0,
-        ty::CAPTION,
-        vd::TEXT_SECONDARY,
-        true,
-    );
+fn header(p: &mut Painter, v: &View, top: f32, x: f32, right: f32) {
+    p.text("HUATWENI'S LAUNCHER", x, top + 32.0, ty::OVERLINE, vd::ACCENT_CYAN, false);
+    p.text(v.tab.label(), x, top + 62.0, ty::TITLE_L, vd::TEXT_PRIMARY, false);
+    let y = top + 18.0;
+    let close = Rect::new(right - 38.0, y, 38.0, 38.0);
+    p.rect(close, faded(vd::SURFACE_BASE, 0.85), vd::RADIUS_M);
+    p.border(close, vd::BORDER_HAIRLINE, 1.0, vd::RADIUS_M, None);
+    let (cx, cy, s) = (close.x + 19.0, close.y + 19.0, 6.5);
+    p.segment([cx - s, cy - s], [cx + s, cy + s], 2.0, vd::TEXT_PRIMARY);
+    p.segment([cx - s, cy + s], [cx + s, cy - s], 2.0, vd::TEXT_PRIMARY);
+    p.hit(node::CLOSE, Part::Button, close);
 
     let labels = ["Simple", "Advanced"];
     let seg_w = 104.0;
-    let seg = Rect::new(right - seg_w * 2.0, 58.0, seg_w * 2.0, 38.0);
+    let seg = Rect::new(close.x - 14.0 - seg_w * 2.0, y, seg_w * 2.0, 38.0);
     p.rect(seg, faded(vd::SURFACE_BASE, 0.85), vd::RADIUS_PILL);
     p.border(seg, vd::BORDER_HAIRLINE, 1.0, vd::RADIUS_PILL, None);
     let knob = Rect::new(
@@ -447,23 +391,24 @@ fn header(p: &mut Painter, v: &View, x: f32, right: f32) {
     p.border(knob, vd::BORDER_STRONG, 1.0, vd::RADIUS_PILL, None);
     for (i, label) in labels.iter().enumerate() {
         let active = (i == 1) == (v.mode == ViewMode::Advanced);
-        let color = if active {
-            vd::TEXT_PRIMARY
-        } else {
-            vd::TEXT_SECONDARY
-        };
+        let color = if active { vd::TEXT_PRIMARY } else { vd::TEXT_SECONDARY };
         let cx = seg.x + seg_w * (i as f32 + 0.5);
         p.text_center(label, cx, seg.y + 25.0, ty::CAPTION, color);
-        let id = if i == 0 {
-            node::MODE_SIMPLE
-        } else {
-            node::MODE_ADVANCED
-        };
-        p.hit(
-            id,
-            Part::Button,
-            Rect::new(seg.x + seg_w * i as f32, seg.y, seg_w, seg.h),
-        );
+        let id = if i == 0 { node::MODE_SIMPLE } else { node::MODE_ADVANCED };
+        p.hit(id, Part::Button, Rect::new(seg.x + seg_w * i as f32, seg.y, seg_w, seg.h));
+    }
+
+    let base = top + 82.0;
+    let rate_left = rate_badge(p, v, right, base);
+    let about_w = p.text(v.tab.about(), x, base, ty::CAPTION, vd::TEXT_SECONDARY, false);
+    let room = rate_left - 18.0 - (x + about_w + 18.0);
+    for long in [true, false] {
+        let line = display_line(&v.display, long);
+        let w = p.measure(line.as_str(), ty::CAPTION, true);
+        if w <= room {
+            p.text(line.as_str(), rate_left - 18.0 - w, base, ty::CAPTION, vd::TEXT_TERTIARY, true);
+            break;
+        }
     }
 }
 
@@ -505,33 +450,22 @@ fn rate_badge(p: &mut Painter, v: &View, right: f32, baseline: f32) -> f32 {
     )
 }
 
-fn blurb_card(p: &mut Painter, id: SettingId, r: Rect) {
-    p.rect(r, faded(vd::SURFACE_BASE, 0.85), vd::RADIUS_M);
-    p.border(r, vd::BORDER_HAIRLINE, 1.0, vd::RADIUS_M, None);
-    p.push_clip(r);
-    let spec = id.spec();
-    let x = r.x + 16.0;
-    p.text(spec.label, x, r.y + 28.0, ty::LABEL, vd::TEXT_PRIMARY, false);
-    p.text(spec.blurb[0], x, r.y + 52.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
-    p.text(spec.blurb[1], x, r.y + 74.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
-    p.pop_clip();
-}
-
-fn tabs(p: &mut Painter, v: &View, x: f32, right: f32) {
-    let y = 132.0;
-    let h = 42.0;
+fn tabs(p: &mut Painter, v: &View, y: f32, x: f32, right: f32) {
+    let h = TABS_H;
     let inner = right - x;
-    let first_tab = usize::from(v.native_pause);
-    let end_tab = if v.achievements_enabled {
-        Tab::ALL.len()
-    } else {
-        Tab::ALL.len() - 1
-    };
-    let tabs = &Tab::ALL[first_tab..end_tab];
-    let count = tabs.len();
+    let mut shown = [Tab::Quick; Tab::ALL.len()];
+    let mut count = 0;
+    for tab in Tab::ALL {
+        if (tab == Tab::Quick && v.native_pause) || (tab == Tab::Achievements && !v.achievements_enabled) {
+            continue;
+        }
+        shown[count] = tab;
+        count += 1;
+    }
+    let tabs = &shown[..count];
     let mut widths = [0.0f32; Tab::ALL.len()];
     for (i, tab) in tabs.iter().enumerate() {
-        widths[i] = p.measure(tab.short_label(), ty::CAPTION, false) + 12.0;
+        widths[i] = p.measure(tab.label(), ty::CAPTION, false) + 12.0;
     }
     let total = widths.iter().sum::<f32>();
     let extra = ((inner - total) / count as f32).max(0.0);
@@ -545,7 +479,10 @@ fn tabs(p: &mut Painter, v: &View, x: f32, right: f32) {
     let bar = Rect::new(x, y, inner, h);
     p.rect(bar, faded(vd::SURFACE_BASE, 0.85), vd::RADIUS_PILL);
     let last = count - 1;
-    let pos = (v.tab_pos - first_tab as f32).clamp(0.0, last as f32);
+    // The place among the tabs shown, between two while the marker slides.
+    let place = |at: f32| shown[..count].iter().filter(|t| (t.index() as f32) < at).count() as f32;
+    let (low, frac) = (v.tab_pos.max(0.0).floor(), v.tab_pos.max(0.0).fract());
+    let pos = lerp(place(low), place(low + 1.0), frac).clamp(0.0, last as f32);
     let (i0, frac) = (pos.floor() as usize, pos.fract());
     let i1 = (i0 + 1).min(last);
     let ix = lerp(xs[i0], xs[i1], frac);
@@ -570,9 +507,9 @@ fn tabs(p: &mut Painter, v: &View, x: f32, right: f32) {
         let slot = Rect::new(xs[i], y, widths[i], h);
         p.push_clip(slot);
         p.text_center(
-            tab.short_label(),
+            tab.label(),
             xs[i] + widths[i] * 0.5,
-            y + 27.0,
+            y + 28.0,
             ty::CAPTION,
             color,
         );
@@ -620,26 +557,124 @@ fn focus_frame(p: &mut Painter, r: Rect) {
     );
 }
 
-fn rows(p: &mut Painter, v: &View, x: f32, right: f32, scroll: f32) {
-    let inner = right - x;
+/// How a row looks right now, a catalog setting or one of the host's.
+struct Shown<'a> {
+    label: &'a str,
+    value: &'a str,
+    control: Control,
+    at: u16,
+    last: u16,
+    default: u16,
+    badge: &'static str,
+    tone: Rgba,
+    editable: bool,
+}
+
+fn shown<'a>(v: &'a View, extras: &'a Extras, row: RowRef) -> Option<Shown<'a>> {
+    match row {
+        RowRef::Setting(id) => {
+            let spec = id.spec();
+            let bit = 1u64 << id.index();
+            let when = v.effective[id.index()];
+            let reason = row_disabled_reason(&v.settings, id);
+            let (tone, badge) = if v.locked & bit != 0 {
+                (vd::TEXT_TERTIARY, v.lock_reasons[id.index()].unwrap_or(crate::host::LockReason::Launch).label())
+            } else if let Some(reason) = reason {
+                (vd::TEXT_TERTIARY, reason)
+            } else if v.clamped & bit != 0 {
+                (vd::STATUS_WARNING, "(clamped)")
+            } else if when == When::Start {
+                if v.pending.contains(id) {
+                    (vd::STATUS_WARNING, "Restart required")
+                } else {
+                    (vd::TEXT_SECONDARY, "Restart")
+                }
+            } else if id == SettingId::FrameGen && v.status.fg_name == "DLSS" {
+                (when_color(when), "Live · DLSS")
+            } else if id == SettingId::FrameGen && v.status.fg_name == "NGX" {
+                (when_color(when), "Live · NGX")
+            } else {
+                (when_color(when), when.badge())
+            };
+            Some(Shown {
+                label: spec.label,
+                value: v.settings.label(id),
+                control: spec.control,
+                at: u16::from(v.settings.get(id)),
+                last: spec.options.len() as u16 - 1,
+                default: u16::from(spec.default),
+                badge,
+                tone,
+                editable: v.locked & bit == 0 && reason.is_none(),
+            })
+        }
+        RowRef::Extra(i) => {
+            let r = extras.get(i)?;
+            let (tone, badge) = if let Some(lock) = r.locked {
+                (vd::TEXT_TERTIARY, lock.label())
+            } else if r.pending {
+                (vd::STATUS_WARNING, "Restart required")
+            } else if r.when == When::Start {
+                (vd::TEXT_SECONDARY, "Restart")
+            } else {
+                (when_color(r.when), r.when.badge())
+            };
+            Some(Shown {
+                label: &r.label,
+                value: r.text(),
+                control: r.control,
+                at: r.value,
+                last: r.last(),
+                default: r.default,
+                badge,
+                tone,
+                editable: r.locked.is_none(),
+            })
+        }
+    }
+}
+
+fn rows(p: &mut Painter, v: &View, extras: &Extras, list: Rect) {
     let n = v.rows.len();
+    let (x, right) = (list.x + 14.0, list.right() - SCROLL_W - 24.0);
+    let row_w = right + 14.0 - list.x;
     let ring = v.sheet_open && v.focus_visible && v.focus < n;
     if ring {
-        let fy = ROWS_TOP + v.focus_y.clamp(0.0, (n - 1) as f32 * ROW_H) - scroll;
-        focus_frame(p, Rect::new(x - 16.0, fy, inner + 32.0, ROW_H - 6.0));
+        let fy = list.y + v.focus_y.clamp(0.0, v.rows.top(n - 1)) - v.scroll;
+        focus_frame(p, Rect::new(list.x, fy, row_w, ROW_H - 6.0));
     }
-    for (i, &id) in v.rows.as_slice().iter().enumerate() {
-        let y = ROWS_TOP + i as f32 * ROW_H - scroll;
-        if y + ROW_H < ROWS_TOP - 4.0 {
+    for (i, &row_ref) in v.rows.refs().iter().enumerate() {
+        let y = list.y + v.rows.top(i) - v.scroll;
+        if y > list.bottom() + HEAD_H {
+            break;
+        }
+        if y + ROW_H < list.y - 8.0 {
             continue;
         }
-        let row = Rect::new(x - 16.0, y, inner + 32.0, ROW_H - 6.0);
+        let Some(s) = shown(v, extras, row_ref) else {
+            continue;
+        };
+        if let Some(title) = v.rows.head(i) {
+            let w = p.text(title, x, y - 12.0, ty::OVERLINE, vd::ACCENT_CYAN, false);
+            p.rect(Rect::new(x + w + 12.0, y - 17.0, (right - x - w - 12.0).max(0.0), 1.0), vd::BORDER_HAIRLINE, 0.0);
+        }
+        let row = Rect::new(list.x, y, row_w, ROW_H - 6.0);
         let focused = ring && i == v.focus;
+        // The mouse's own mark of the chosen row, whose card stands beside the list.
+        let chosen = v.sheet_open && !v.focus_visible && i == v.focus;
         let hovered = v.sheet_open && v.hover == Some(i);
         if hovered && !focused {
             p.rect(row, vd::SURFACE_HOVER, vd::RADIUS_M);
+        } else if chosen {
+            p.rect(row, faded(vd::SURFACE_HOVER, 0.55), vd::RADIUS_M);
         }
-        let flash = v.flash[id.index()];
+        if chosen {
+            p.rect(Rect::new(row.x, row.y + 10.0, 3.0, row.h - 20.0), vd::ACCENT_CYAN, 1.5);
+        }
+        let flash = match row_ref {
+            RowRef::Setting(id) => v.flash[id.index()],
+            RowRef::Extra(_) => 0.0,
+        };
         if flash > 0.01 {
             p.border(
                 row,
@@ -648,82 +683,138 @@ fn rows(p: &mut Painter, v: &View, x: f32, right: f32, scroll: f32) {
                 vd::RADIUS_M,
                 Some((faded(vd::ACCENT_CYAN, 0.3 * flash), 10.0)),
             );
-        } else if i + 1 < n && !focused && !hovered && !(ring && i + 1 == v.focus) && v.hover != Some(i + 1) {
-            p.rect(
-                Rect::new(x, row.bottom() + 2.0, inner, 1.0),
-                faded(vd::BORDER_HAIRLINE, 0.7),
-                0.0,
-            );
         }
-        let spec = id.spec();
-        let lw = p.text(spec.label, x, y + 27.0, ty::LABEL, vd::TEXT_PRIMARY, false);
-        if v.conflicts.involves(id) {
-            octagon(p, x + lw + 10.0, y + 21.0, 18.0);
+        let label_w = p.text(s.label, x, y + 24.0, ty::LABEL, vd::TEXT_PRIMARY, false);
+        if matches!(row_ref, RowRef::Setting(id) if v.conflicts.involves(id)) {
+            octagon(p, x + label_w + 10.0, y + 18.0, 18.0);
         }
-        let locked = v.locked & 1 << id.index() != 0;
-        let clamped = v.clamped & 1 << id.index() != 0;
-        let disabled_reason = row_disabled_reason(&v.settings, id);
-        let when = v.effective[id.index()];
-        let (wc, badge) = if locked {
-            (vd::TEXT_TERTIARY, v.lock_reasons[id.index()].unwrap_or(crate::host::LockReason::Launch).label())
-        } else if let Some(reason) = disabled_reason {
-            (vd::TEXT_TERTIARY, reason)
-        } else if clamped {
-            (vd::STATUS_WARNING, "(clamped)")
-        } else if when == When::Start {
-            if v.pending.contains(id) {
-                (vd::STATUS_WARNING, "Restart required")
-            } else {
-                (vd::TEXT_SECONDARY, "Restart")
-            }
-        } else if id == SettingId::FrameGen && v.status.fg_name == "DLSS" {
-            (when_color(when), "Live · DLSS")
-        } else if id == SettingId::FrameGen && v.status.fg_name == "NGX" {
-            (when_color(when), "Live · NGX")
-        } else {
-            (when_color(when), when.badge())
-        };
-        p.rect(Rect::new(x + 1.0, y + 39.0, 6.0, 6.0), wc, vd::RADIUS_PILL);
-        p.text(badge, x + 13.0, y + 46.0, ty::OVERLINE, wc, false);
+        p.rect(Rect::new(x + 1.0, y + 35.0, 6.0, 6.0), s.tone, vd::RADIUS_PILL);
+        p.text(s.badge, x + 13.0, y + 42.0, ty::OVERLINE, s.tone, false);
 
-        let cy = y + 27.0;
-        let value_color = if focused || hovered {
-            vd::TEXT_PRIMARY
-        } else {
-            vd::TEXT_SECONDARY
-        };
-        let n = node::ROW_BASE + id.index() as u32;
-        p.hit(n, Part::Label, row);
-        match spec.control {
-            _ if locked || disabled_reason.is_some() => {
-                p.text_right(v.settings.label(id), right, cy + 6.0, ty::LABEL, vd::TEXT_TERTIARY, false);
+        let cy = y + row.h * 0.5;
+        let value_color = if focused || hovered || chosen { vd::TEXT_PRIMARY } else { vd::TEXT_SECONDARY };
+        let node = node::ROW_BASE + row_code(row_ref);
+        p.hit(node, Part::Label, row);
+        match s.control {
+            _ if !s.editable => {
+                p.text_right(s.value, right, cy + 6.0, ty::LABEL, vd::TEXT_TERTIARY, false);
             }
             Control::Toggle => {
-                let track = toggle(p, right, cy, v.settings.is_on(id));
-                p.hit(n, Part::Toggle, arrow_target(track, row));
+                let track = toggle(p, right, cy, s.at != 0);
+                p.hit(node, Part::Toggle, arrow_target(track, row));
             }
             Control::Choice => {
-                let (left, right_arrow) = stepper(p, right, cy, v.settings.label(id), value_color);
-                p.hit(n, Part::StepLeft, arrow_target(left, row));
-                p.hit(n, Part::StepRight, arrow_target(right_arrow, row));
+                let (left, right_arrow) = stepper(p, right, cy, s.value, value_color);
+                p.hit(node, Part::StepLeft, arrow_target(left, row));
+                p.hit(node, Part::StepRight, arrow_target(right_arrow, row));
             }
             Control::Slider => {
-                let (track, knob_x) = slider(p, right, cy, &v.settings, id, value_color);
-                let left = track.x - ARROW_PAD;
-                let end = track.right() + ARROW_PAD;
-                p.hit(
-                    n,
-                    Part::StepLeft,
-                    Rect::new(left, row.y, knob_x - left, row.h),
-                );
-                p.hit(
-                    n,
-                    Part::StepRight,
-                    Rect::new(knob_x, row.y, end - knob_x, row.h),
-                );
+                let (track, knob_x) = slider(p, right, cy, &s, value_color);
+                p.hit_slider(node, track, knob_x);
             }
         }
     }
+}
+
+fn scrollbar(p: &mut Painter, v: &View, list: Rect) {
+    let content = v.rows.height();
+    let max = content - list.h;
+    if max <= 1.0 {
+        return;
+    }
+    let track = Rect::new(list.right() - SCROLL_W - 2.0, list.y, SCROLL_W, list.h);
+    let h = thumb_h(track.h, list.h / content);
+    let y = track.y + (track.h - h) * (v.scroll / max).clamp(0.0, 1.0);
+    p.rect(track, faded(vd::BORDER_HAIRLINE, 0.5), SCROLL_W * 0.5);
+    p.rect(Rect::new(track.x, y, track.w, h), if v.held { vd::ACCENT_CYAN } else { vd::BORDER_CONTROL }, SCROLL_W * 0.5);
+    p.hit(node::SCROLLBAR, Part::SliderTrack, Rect::new(track.x - 7.0, track.y, track.w + 14.0, track.h));
+}
+
+/// The card beside the list: what the row does, what it can be, and what needs attention.
+fn inspector(p: &mut Painter, v: &View, extras: &Extras, r: Rect) {
+    let mut bottom = r.bottom();
+    if v.banner {
+        let h = 112.0;
+        restart_banner(p, v, Rect::new(r.x, bottom - h, r.w, h));
+        bottom -= h + GAP;
+    }
+    if !v.conflicts.is_empty() {
+        let h = 148.0;
+        conflict_card(p, v, Rect::new(r.x, bottom - h, r.w, h));
+        bottom -= h + GAP;
+    }
+    let card = Rect::new(r.x, r.y, r.w, (bottom - r.y).max(0.0));
+    p.rect(card, faded(vd::SURFACE_BASE, 0.85), vd::RADIUS_M);
+    p.border(card, vd::BORDER_HAIRLINE, 1.0, vd::RADIUS_M, None);
+    let Some((row, s)) = v.explained().and_then(|row| Some((row, shown(v, extras, row)?))) else {
+        return;
+    };
+    p.push_clip(card);
+    let x = card.x + 18.0;
+    let w = card.w - 36.0;
+    let mut y = p.wrap(s.label, x, card.y + 36.0, w, ty::TITLE_M, vd::TEXT_PRIMARY);
+    y += 26.0;
+    p.rect(Rect::new(x + 1.0, y - 7.0, 6.0, 6.0), s.tone, vd::RADIUS_PILL);
+    p.text(s.badge, x + 13.0, y, ty::OVERLINE, s.tone, false);
+    y += 28.0;
+    match row {
+        RowRef::Setting(id) => {
+            for line in id.spec().blurb {
+                y = p.wrap(line, x, y, w, ty::CAPTION, vd::TEXT_SECONDARY) + ty::CAPTION.line;
+            }
+        }
+        RowRef::Extra(i) => {
+            if let Some(extra) = extras.get(i) {
+                y = p.wrap(&extra.help, x, y, w, ty::CAPTION, vd::TEXT_SECONDARY) + ty::CAPTION.line;
+            }
+        }
+    }
+    let option = |i: u16| match row {
+        RowRef::Setting(id) => id.spec().options.get(usize::from(i)).copied().unwrap_or(""),
+        RowRef::Extra(e) => extras.get(e).and_then(|r| r.options.get(usize::from(i))).map_or("", String::as_str),
+    };
+    let known = !matches!(row, RowRef::Setting(id) if !v.settings.is_known(id));
+    let reset_y = card.bottom() - 52.0;
+    if s.editable && s.control != Control::Slider && u32::from(s.last) < node::CHIPS {
+        y += 8.0;
+        let (mut cx, h) = (x, 32.0);
+        for i in 0..=s.last {
+            let label = option(i);
+            let cw = (p.measure(label, ty::CAPTION, false) + 24.0).min(w);
+            if cx > x && cx + cw > x + w {
+                cx = x;
+                y += h + 8.0;
+            }
+            if y + h > reset_y - 8.0 {
+                break;
+            }
+            let chip = Rect::new(cx, y, cw, h);
+            let on = known && i == s.at;
+            p.rect(chip, if on { vd::TEXT_PRIMARY } else { vd::SURFACE_RAISED }, vd::RADIUS_PILL);
+            if !on {
+                p.border(chip, vd::BORDER_HAIRLINE, 1.0, vd::RADIUS_PILL, None);
+            }
+            let ink = if on { vd::SURFACE_VOID } else { vd::TEXT_PRIMARY };
+            p.push_clip(chip);
+            p.text_center(label, cx + cw * 0.5, y + 21.0, ty::CAPTION, ink);
+            p.pop_clip();
+            p.hit(node::CHIP_BASE + row_code(row) * node::CHIPS + u32::from(i), Part::Chip, chip);
+            cx += cw + 8.0;
+        }
+    }
+    p.rect(Rect::new(x, reset_y, w, 1.0), vd::BORDER_HAIRLINE, 0.0);
+    let base = reset_y + 31.0;
+    if s.editable && (!known || s.at != s.default) {
+        let label = "Back to default";
+        let lw = p.text(label, x, base, ty::CAPTION, vd::ACCENT_CYAN, false);
+        p.hit(node::RESET_BASE + row_code(row), Part::Button, Rect::new(x - 8.0, reset_y + 6.0, lw + 16.0, 38.0));
+        p.push_clip(Rect::new(x + lw + 12.0, reset_y, w - lw - 12.0, 50.0));
+        p.text_right(option(s.default), x + w, base, ty::CAPTION, vd::TEXT_SECONDARY, false);
+        p.pop_clip();
+    } else {
+        p.text("Default value", x, base, ty::CAPTION, vd::TEXT_TERTIARY, false);
+    }
+    p.pop_clip();
 }
 
 const ARROW_PAD: f32 = 6.0;
@@ -758,45 +849,22 @@ fn stepper(p: &mut Painter, right: f32, cy: f32, value: &str, color: Rgba) -> (R
     (left_arrow, right_arrow)
 }
 
-fn slider(
-    p: &mut Painter,
-    right: f32,
-    cy: f32,
-    s: &Settings,
-    id: SettingId,
-    color: Rgba,
-) -> (Rect, f32) {
-    let label = s.label(id);
-    let tw = p.measure(label, ty::LABEL, true);
+fn slider(p: &mut Painter, right: f32, cy: f32, s: &Shown, color: Rgba) -> (Rect, f32) {
+    let tw = p.measure(s.value, ty::LABEL, true);
     let value_x = right - tw.max(84.0);
-    p.text(label, value_x, cy + 6.0, ty::LABEL, color, true);
-    let w = 150.0;
+    p.text(s.value, value_x, cy + 6.0, ty::LABEL, color, true);
+    let w = 200.0;
     let x = value_x - 18.0 - w;
-    let steps = id.spec().options.len().saturating_sub(1).max(1) as f32;
-    let f = s.get(id) as f32 / steps;
-    let d = id.spec().default as f32 / steps;
-    p.rect(
-        Rect::new(x, cy - 3.0, w, 6.0),
-        vd::BORDER_CONTROL,
-        vd::RADIUS_PILL,
-    );
-    p.rect(
-        Rect::new(x, cy - 3.0, w * f, 6.0),
-        vd::ACCENT_CYAN,
-        vd::RADIUS_PILL,
-    );
-    p.rect(
-        Rect::new(x + w * d - 1.0, cy - 9.0, 2.0, 18.0),
-        vd::TEXT_TERTIARY,
-        1.0,
-    );
+    let steps = f32::from(s.last.max(1));
+    let f = f32::from(s.at) / steps;
+    let d = f32::from(s.default) / steps;
+    let track = Rect::new(x, cy - 3.0, w, 6.0);
+    p.rect(track, vd::BORDER_CONTROL, vd::RADIUS_PILL);
+    p.rect(Rect::new(x, cy - 3.0, w * f, 6.0), vd::ACCENT_CYAN, vd::RADIUS_PILL);
+    p.rect(Rect::new(x + w * d - 1.0, cy - 9.0, 2.0, 18.0), vd::TEXT_TERTIARY, 1.0);
     let kx = x + w * f;
-    p.rect(
-        Rect::new(kx - 9.0, cy - 9.0, 18.0, 18.0),
-        vd::TEXT_PRIMARY,
-        vd::RADIUS_PILL,
-    );
-    (Rect::new(x, cy - 3.0, w, 6.0), kx)
+    p.rect(Rect::new(kx - 9.0, cy - 9.0, 18.0, 18.0), vd::TEXT_PRIMARY, vd::RADIUS_PILL);
+    (track, kx)
 }
 
 fn conflict_card(p: &mut Painter, v: &View, r: Rect) {
@@ -813,35 +881,12 @@ fn conflict_card(p: &mut Painter, v: &View, r: Rect) {
     } else {
         Line::format(format_args!("{}", c.title()))
     };
-    p.text(
-        title.as_str(),
-        r.x + 54.0,
-        r.y + 36.0,
-        ty::LABEL,
-        vd::STATUS_DANGER_TEXT,
-        false,
-    );
-    let why_x = r.x + 54.0;
-    let ww = p.text(
-        "Why?",
-        why_x,
-        r.y + 72.0,
-        ty::LABEL,
-        vd::TEXT_PRIMARY,
-        false,
-    );
-    p.text(
-        c.why(),
-        why_x + ww + 8.0,
-        r.y + 72.0,
-        ty::CAPTION,
-        vd::TEXT_SECONDARY,
-        false,
-    );
+    let y = p.wrap(title.as_str(), r.x + 54.0, r.y + 36.0, r.w - 70.0, ty::LABEL, vd::STATUS_DANGER_TEXT);
+    p.wrap(c.why(), r.x + 18.0, y + 26.0, r.w - 36.0, ty::CAPTION, vd::TEXT_SECONDARY);
 
     let label = "Auto-Fix";
     let lw = p.measure(label, ty::LABEL, false);
-    let pill = Rect::new(r.right() - 16.0 - lw - 32.0, r.y + 12.0, lw + 32.0, 36.0);
+    let pill = Rect::new(r.right() - 16.0 - lw - 32.0, r.bottom() - 48.0, lw + 32.0, 36.0);
     p.border(
         pill,
         faded(vd::ACCENT_CYAN, 0.0),
@@ -880,20 +925,12 @@ fn restart_banner(p: &mut Painter, v: &View, r: Rect) {
     p.restart_icon(r.x + 30.0, r.y + 30.0, 11.0, vd::STATUS_WARNING);
     let (head, tail) = restart_banner_lines(v.pending.count());
     let x = r.x + 56.0;
-    p.text(
-        head.as_str(),
-        x,
-        r.y + 32.0,
-        ty::LABEL,
-        vd::TEXT_PRIMARY,
-        false,
-    );
-    let (lead, link) = tail.split_at(tail.len() - "Restart later".len());
-    let lw = p.text(lead, x, r.y + 58.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
-    let lx = x + lw;
-    let kw = p.text(link, lx, r.y + 58.0, ty::CAPTION, vd::ACCENT_CYAN, false);
-    p.rect(Rect::new(lx, r.y + 62.0, kw, 1.5), vd::ACCENT_CYAN, 0.0);
-    let link_r = Rect::new(lx - 8.0, r.y + 40.0, kw + 16.0, 30.0);
+    p.wrap(head.as_str(), x, r.y + 34.0, r.w - 70.0, ty::CAPTION, vd::TEXT_PRIMARY);
+    let link = &tail[tail.len() - "Restart later".len()..];
+    let (lx, ly) = (x, r.bottom() - 20.0);
+    let kw = p.text(link, lx, ly, ty::CAPTION, vd::ACCENT_CYAN, false);
+    p.rect(Rect::new(lx, ly + 4.0, kw, 1.5), vd::ACCENT_CYAN, 0.0);
+    let link_r = Rect::new(lx - 8.0, ly - 18.0, kw + 16.0, 30.0);
     if v.sheet_open && v.focus == v.rows.len() {
         focus_frame(p, link_r);
     }
@@ -1039,11 +1076,14 @@ fn cue_label(v: &View, cue: Cue) -> &'static str {
     }
 }
 
-fn glyph_bar(p: &mut Painter, v: &View, x: f32, cy: f32) {
+fn glyph_bar(p: &mut Painter, v: &View, x: f32, cy: f32, end: f32) {
     let mut cx = x;
     for cue in CUES {
         if cue == Cue::Fix && v.conflicts.is_empty() && !v.undo_live {
             continue;
+        }
+        if cx + glyph_width(p, v.device, cue) + 8.0 + p.measure(cue_label(v, cue), ty::CAPTION, false) > end {
+            break;
         }
         cx += glyph(p, v.device, cue, cx, cy) + 8.0;
         cx += p.text(
@@ -1221,7 +1261,7 @@ fn counter_rect(width: f32, drop: f32, panel: f32, height: f32, classic: bool) -
 fn hud_frames(p: &mut Painter, v: &View) -> (Rect, Rect) {
     let drop = (1.0 - v.hud_vis) * -14.0 * v.motion();
     if classic_counter() {
-        let available = p.full_w() - v.sheet_visible_w(p.full_w());
+        let available = p.full_w();
         let w = p.measure(rate_line_with_status(&v.stats, &v.status).as_str(), HUD_TEXT, true);
         return (
             counter_rect(available, drop, w + 24.0 + HUD_PAD * 2.0, 32.0, true),
@@ -1575,6 +1615,12 @@ fn notice_message(kind: ToastKind, first_fixed: Option<(SettingId, u8, u8)>, fix
         (ToastKind::SettingSaved(_, When::Start), _, _) => Line::format(format_args!("Saved — restart to apply")),
         (ToastKind::SettingSaved(_, When::Reset), _, _) => Line::format(format_args!("Saved — applies at the next frame reset")),
         (ToastKind::SettingSaved(_, When::Now), _, _) => Line::format(format_args!("Applied live")),
+        (ToastKind::ExtraSaved(name, When::Start), _, _) =>
+            Line::format(format_args!("{} saved — restart to apply", name.as_str())),
+        (ToastKind::ExtraSaved(name, When::Reset), _, _) =>
+            Line::format(format_args!("{} saved — applies at the next frame reset", name.as_str())),
+        (ToastKind::ExtraSaved(name, When::Now), _, _) => Line::format(format_args!("{} applied live", name.as_str())),
+        (ToastKind::ExtraFailed(name), _, _) => Line::format(format_args!("Couldn't change {}", name.as_str())),
         (ToastKind::Undone, _, _) => Line::format(format_args!("Auto-Fix undone")),
         (ToastKind::BundleCapturing, _, _) => Line::format(format_args!("Capturing bug bundle...")),
         (ToastKind::Bundle(n), _, _) if n.is_saved() && n.in_default_folder() => {
@@ -1624,6 +1670,7 @@ fn notice_toast(p: &mut Painter, v: &View, lane: ToastLane) {
         ToastKind::ApplyFailed(_)
             | ToastKind::Cooling(..)
             | ToastKind::SaveFailed(_)
+            | ToastKind::ExtraFailed(_)
             | ToastKind::Screenshot(ScreenshotNotice::Failed(_))
     ) || matches!(v.notice_kind, ToastKind::Bundle(n) if !n.is_saved())
     {
@@ -1951,7 +1998,8 @@ fn achievements_tab(
     sheet: Rect,
     x: f32,
     right: f32,
-    full_menu_y: f32,
+    top: f32,
+    bottom: f32,
 ) {
     let default_snap = AchievementsSnapshot::default();
     let ach = achievements.unwrap_or(&default_snap);
@@ -1962,7 +2010,7 @@ fn achievements_tab(
     // 1. Summary header card (+ optional external-mod coexistence pill).
     let has_ext = !ach.external_mod.as_str().is_empty();
     let summary_h = if has_ext { 92.0 } else { 66.0 };
-    let summary_r = Rect::new(card_x, ROWS_TOP, card_w, summary_h);
+    let summary_r = Rect::new(card_x, top, card_w, summary_h);
     p.rect(summary_r, faded(vd::SURFACE_BASE, 0.88), vd::RADIUS_M);
     p.border(summary_r, vd::BORDER_HAIRLINE, 1.0, vd::RADIUS_M, None);
 
@@ -1974,11 +2022,11 @@ fn achievements_tab(
         "{} / {} G",
         ach.earned_gamerscore, ach.total_gamerscore
     ));
-    p.text(count_line.as_str(), x, ROWS_TOP + 28.0, ty::LABEL, vd::TEXT_PRIMARY, true);
-    p.text_right(gs_line.as_str(), right, ROWS_TOP + 28.0, ty::LABEL, ACH_GOLD_LIGHT, true);
+    p.text(count_line.as_str(), x, top + 28.0, ty::LABEL, vd::TEXT_PRIMARY, true);
+    p.text_right(gs_line.as_str(), right, top + 28.0, ty::LABEL, ACH_GOLD_LIGHT, true);
 
     // Overall progress bar.
-    let bar_y = ROWS_TOP + 42.0;
+    let bar_y = top + 42.0;
     let bar_r = Rect::new(x, bar_y, inner, 8.0);
     p.rect(bar_r, vd::SURFACE_VOID, 4.0);
     let frac = if ach.total_base > 0 {
@@ -1997,7 +2045,7 @@ fn achievements_tab(
     }
 
     if has_ext {
-        let pill_r = Rect::new(x, ROWS_TOP + 58.0, inner, 24.0);
+        let pill_r = Rect::new(x, top + 58.0, inner, 24.0);
         p.rect(pill_r, faded(vd::STATUS_WARNING, 0.14), vd::RADIUS_PILL);
         p.border(pill_r, faded(vd::STATUS_WARNING, 0.45), 1.0, vd::RADIUS_PILL, None);
         let note = match ach.settings.toasts {
@@ -2068,7 +2116,7 @@ fn achievements_tab(
 
     // 3. Settings & Test Strip pinned above footer buttons.
     let strip_h = 112.0;
-    let strip_y = full_menu_y - GAP - strip_h;
+    let strip_y = bottom - GAP - strip_h;
     let strip_r = Rect::new(card_x, strip_y, card_w, strip_h);
     p.rect(strip_r, faded(vd::SURFACE_BASE, 0.88), vd::RADIUS_M);
     p.border(strip_r, vd::BORDER_HAIRLINE, 1.0, vd::RADIUS_M, None);
@@ -2435,8 +2483,6 @@ mod tests {
             hint_text(&solo).as_str(),
             "Graphics: F10  ·  Perf HUD: F9"
         );
-        assert_eq!(menu_keys(&chord), "F10 / Start+Select");
-        assert_eq!(menu_keys(&solo), "F10");
         let (head, tail) = restart_banner_lines(2);
         assert_eq!(
             format!("{} — {tail}", head.as_str()),
@@ -2585,11 +2631,17 @@ mod tests {
     }
 
     #[test]
-    fn the_box_takes_about_a_third_of_the_screen_and_never_leaves_it() {
-        assert_eq!(box_width(1920.0), 576.0);
-        assert_eq!(box_width(3840.0), SHEET_MAX_W);
-        assert_eq!(box_width(1280.0), SHEET_MIN_W);
-        assert_eq!(box_width(500.0), 500.0 - 2.0 * BOX_MARGIN);
+    fn the_window_stands_in_the_middle_and_never_leaves_the_screen() {
+        for (fw, fh) in [(1920.0, 1080.0), (3440.0, 1440.0), (1280.0, 720.0), (1024.0, 768.0)] {
+            let win = window(fw, fh);
+            assert!(win.x >= WIN_MARGIN && win.y >= WIN_MARGIN, "{fw}x{fh}");
+            assert!((win.x + win.w * 0.5 - fw * 0.5).abs() <= 1.0 && (win.y + win.h * 0.5 - fh * 0.5).abs() <= 1.0);
+            let list = list_rect(win);
+            assert!(list.w >= 400.0 && list.h >= 5.0 * ROW_H, "{fw}x{fh}: {list:?}");
+            assert_eq!(list_view_h(fh), list.h);
+            assert!(list.right() + COLUMN_GAP + side_w(win) <= win.right() - PAD + 0.5);
+        }
+        assert_eq!((window(1920.0, 1080.0).w, window(1920.0, 1080.0).h), (WIN_W, WIN_H));
     }
 
     #[test]
@@ -2603,7 +2655,7 @@ mod tests {
     }
 
     #[test]
-    fn every_blurb_is_plain_and_fits_its_card_in_the_narrowest_box() {
+    fn every_blurb_is_plain_and_wraps_into_a_few_lines() {
         use crate::settings::SettingId;
         use larp_ui::primitives::{FramePacket, OutputSpec};
         use larp_ui::text::TextSystem;
@@ -2611,66 +2663,40 @@ mod tests {
         let mut text = TextSystem::new();
         packet.reset(OutputSpec::new(1920, 1080, 1), 1);
         let mut p = Painter::new(&mut packet, &mut text);
-        let inner = SHEET_MIN_W - 2.0 * PAD + 24.0 - 32.0;
-        let mut wide = Vec::new();
         for id in SettingId::ALL {
-            let spec = id.spec();
-            for line in spec.blurb {
-                assert!(!line.is_empty(), "{id:?}");
-                assert!(!line.contains("LARP_"), "{id:?}: {line}");
-                let w = p.measure(line, ty::CAPTION, false);
-                if w > inner {
-                    wide.push(format!("{id:?}: {line} ({w:.0})"));
-                }
+            for line in id.spec().blurb {
+                assert!(!line.is_empty() && !line.contains("LARP_"), "{id:?}: {line}");
+                let h = p.wrapped_height(line, 260.0 - 36.0, ty::CAPTION);
+                assert!(h <= 5.0 * ty::CAPTION.line, "{id:?}: {line}");
             }
         }
-        assert!(wide.is_empty(), "wider than the card's {inner}: {wide:#?}");
     }
 
     #[test]
-    fn the_fallback_tab_labels_fit_the_narrowest_sheet() {
+    fn the_tab_labels_fit_the_narrowest_window() {
         use larp_ui::primitives::{FramePacket, OutputSpec};
         use larp_ui::text::TextSystem;
         let mut packet = FramePacket::with_capacity();
         let mut text = TextSystem::new();
         packet.reset(OutputSpec::new(1280, 720, 1), 1);
         let mut p = Painter::new(&mut packet, &mut text);
-        let width: f32 = Tab::ALL.iter()
-            .map(|tab| p.measure(tab.short_label(), ty::CAPTION, false) + 12.0)
-            .sum();
-        assert!(width <= SHEET_MIN_W - 2.0 * PAD);
+        let width: f32 = Tab::ALL.iter().map(|tab| p.measure(tab.label(), ty::CAPTION, false) + 12.0).sum();
+        assert!(width <= window(1024.0, 720.0).w - 2.0 * PAD, "{width}");
     }
 
     #[test]
-    fn both_footer_buttons_fit_their_half_of_the_narrowest_box() {
+    fn the_footer_buttons_hold_their_labels() {
         use larp_ui::primitives::{FramePacket, OutputSpec};
         use larp_ui::text::TextSystem;
         let mut packet = FramePacket::with_capacity();
         let mut text = TextSystem::new();
         packet.reset(OutputSpec::new(1920, 1080, 1), 1);
         let mut p = Painter::new(&mut packet, &mut text);
-        let half = (SHEET_MIN_W - 2.0 * PAD + 24.0 - GAP) * 0.5;
-        for label in [FULL_MENU_LABEL, bundle::BUTTON_LABEL] {
+        for label in [FULL_MENU_LABEL, "Bug Bundle", EXIT_GAME_LABEL] {
             let w = p.measure(label, FOOTER_TYPE, false);
-            assert!(w + 24.0 <= half, "{label} is {w:.0} wide in a {half:.0} button");
+            assert!(w + 18.0 <= BUTTON_W, "{label} is {w:.0} wide");
         }
         assert!(bundle::BUTTON_LABEL.contains(bundle::HOTKEY));
-    }
-
-    #[test]
-    fn the_rows_scroll_only_as_far_as_the_focused_row_needs() {
-        assert_eq!(row_scroll(9.0 * ROW_H, 10, 10.0 * ROW_H), 0.0);
-        let view = 4.0 * ROW_H;
-        assert_eq!(row_scroll(0.0, 10, view), 0.0);
-        assert_eq!(row_scroll(3.0 * ROW_H, 10, view), 0.0);
-        for i in 0..10 {
-            let focus_y = i as f32 * ROW_H;
-            let s = row_scroll(focus_y, 10, view);
-            let top = focus_y - s;
-            assert!(top >= 0.0 && top + ROW_H - 6.0 <= view, "row {i}: scroll {s}");
-            assert!(s <= 10.0 * ROW_H - 6.0 - view);
-        }
-        assert_eq!(row_scroll(9.0 * ROW_H, 10, view), 10.0 * ROW_H - 6.0 - view);
     }
 
     #[test]

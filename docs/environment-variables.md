@@ -19,6 +19,16 @@
 
 The bundled launchers clear unknown inherited `LARP_*` variables and keep allowlisted shell overrides. Values in `env.ini` in the install folder take precedence. When invoking `larp.exe run` directly, shell variables are inherited.
 
+### Trees & Crash Guards
+| Variable | Values | Default | Description |
+|---|---|---|---|
+| `LARP_PLANT_DISTANCE` | `1` to `6`, `0` | `3` | Least factor on the distance up to which trees and plants are 3D models instead of flat pictures; the models are drawn that far too. With the next one it costs about 3 ms a frame among many trees (RTX 3080, 1440p). Goes back slowly while memory is short. `0` is the game's own. |
+| `LARP_PLANT_MODELS` | `1` to `12`, `full`, `0` | `1.5` | How many times as far trees and plants keep their finer 3D models. |
+| `LARP_PLANT_MODELS_FADE` | `5` to `60` | `25` | Metres over which one 3D model of a tree or plant changes to the next. |
+| `LARP_PARACHUTE_GUARD` | `0`, `1` | `1` | The parachute mission's one call on an object that is not there is skipped. |
+| `LARP_SCRIPT_GUARD` | `0`, `1` | `1` | A script that reads a field of no object gets zero instead of crashing the game. |
+| `LARP_JOBPOOL_WAIT` | `0`, `1` | `1` | A batch of jobs that finds every place taken waits for one instead of crashing the game. |
+
 ### Input, Mouse & DualSense
 | Variable | Values | Default | Description |
 |---|---|---|---|
@@ -69,7 +79,6 @@ The bundled launchers clear unknown inherited `LARP_*` variables and keep allowl
 | `LARP_HUD_SCALE` | `50%`, `75%`, `100%`, `125%`, `150%` | `100%` | Experimental radar size, anchored at the bottom left. |
 | `LARP_FRAME_GENERATOR` | `dlss`, `fsr`, `mvfg`, `ditto` (or `1`..`4`, in that order) | unset: DLSS where it can generate, else FSR | What generates the frames between the title's (also the `F10` **Frame generator** row; the variable wins over it): NVIDIA DLSS frame generation, AMD FSR's, MVFG (the layer's own, any card) or DittoSR's. A generator named here is not replaced when it fails: frame generation then stays off for the run. |
 | `LARP_FG_HUDLESS` | `0`, `off`, `false`, `no` to disable | on | Frame generation excludes the title's interface (DLSS-G `HUDLess` / FSR `HUDLessColor`) by capturing the frame before the UI composite. Set to `0` only if that capture misbehaves; frame generation then works as before it existed. |
-| `LARP_FG_PACE_MADE` | `0` to disable | on | Frame generation paces the shown frames from when the GPU has made the first generated one, not from the title's present. Before, the generated frame reached the screen a generation's GPU time late while the title's own frame kept its slot, so the gaps alternated short and long (judder at an even frame count). `0` restores the old timing. |
 | `LARP_FG_BACKEND` | `ngx`, `streamline` | `ngx` for the bare executable, `streamline` in the bundled launchers | `streamline` loads NVIDIA Streamline before device creation and runs DLSS frame generation and Reflex through it. If the required files are missing, the runtime warns and presents normally. An explicit backend overrides MFG Unlocker detection. |
 | `LARP_STREAMLINE_DIR` | `<path>` | first holding `sl.interposer.dll` of `<exe>\streamline`, `<exe>\dlss`, `LARP_DLSS_PATH` | Streamline's folder (`LARP_FG_BACKEND=streamline`, or the automatic pick for `LARP_MFG_UNLOCKER`). |
 | `LARP_STREAMLINE_VERIFY` | `0` to skip | on | Authenticode signature check of `sl.interposer.dll` before it is loaded (Streamline backend only). |
@@ -97,6 +106,7 @@ The bundled launchers clear unknown inherited `LARP_*` variables and keep allowl
 | `LARP_GAME_DIR` | `<folder>` | unset | The user's dump of the title. An empty value is as unset. |
 | `LARP_CACHE_DIR` | `<folder>` | `%LOCALAPPDATA%\larp-epoch3-frontier\cache-v06\` in bundled launchers | Root for derived data, including translated shaders and pipelines. The bundled launchers fall back to `<install>\cache-v06\`. The bare executable uses `%LOCALAPPDATA%\larp\cache` when unset. |
 | `LARP_DATA_DIR` | `<folder>` | unset (`%LOCALAPPDATA%\larp\data`) | Root for persistent local storage — what titles write and must keep (saves, settings), kept separate from the cache, which may be deleted at any time. An empty value is as unset; the launchers set it next to `larp.exe`. |
+| `LARP_SAVES_DIR` | `<folder>` (a whole path) | unset | A data folder of its own for the saves and achievements (`<folder>\<title id>\saves`), so they outlive the program's folder; everything else stays in `LARP_DATA_DIR`. Unset, they are there too. Ignored while `VIRAGE_FLIGHT` or `VIRAGE_SCOUT` is `1`: a test drive never reaches the player's saves. The launcher names `%APPDATA%\HuatwenisLauncher\data`; with a `portable.txt` beside it, its own `data` folder. |
 | `LARP_NO_MODS` | `0`, `1` | `0` | Skips loading `.dll`/`.asi` files from `mods\` when `1`. |
 | `LARP_HOST_NAME` | `<file name>` (e.g. `host.exe`) | unset | From the start of `run --execute` until the mods are loaded (a `winmm.dll` proxy beside `larp.exe`, MFG Unlocker, `mods\`; a library loaded early, such as NVIDIA's, can pull the proxy in on its own), the process' main module goes by this file name, in the same folder, for mods that only start in a host program they know (`GetModuleFileNameW(NULL)` in their `DllMain`). Put back right after, so larp's own path is unchanged. `winmm.dll` is delay-loaded, so a proxy beside `larp.exe` is loaded by full path at that point instead of at process start; the log and the run summary name the `winmm.dll` in use. |
 | `LARP_AGILITY` | `0` | unset (Agility SDK 1.620 from `bin\D3D12\`) | `0` runs on Windows' own D3D12 runtime instead of the bundled Agility SDK; buffer views then fall back to by-element. Without a `bin\D3D12\D3D12Core.dll`, or with one of another version, larp also asks Windows for that runtime or version. For bisecting `0x887A0005`. |

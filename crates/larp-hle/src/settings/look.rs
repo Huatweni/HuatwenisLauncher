@@ -141,7 +141,7 @@ pub(super) fn untested_tab_name(key: &str) -> &'static str {
 
 pub(super) const OTHER_TAB: &str = LAYOUT[0].0;
 
-fn untested_tab(key: &str) -> usize {
+pub(super) fn untested_tab(key: &str) -> usize {
     if key.contains("shadow") || key.starts_with("rt_") {
         1
     } else if key.starts_with("water") || key.starts_with("volumetrics") {
@@ -246,7 +246,23 @@ fn t(key: &str) -> &str {
     larp_core::i18n::text(key)
 }
 
-/// The new look's share of a press: `act`, the actions pressed or repeating.
+/// A start option's name and what it does, as both menus show them.
+pub(super) fn start_words(o: &super::extra::Start) -> (String, String) {
+    let word = |what: &str, own: Option<&'static str>| {
+        let key = format!("look.start.{}.{what}", o.key);
+        larp_core::i18n::lookup(&key).or(own).unwrap_or_else(|| t(&key)).to_owned()
+    };
+    let own = match o.key {
+        "depth_of_field" => Some(("Depth of field", "Toggles depth of field blur passes live (LARP_DOF).")),
+        "mixed_input" => Some((
+            "Mixed input",
+            "Uses controller and keyboard/mouse together; off lets an active controller take over (LARP_MIXED_INPUT).",
+        )),
+        _ => None,
+    };
+    (word("label", own.map(|w| w.0)), word("about", own.map(|w| w.1)))
+}
+
 /// How many values a row has and the index of the one it has, in the order
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
@@ -661,14 +677,7 @@ fn view(s: &State) -> View {
                     let fixed = super::extra::fixed(i);
                     let values: Vec<String> = o.values.iter().map(|v| super::extra::name(v.1).to_owned()).collect();
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
-                    let label_key = format!("look.start.{}.label", o.key);
-                    let label = larp_core::i18n::lookup(&label_key)
-                        .unwrap_or_else(|| match o.key {
-                            "depth_of_field" => "Depth of field",
-                            "mixed_input" => "Mixed input",
-                            _ => t(&label_key),
-                        })
-                        .to_owned();
+                    let label = start_words(o).0;
                     Line::Row {
                         label,
                         value: values[at].clone(),
@@ -817,22 +826,7 @@ fn view(s: &State) -> View {
             if super::extra::fixed(i) {
                 notes.push(larp_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
             }
-            let label_key = format!("look.start.{}.label", o.key);
-            let about_key = format!("look.start.{}.about", o.key);
-            let label = larp_core::i18n::lookup(&label_key)
-                .unwrap_or_else(|| match o.key {
-                    "depth_of_field" => "Depth of field",
-                    "mixed_input" => "Mixed input",
-                    _ => t(&label_key),
-                })
-                .to_owned();
-            let about = larp_core::i18n::lookup(&about_key)
-                .unwrap_or_else(|| match o.key {
-                    "depth_of_field" => "Toggles depth of field blur passes live (LARP_DOF).",
-                    "mixed_input" => "Uses controller and keyboard/mouse together; off lets an active controller take over (LARP_MIXED_INPUT).",
-                    _ => t(&about_key),
-                })
-                .to_owned();
+            let (label, about) = start_words(o);
             (
                 label,
                 about,

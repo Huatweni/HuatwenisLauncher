@@ -1,5 +1,5 @@
 use larp_ui::blur::ui_scale;
-use larp_ui::hits::{HitMap, MAX_HITS, Part};
+use larp_ui::hits::{Hit, HitMap, MAX_HITS, Part, SLIDER_GRAB_MARGIN_PX};
 use larp_ui::primitives::{FramePacket, MAX_OUTPUT_DIM, OutputSpec, PacketError, Stamp};
 use larp_ui::text::TextSystem;
 use larp_ui::theme::{SPRING_FOCUS, SPRING_SHEET, SPRING_SNAP, SPRING_TOAST};
@@ -15,12 +15,14 @@ use crate::achievements::{
 use crate::anim::Anim;
 use crate::bundle;
 use crate::conflict::{Conflict, ConflictSet};
+use crate::extra::{ExtraRow, Extras};
 use crate::host::{DisplayInfo, GamePauseState, HostError, OverlayHost, ToastKind};
+use crate::line::Line;
 use crate::input::{Action, Device, Dir, InputController, InputEvent, InputKind, Replays, RouteCtx, Routed};
-use crate::paint::{self, ROW_H, View};
+use crate::paint::{self, View};
 use crate::prewarm::{Prewarm, PrewarmReport};
 use crate::restart::{PendingSet, RestartTracker};
-use crate::settings::{Control, Rows, SETTING_COUNT, SettingId, Settings, Tab, When, row_disabled_reason, value};
+use crate::settings::{Control, HEAD_H, ROW_H, RowRef, Rows, SETTING_COUNT, SettingId, Settings, Tab, When, row_disabled_reason, value};
 use crate::telemetry::{FrameSample, PerfStatus, Telemetry};
 
 pub const HINT_SECONDS: f64 = 4.0;
@@ -38,8 +40,9 @@ pub mod node {
     pub const SHEET: u32 = 2;
     pub const MODE_SIMPLE: u32 = 3;
     pub const MODE_ADVANCED: u32 = 4;
+    pub const CLOSE: u32 = 5;
+    pub const SCROLLBAR: u32 = 6;
     pub const TAB_BASE: u32 = 10;
-    pub const ROW_BASE: u32 = 20;
     pub const FIX: u32 = 100;
     pub const LATER: u32 = 101;
     pub const UNDO: u32 = 102;
@@ -56,11 +59,45 @@ pub mod node {
     pub const ACH_CTRL_SECRETS: u32 = 128;
     pub const ACH_CTRL_TEST_TOAST: u32 = 129;
     pub const ACH_ROW_BASE: u32 = 200;
+    /// The catalog's rows, then the host's ([`super::row_code`]).
+    pub const ROW_BASE: u32 = 1000;
+    /// "Back to default" of a row, by its code.
+    pub const RESET_BASE: u32 = 2000;
+    /// A choice of a row: its code times [`CHIPS`] and the option's number.
+    pub const CHIP_BASE: u32 = 1 << 16;
+    pub const CHIPS: u32 = 64;
+}
+
+const ROW_CODES: u32 = crate::settings::MAX_ROWS as u32;
+
+/// A row's number among all rows of all tabs.
+pub(crate) fn row_code(row: RowRef) -> u32 {
+    match row {
+        RowRef::Setting(id) => id.index() as u32,
+        RowRef::Extra(i) => SETTING_COUNT as u32 + u32::from(i),
+    }
+}
+
+fn row_of(code: u32) -> Option<RowRef> {
+    match code.checked_sub(SETTING_COUNT as u32) {
+        None => SettingId::ALL.get(code as usize).copied().map(RowRef::Setting),
+        Some(i) => u8::try_from(i).ok().map(RowRef::Extra),
+    }
+}
+
+/// What the pressed mouse button holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Drag {
+    /// A slider's knob: its track on the screen, the value it had and the one it shows.
+    Slider { row: RowRef, x: f32, w: f32, from: u16, value: u16 },
+    /// The list's scrollbar: its track, the thumb's height and where the thumb is held.
+    Scroll { y: f32, h: f32, thumb: f32, grab: f32 },
 }
 
 const ACH_CTRL_COUNT: usize = 6;
 
-const _: () = assert!(node::ROW_BASE + SETTING_COUNT as u32 <= node::FIX);
+const _: () = assert!(node::ACH_ROW_BASE + (MAX_ACHIEVEMENTS as u32) <= node::ROW_BASE);
+const _: () = assert!(node::ROW_BASE + ROW_CODES <= node::RESET_BASE && node::RESET_BASE + ROW_CODES <= node::CHIP_BASE);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SheetState {
@@ -327,6 +364,13 @@ pub struct OverlayShell {
     tab_pos: Anim,
     focus: usize,
     focus_y: Anim,
+    extras: Extras,
+    rows: Rows,
+    /// How far the list is scrolled, and how much of it shows.
+    scroll: Anim,
+    view_h: f32,
+    drag: Option<Drag>,
+    pointer: Option<(f32, f32)>,
     hint: Toast,
     notice: Toast,
     hint_shown: bool,
@@ -388,6 +432,12 @@ impl OverlayShell {
             tab_pos: Anim::unit(0.0, SPRING_FOCUS, t),
             focus: 0,
             focus_y: Anim::px(0.0, SPRING_FOCUS, t),
+            extras: Extras::default(),
+            rows: Rows::for_tab(Tab::Quick, false),
+            scroll: Anim::px(0.0, SPRING_FOCUS, t),
+            view_h: paint::list_view_h(1080.0),
+            drag: None,
+            pointer: None,
             hint: Toast::new(t),
             notice: Toast::new(t),
             hint_shown: false,
@@ -522,6 +572,9 @@ impl OverlayShell {
     }
 
     pub fn device(&self) -> Device {
+        if crate::keys::by_touch() {
+            return self.input.device();
+        }
         match self.live(SettingId::Prompts) {
             value::PROMPTS_XBOX => Device::Xbox,
             value::PROMPTS_PLAYSTATION => Device::PlayStation,
@@ -535,11 +588,26 @@ impl OverlayShell {
     }
 
     pub fn rows(&self) -> Rows {
-        Rows::for_tab(self.tab, self.view_mode == ViewMode::Advanced)
+        self.rows
+    }
+
+    pub fn extras(&self) -> &Extras {
+        &self.extras
+    }
+
+    fn refresh_rows(&mut self) {
+        self.rows = Rows::build(self.tab, self.view_mode == ViewMode::Advanced, &self.extras);
+    }
+
+    pub fn focused_row(&self) -> Option<RowRef> {
+        self.rows.refs().get(self.focus).copied()
     }
 
     pub fn focused(&self) -> Option<SettingId> {
-        self.rows().as_slice().get(self.focus).copied()
+        match self.focused_row() {
+            Some(RowRef::Setting(id)) => Some(id),
+            _ => None,
+        }
     }
 
     pub fn conflicts(&self) -> ConflictSet {
@@ -664,6 +732,9 @@ impl OverlayShell {
             self.notify(ToastKind::Screenshot(notice), bundle::TOAST_S, t, host);
         }
         self.poll_achievements(t, host);
+        if !self.sheet_open {
+            self.end_drag(t, host);
+        }
         self.hint.tick(t);
         self.notice.tick(t);
         if !self.notice.shown(t) {
@@ -753,6 +824,8 @@ impl OverlayShell {
                 self.tab_pos.set(fallback.index() as f32, t, true);
             }
         }
+        self.extras = host.extras();
+        self.refresh_rows();
         let Some(held) = host.snapshot() else {
             return;
         };
@@ -805,7 +878,11 @@ impl OverlayShell {
         self.exit_confirm &= i == self.exit_game_slot();
         self.focus = i;
         let instant = instant || self.reduce_motion();
-        self.focus_y.set(i as f32 * ROW_H, t, instant);
+        let y = if self.tab == Tab::Achievements { i as f32 * ROW_H } else { self.rows.top(i) };
+        self.focus_y.set(y, t, instant);
+        if self.tab != Tab::Achievements {
+            self.show_row(i.min(self.rows.len()), t, instant);
+        }
         if self.tab == Tab::Achievements && i >= 1 && i <= self.ach_filtered_count() {
             self.ach_scroll_manual = false;
             let row_idx = i - 1;
@@ -818,6 +895,24 @@ impl OverlayShell {
                 self.ach_scroll_px = row_bottom - est_view_h;
             }
         }
+    }
+
+    fn scroll_max(&self) -> f32 {
+        (self.rows.height() - self.view_h).max(0.0)
+    }
+
+    fn scroll_to(&mut self, y: f32, t: f64, instant: bool) {
+        let y = y.clamp(0.0, self.scroll_max());
+        self.scroll.set(y, t, instant || self.reduce_motion());
+    }
+
+    /// Scrolls just far enough that row `i` shows whole, with the heading above it.
+    fn show_row(&mut self, i: usize, t: f64, instant: bool) {
+        let at = self.scroll.target() as f32;
+        let bottom = self.rows.top(i) + if i < self.rows.len() { ROW_H } else { 0.0 };
+        let top = self.rows.top(i) - if self.rows.head(i).is_some() { HEAD_H } else { 0.0 };
+        let to = if top < at { top } else if bottom > at + self.view_h { bottom - self.view_h } else { at };
+        self.scroll_to(to, t, instant);
     }
 
     fn clamp_focus(&mut self, t: f64, instant: bool) {
@@ -857,6 +952,8 @@ impl OverlayShell {
             .set(tab.index() as f32, t, self.reduce_motion());
         self.ach_scroll_px = 0.0;
         self.ach_scroll_manual = false;
+        self.refresh_rows();
+        self.scroll.set(0.0, t, true);
         self.set_focus(0, t, true);
     }
 
@@ -864,14 +961,15 @@ impl OverlayShell {
         if mode == self.view_mode {
             return;
         }
-        let keep = self.focused();
+        let keep = self.focused_row();
         self.view_mode = mode;
+        self.refresh_rows();
         self.input.reset_held();
         self.relayout();
         let target = if mode == ViewMode::Advanced { 1.0 } else { 0.0 };
         self.mode.set(target, t, self.reduce_motion());
         let i = keep
-            .and_then(|id| self.rows().as_slice().iter().position(|&r| r == id))
+            .and_then(|row| self.rows.position(row))
             .unwrap_or(0);
         self.set_focus(i, t, true);
     }
@@ -1059,12 +1157,8 @@ impl OverlayShell {
             self.ach_scroll_manual = true;
             return;
         }
-        let n = self.rows().len();
-        if n == 0 {
-            return;
-        }
-        let at = self.focus.min(n - 1) as i32 - i32::from(notches);
-        self.set_focus(at.clamp(0, n as i32 - 1) as usize, t, false);
+        let to = self.scroll.target() as f32 - f32::from(notches) * 2.0 * ROW_H;
+        self.scroll_to(to, t, false);
     }
 
     fn set_ach_filter(&mut self, filter: AchievementFilter, t: f64) {
@@ -1134,6 +1228,162 @@ impl OverlayShell {
         self.edit(id, v, t, host);
     }
 
+    fn step_row(&mut self, row: RowRef, delta: i32, wrap: bool, t: f64, host: &mut dyn OverlayHost) {
+        match row {
+            RowRef::Setting(id) => self.step(id, delta, wrap, t, host),
+            RowRef::Extra(i) => {
+                if let Some(row) = self.extras.get(i) {
+                    let to = row.stepped(delta, wrap || row.control == Control::Toggle);
+                    self.set_row(RowRef::Extra(i), to, t, host);
+                }
+            }
+        }
+    }
+
+    fn slides(&self, row: RowRef) -> bool {
+        let control = match row {
+            RowRef::Setting(id) => id.spec().control,
+            RowRef::Extra(i) => self.extras.get(i).map_or(Control::Choice, |r| r.control),
+        };
+        control == Control::Slider
+    }
+
+    fn open_to_edits(&self, row: RowRef) -> bool {
+        match row {
+            RowRef::Setting(id) => !self.is_locked(id) && row_disabled_reason(&self.settings, id).is_none(),
+            RowRef::Extra(i) => self.extras.get(i).is_some_and(|r| r.locked.is_none()),
+        }
+    }
+
+    /// Gives a row its option `to`, applied and kept.
+    fn set_row(&mut self, row: RowRef, to: u16, t: f64, host: &mut dyn OverlayHost) {
+        if !self.open_to_edits(row) {
+            return;
+        }
+        match row {
+            RowRef::Setting(id) => self.edit(id, to.min(u16::from(u8::MAX)) as u8, t, host),
+            RowRef::Extra(i) => {
+                let Some(ExtraRow { key, label, value, .. }) = self.extras.get(i) else {
+                    return;
+                };
+                if *value == to {
+                    return;
+                }
+                let name = Line::format(format_args!("{label}"));
+                self.undo = None;
+                match host.set_extra(key, to, true) {
+                    Ok(when) => {
+                        self.sync_host(t, host);
+                        self.clamp_focus(t, false);
+                        self.notify(ToastKind::ExtraSaved(name, when), 2.5, t, host);
+                    }
+                    Err(_) => self.notify(ToastKind::ExtraFailed(name), FAILED_SECONDS, t, host),
+                }
+            }
+        }
+    }
+
+    fn reset_row(&mut self, row: RowRef, t: f64, host: &mut dyn OverlayHost) {
+        let to = match row {
+            RowRef::Setting(id) => u16::from(id.spec().default),
+            RowRef::Extra(i) => match self.extras.get(i) {
+                Some(row) => row.default,
+                None => return,
+            },
+        };
+        self.set_row(row, to, t, host);
+    }
+
+    fn grab(&mut self, hit: Hit, row: Option<RowRef>, x: f32, y: f32, displayed: Stamp, t: f64, host: &mut dyn OverlayHost) {
+        let Some(track) = self
+            .hits
+            .iter()
+            .filter(|m| m.stamp() == displayed)
+            .flat_map(|m| m.iter())
+            .find(|h| h.node == hit.node && h.part == Part::SliderTrack)
+            .map(|h| h.rect)
+        else {
+            return;
+        };
+        match row {
+            Some(row) => {
+                if !self.open_to_edits(row) {
+                    return;
+                }
+                let from = match row {
+                    RowRef::Setting(id) => u16::from(self.settings.get(id)),
+                    RowRef::Extra(i) => self.extras.get(i).map_or(0, |r| r.value),
+                };
+                let m = SLIDER_GRAB_MARGIN_PX * self.last_spec.map_or(1.0, |s| ui_scale(s.width, s.height));
+                self.drag = Some(Drag::Slider { row, x: track.x + m, w: (track.w - 2.0 * m).max(1.0), from, value: from });
+            }
+            None => {
+                let shown = (self.view_h / self.rows.height().max(1.0)).min(1.0);
+                let thumb = paint::thumb_h(track.h, shown);
+                let max = self.scroll_max().max(1.0);
+                let top = track.y + (track.h - thumb) * (self.scroll.target() as f32 / max);
+                let grab = if (top..top + thumb).contains(&y) { y - top } else { thumb * 0.5 };
+                self.drag = Some(Drag::Scroll { y: track.y, h: track.h, thumb, grab });
+            }
+        }
+        self.drag_to(x, y, t, host);
+    }
+
+    fn drag_to(&mut self, px: f32, py: f32, t: f64, host: &mut dyn OverlayHost) {
+        match self.drag {
+            None => {}
+            Some(Drag::Scroll { y, h, thumb, grab }) => {
+                let at = ((py - grab - y) / (h - thumb).max(1.0)).clamp(0.0, 1.0);
+                self.scroll_to(at * self.scroll_max(), t, true);
+            }
+            Some(Drag::Slider { row, x, w, from, value }) => {
+                let last = match row {
+                    RowRef::Setting(id) => id.spec().options.len() as u16 - 1,
+                    RowRef::Extra(i) => self.extras.get(i).map_or(0, ExtraRow::last),
+                };
+                let to = (((px - x) / w).clamp(0.0, 1.0) * f32::from(last)).round() as u16;
+                if to == value {
+                    return;
+                }
+                self.drag = Some(Drag::Slider { row, x, w, from, value: to });
+                // What applies at once is seen at once; it is kept when the button is let go.
+                match row {
+                    RowRef::Setting(id) => {
+                        if self.effective(id) == When::Now
+                            && host.apply_live_setting(id, to as u8, When::Now).is_err()
+                        {
+                            self.drag = None;
+                            self.settings.set(id, from as u8);
+                            self.notify(ToastKind::ApplyFailed(id), FAILED_SECONDS, t, host);
+                            return;
+                        }
+                        self.settings.set(id, to as u8);
+                    }
+                    RowRef::Extra(i) => {
+                        if let Some((key, When::Now)) = self.extras.get(i).map(|r| (r.key, r.when)) {
+                            let _ = host.set_extra(key, to, false);
+                        }
+                        self.extras.show(i, to);
+                    }
+                }
+            }
+        }
+    }
+
+    fn end_drag(&mut self, t: f64, host: &mut dyn OverlayHost) {
+        if let Some(Drag::Slider { row, from, value, .. }) = self.drag.take()
+            && value != from
+        {
+            match row {
+                RowRef::Setting(id) => {
+                    self.settings.set(id, from as u8);
+                }
+                RowRef::Extra(i) => self.extras.show(i, from),
+            }
+            self.set_row(row, value, t, host);
+        }
+    }
+
     fn auto_fix(&mut self, t: f64, host: &mut dyn OverlayHost) {
         let mut record = UndoRecord::default();
         for _ in 0..UNDO_MAX {
@@ -1197,6 +1447,9 @@ impl OverlayShell {
     }
 
     fn apply(&mut self, action: Action, t: f64, host: &mut dyn OverlayHost) {
+        if !matches!(action, Action::Hover { .. } | Action::Scroll(_) | Action::Device(_)) {
+            self.end_drag(t, host);
+        }
         match action {
             Action::ToggleSheet => {
                 if self.sheet_open {
@@ -1213,11 +1466,21 @@ impl OverlayShell {
             Action::FullMenu => self.full_menu(t, host),
             _ if !self.sheet_open => {}
             Action::Hover { x, y } => {
-                self.focus_visible = false;
-                self.hover_at(x, y);
+                self.pointer = Some((x, y));
+                if self.drag.is_some() {
+                    self.drag_to(x, y, t, host);
+                } else {
+                    self.focus_visible = false;
+                    self.hover_at(x, y);
+                }
             }
-            Action::Click { .. } => self.focus_visible = false,
+            Action::Click { x, y, .. } => {
+                self.pointer = Some((x, y));
+                self.focus_visible = false;
+            }
+            Action::Scroll(_) | Action::Release => {}
             _ => {
+                self.pointer = None;
                 self.hover = None;
                 self.focus_visible = true;
             }
@@ -1227,6 +1490,7 @@ impl OverlayShell {
             | Action::CycleHud
             | Action::Device(_)
             | Action::Hover { .. }
+            | Action::Release
             | Action::FullMenu => {}
             _ if !self.sheet_open => {}
             Action::Nav(dir) => self.nav(dir, t, host),
@@ -1248,8 +1512,8 @@ impl OverlayShell {
                         self.full_menu(t, host);
                     }
                 } else {
-                    match self.focused() {
-                        Some(id) => self.step(id, 1, true, t, host),
+                    match self.focused_row() {
+                        Some(row) => self.step_row(row, 1, true, t, host),
                         None if self.exit_game_focused() => self.exit_game(t, host),
                         None if self.bundle_focused() => {
                             self.request_bug_bundle(t, host);
@@ -1303,8 +1567,9 @@ impl OverlayShell {
                             self.ach_step_control(idx, delta, idx != 2, t, host);
                         }
                     }
-                } else if let Some(id) = self.focused() {
-                    self.step(id, delta, id.spec().control != Control::Slider, t, host);
+                } else if let Some(row) = self.focused_row() {
+                    let wrap = !self.slides(row);
+                    self.step_row(row, delta, wrap, t, host);
                 }
             }
             _ => {}
@@ -1321,17 +1586,19 @@ impl OverlayShell {
     }
 
     fn hover_at(&mut self, x: f32, y: f32) {
-        let row_end = node::ROW_BASE + SETTING_COUNT as u32;
         self.hover = self
             .presented
             .and_then(|p| self.hit(x, y, p.stamp))
-            .filter(|hit| (node::ROW_BASE..row_end).contains(&hit.node))
-            .map(|hit| SettingId::ALL[(hit.node - node::ROW_BASE) as usize])
-            .and_then(|id| self.rows().as_slice().iter().position(|&r| r == id));
+            .and_then(|hit| hit.node.checked_sub(node::ROW_BASE).filter(|&c| c < ROW_CODES))
+            .and_then(row_of)
+            .and_then(|row| self.rows.position(row));
     }
 
     pub fn hovered(&self) -> Option<SettingId> {
-        self.hover.and_then(|i| self.rows().as_slice().get(i).copied())
+        match self.hover.and_then(|i| self.rows.refs().get(i).copied()) {
+            Some(RowRef::Setting(id)) => Some(id),
+            _ => None,
+        }
     }
 
     pub fn focus_ring_visible(&self) -> bool {
@@ -1352,10 +1619,10 @@ impl OverlayShell {
         let Some(hit) = self.hit(x, y, displayed) else {
             return;
         };
-        let row_end = node::ROW_BASE + SETTING_COUNT as u32;
         let tab_end = node::TAB_BASE + Tab::ALL.len() as u32;
         match hit.node {
-            node::SCRIM => self.close_sheet(t),
+            node::SCRIM | node::CLOSE => self.close_sheet(t),
+            node::SCROLLBAR => self.grab(hit, None, x, y, displayed, t, host),
             node::MODE_SIMPLE => self.set_view_mode(ViewMode::Simple, t),
             node::MODE_ADVANCED => self.set_view_mode(ViewMode::Advanced, t),
             node::FIX if !self.conflicts().is_empty() => self.auto_fix(t, host),
@@ -1418,17 +1685,34 @@ impl OverlayShell {
                 let tab = Tab::ALL[(n - node::TAB_BASE) as usize];
                 self.set_tab(tab, t);
             }
-            n if (node::ROW_BASE..row_end).contains(&n) => {
-                let id = SettingId::ALL[(n - node::ROW_BASE) as usize];
-                let Some(i) = self.rows().as_slice().iter().position(|&r| r == id) else {
+            n if (node::ROW_BASE..node::ROW_BASE + ROW_CODES).contains(&n) => {
+                let Some(row) = row_of(n - node::ROW_BASE) else {
+                    return;
+                };
+                let Some(i) = self.rows.position(row) else {
                     return;
                 };
                 self.set_focus(i, t, false);
                 match hit.part {
-                    Part::StepLeft => self.step(id, -1, false, t, host),
-                    Part::StepRight => self.step(id, 1, false, t, host),
-                    Part::Toggle => self.step(id, 1, true, t, host),
+                    Part::StepLeft => self.step_row(row, -1, false, t, host),
+                    Part::StepRight => self.step_row(row, 1, false, t, host),
+                    Part::Toggle => self.step_row(row, 1, true, t, host),
+                    Part::SliderTrack | Part::SliderKnob => self.grab(hit, Some(row), x, y, displayed, t, host),
                     _ => {}
+                }
+            }
+            n if (node::RESET_BASE..node::RESET_BASE + ROW_CODES).contains(&n) => {
+                if let Some(row) = row_of(n - node::RESET_BASE).filter(|&row| self.rows.position(row).is_some()) {
+                    self.reset_row(row, t, host);
+                }
+            }
+            n if (node::CHIP_BASE..node::CHIP_BASE + ROW_CODES * node::CHIPS).contains(&n) => {
+                let n = n - node::CHIP_BASE;
+                if let Some(row) = row_of(n / node::CHIPS)
+                    && let Some(i) = self.rows.position(row)
+                {
+                    self.set_focus(i, t, false);
+                    self.set_row(row, (n % node::CHIPS) as u16, t, host);
                 }
             }
             _ => {}
@@ -1521,7 +1805,9 @@ impl OverlayShell {
             tab_pos: self.tab_pos.value(t),
             mode: self.view_mode,
             mode_pos: self.mode.value(t),
-            rows: self.rows(),
+            rows: self.rows,
+            scroll: self.scroll.value(t),
+            held: self.drag.is_some(),
             hover: self.hover,
             focus_visible: self.focus_visible,
             fps_delta: self.fps_delta(),
@@ -1567,12 +1853,13 @@ impl OverlayShell {
             self.relayout();
         }
         packet.reset(spec, revision);
+        self.fit(spec);
         let mut error = None;
         if !self.is_idle() {
             text.set_scale(ui_scale(spec.width, spec.height));
             let view = self.view();
             let mut p = Painter::new(packet, text);
-            paint::overlay_with_achievements(&mut p, &view, Some(&self.achievements));
+            paint::overlay_with(&mut p, &view, Some(&self.achievements), &self.extras);
             error = p
                 .error()
                 .or((p.depth() != 0).then_some(PacketError::ClipDepth));
@@ -1598,6 +1885,21 @@ impl OverlayShell {
         self.latest_hits = slot;
         self.next_hits = (slot + 1) % HIT_HISTORY;
         Ok(packet.slot_mask())
+    }
+
+    /// Follows the window's height, and the row under a pointer that stands still while the list moves.
+    fn fit(&mut self, spec: OutputSpec) {
+        let view_h = paint::list_view_h(spec.height as f32 / ui_scale(spec.width, spec.height));
+        if (view_h - self.view_h).abs() > 0.5 {
+            self.view_h = view_h;
+            self.show_row(self.focus.min(self.rows.len()), self.now, true);
+        }
+        if self.sheet_open
+            && self.drag.is_none()
+            && let Some((x, y)) = self.pointer
+        {
+            self.hover_at(x, y);
+        }
     }
 
     fn free_hit_slot(&self) -> usize {
@@ -2080,7 +2382,7 @@ mod tests {
     fn the_restart_banner_tracks_running_values_and_respects_later() {
         let mut r = Rig::quiet();
         r.key(Key::F10);
-        r.shell.set_tab(Tab::Display, r.t);
+        r.shell.set_tab(Tab::Visuals, r.t);
         r.focus(SettingId::RtQuality);
         r.key(Key::Right);
         assert_eq!(r.shell.pending_restart().count(), 1);
@@ -2246,7 +2548,7 @@ mod tests {
             SLOT_MIDDLE | SLOT_CORNER
         );
         let shown = r.packet.stamp();
-        let id = SettingId::Sharpening;
+        let id = SettingId::Refresh;
         let at = r.hit_center(node::ROW_BASE + id.index() as u32, Some(Part::StepRight));
         let before = *r.shell.settings();
         let focus = r.shell.focused();
@@ -2289,7 +2591,7 @@ mod tests {
                 if !id.spec().quick {
                     r.shell.set_tab(id.spec().home, r.t);
                 }
-                r.focus(SettingId::Sharpening);
+                r.shell.set_focus(if r.shell.focus == 1 { 2 } else { 1 }, r.t, true);
                 r.build();
                 let stamp = r.packet.stamp();
                 let label = r.row_hit(id, Part::Label);
@@ -2300,7 +2602,7 @@ mod tests {
                 assert_eq!(r.shell.focused(), Some(id), "{spec:?} {id:?} label");
                 assert_eq!(r.shell.settings(), &before);
                 assert_eq!(r.host.calls(), calls);
-                r.focus(SettingId::Sharpening);
+                r.shell.set_focus(if r.shell.focus == 1 { 2 } else { 1 }, r.t, true);
                 r.build();
                 let stamp = r.packet.stamp();
                 r.click(((lx + rx) * 0.5, cy), stamp);
@@ -2349,7 +2651,7 @@ mod tests {
     fn clicks_resolve_only_against_the_frame_that_was_presented() {
         let mut r = Rig::quiet();
         let shown = r.open_settled();
-        let id = SettingId::Sharpening;
+        let id = SettingId::Refresh;
         let at = r.hit_center(node::ROW_BASE + id.index() as u32, Some(Part::StepRight));
         let start = r.shell.settings().get(id);
         r.advance(0.016);
@@ -2374,10 +2676,10 @@ mod tests {
     }
 
     #[test]
-    fn an_old_sharpening_click_after_switching_to_controls_changes_nothing() {
+    fn an_old_row_click_after_switching_to_controls_changes_nothing() {
         let mut r = Rig::quiet();
         let quick = r.open_settled();
-        let id = SettingId::Sharpening;
+        let id = SettingId::Refresh;
         let at = r.hit_center(node::ROW_BASE + id.index() as u32, Some(Part::StepRight));
         let before = *r.shell.settings();
         r.shell.set_tab(Tab::Controls, r.t);
@@ -2396,10 +2698,11 @@ mod tests {
     fn a_row_hidden_by_the_active_tab_is_never_stepped_from_a_current_map() {
         let mut r = Rig::quiet();
         let quick = r.open_settled();
-        let id = SettingId::Sharpening;
+        let id = SettingId::Refresh;
         let at = r.hit_center(node::ROW_BASE + id.index() as u32, Some(Part::StepRight));
         let before = *r.shell.settings();
         r.shell.tab = Tab::Controls;
+        r.shell.refresh_rows();
         let calls = r.host.calls();
         r.click(at, quick);
         assert_eq!(r.shell.settings(), &before);
@@ -2426,7 +2729,7 @@ mod tests {
     fn a_click_from_before_a_resize_changes_nothing() {
         let mut r = Rig::quiet();
         let small = r.open_settled();
-        let id = SettingId::Sharpening;
+        let id = SettingId::Refresh;
         let at = r.hit_center(node::ROW_BASE + id.index() as u32, Some(Part::StepRight));
         let before = *r.shell.settings();
         r.spec = OutputSpec::new(2560, 1440, 2);
@@ -2440,7 +2743,7 @@ mod tests {
     fn a_click_on_a_closed_sheet_reaches_the_game_and_changes_nothing() {
         let mut r = Rig::quiet();
         let open = r.open_settled();
-        let id = SettingId::Sharpening;
+        let id = SettingId::Refresh;
         let at = r.hit_center(node::ROW_BASE + id.index() as u32, Some(Part::StepRight));
         let before = *r.shell.settings();
         r.key(Key::Escape);
@@ -2518,7 +2821,7 @@ mod tests {
             .set_pause_state(GamePauseState::NativePauseMenu, r.t);
         r.key(Key::F10);
         assert_eq!(r.shell.sheet_state(), SheetState::Open);
-        r.focus(SettingId::Sharpening);
+        r.focus(SettingId::HdrPeak);
         r.press(Key::Right, true);
         r.shell.set_pause_state(GamePauseState::Playing, r.t);
         assert_eq!(r.shell.sheet_state(), SheetState::Open);
@@ -2606,7 +2909,7 @@ mod tests {
         r.key(Key::Down);
         assert!(r.shell.focus_ring_visible());
         assert_eq!(r.shell.hovered(), None);
-        assert_eq!(r.shell.view().explained(), r.shell.focused());
+        assert_eq!(r.shell.view().explained(), r.shell.focused_row());
         r.send(InputKind::PointerMove { x, y });
         assert_eq!(r.shell.hovered(), Some(SettingId::Upscaler));
         r.pad(PadButton::DpadDown);
@@ -2656,7 +2959,7 @@ mod tests {
         let mut r = Rig::new(boot);
         r.key(Key::F10);
         r.shell.set_tab(Tab::Display, r.t);
-        r.focus(SettingId::Sharpening);
+        r.focus(SettingId::HdrPeak);
         r.key(Key::Right);
         assert!(r.host.applied.iter().all(|w| w.0 != SettingId::Refresh));
         assert!(r.host.persisted.iter().all(|w| w.0 != SettingId::Refresh));
@@ -2705,14 +3008,14 @@ mod tests {
     fn choosing_the_classic_menu_style_saves_it_and_hands_off_at_once() {
         let mut r = Rig::quiet();
         r.key(Key::F10);
-        r.shell.set_tab(Tab::Controls, r.t);
+        r.shell.set_tab(Tab::Interface, r.t);
         r.focus(SettingId::MenuStyle);
         r.key(Key::Right);
         assert_eq!(r.host.persisted, vec![(SettingId::MenuStyle, value::STYLE_CLASSIC)]);
         assert_eq!(r.host.full_menus, 1);
         assert_eq!(r.shell.sheet_state(), SheetState::Closed);
         r.key(Key::F10);
-        r.shell.set_tab(Tab::Controls, r.t);
+        r.shell.set_tab(Tab::Interface, r.t);
         r.focus(SettingId::MenuStyle);
         r.key(Key::Left);
         assert_eq!(r.host.persisted.last(), Some(&(SettingId::MenuStyle, value::STYLE_QUICK)));
@@ -2738,11 +3041,11 @@ mod tests {
     fn coming_back_from_the_full_menu_reads_the_host_again_and_keeps_restarts_pending() {
         let mut r = Rig::quiet();
         r.key(Key::F10);
-        r.shell.set_tab(Tab::Display, r.t);
+        r.shell.set_tab(Tab::Visuals, r.t);
         r.focus(SettingId::RtQuality);
         r.key(Key::Right);
         assert!(r.shell.pending_restart().contains(SettingId::RtQuality));
-        r.shell.set_tab(Tab::Controls, r.t);
+        r.shell.set_tab(Tab::Interface, r.t);
         r.focus(SettingId::MenuStyle);
         r.key(Key::Right);
         assert_eq!(r.host.full_menus, 1);
@@ -2764,7 +3067,7 @@ mod tests {
         assert!(pending.contains(SettingId::RtQuality), "a restart chosen before the visit stays pending");
         assert!(!pending.contains(SettingId::Refresh) && !pending.contains(SettingId::UpscaleQuality));
 
-        r.shell.set_tab(Tab::Controls, r.t);
+        r.shell.set_tab(Tab::Interface, r.t);
         r.focus(SettingId::MenuStyle);
         r.key(Key::Right);
         assert_eq!(r.host.persisted.last(), Some(&(SettingId::MenuStyle, value::STYLE_CLASSIC)));
@@ -2827,7 +3130,7 @@ mod tests {
         let mut r = Rig::quiet();
         let stamp = r.open_settled();
         assert!(r.shell.focus_ring_visible(), "opened from the keyboard");
-        let at = r.hit_center(node::ROW_BASE + SettingId::Sharpening.index() as u32, Some(Part::StepRight));
+        let at = r.hit_center(node::ROW_BASE + SettingId::Refresh.index() as u32, Some(Part::StepRight));
         r.click(at, stamp);
         assert!(!r.shell.focus_ring_visible(), "a mouse click hides the ring");
         r.key(Key::Down);
@@ -2869,7 +3172,7 @@ mod tests {
         let mut r = Rig::quiet();
         frames(&mut r, 1000.0 / 60.0);
         r.open_settled();
-        r.shell.set_tab(Tab::Display, r.t);
+        r.shell.set_tab(Tab::Visuals, r.t);
         r.focus(SettingId::RtQuality);
         r.key(Key::Right);
         assert_eq!(r.shell.effective(SettingId::RtQuality), When::Start);
@@ -2882,12 +3185,12 @@ mod tests {
     fn the_open_settings_leave_most_of_the_game_undimmed() {
         let mut r = Rig::quiet();
         r.open_settled();
-        let left = SPEC.width as f32 * 0.68;
+        let win = paint::window(SPEC.width as f32, SPEC.height as f32);
         for q in r.packet.quads() {
-            assert!(q.rect[0] >= left, "a quad reaches into the game at {:?}", q.rect);
+            assert!(q.rect[0] >= win.x - 2.0 && q.rect[2] <= win.right() + 2.0, "a quad reaches into the game at {:?}", q.rect);
         }
         for g in r.packet.glass() {
-            assert!(g.rect[0] as f32 >= left, "glass reaches into the game at {:?}", g.rect);
+            assert!(g.rect[0] as f32 >= win.x - 2.0, "glass reaches into the game at {:?}", g.rect);
         }
     }
 
@@ -3120,18 +3423,26 @@ mod tests {
     }
 
     #[test]
-    fn the_wheel_moves_focus_through_the_rows_and_stops_at_either_end() {
+    fn the_wheel_scrolls_the_list_and_leaves_the_chosen_row() {
         let mut r = Rig::quiet();
         r.open_settled();
-        let rows = r.shell.rows().as_slice().to_vec();
-        r.send(InputKind::Wheel { notches: -3 });
-        assert_eq!(r.shell.focused(), Some(rows[3]));
+        r.shell.set_tab(Tab::Controls, r.t);
+        r.build();
+        let max = r.shell.scroll_max();
+        assert!(max > 0.0, "the controls overflow the window");
+        let chosen = r.shell.focused_row();
+        r.send(InputKind::Wheel { notches: -1 });
+        assert_eq!(r.shell.scroll.target(), 2.0 * ROW_H);
         r.send(InputKind::Wheel { notches: -100 });
-        assert_eq!(r.shell.focused(), rows.last().copied());
-        r.send(InputKind::Wheel { notches: 2 });
-        assert_eq!(r.shell.focused(), Some(rows[rows.len() - 3]));
+        assert!((r.shell.scroll.target() - max).abs() < 0.01);
+        assert_eq!(r.shell.focused_row(), chosen);
+        r.advance(1.0);
+        r.build();
+        r.key(Key::Down);
+        r.advance(1.0);
+        assert!(r.shell.scroll.target() < max, "a key brings the chosen row back into view");
         r.send(InputKind::Wheel { notches: 100 });
-        assert_eq!(r.shell.focused(), Some(rows[0]));
+        assert_eq!(r.shell.scroll.target(), 0.0);
     }
 
     #[test]
@@ -3145,7 +3456,7 @@ mod tests {
                 r.focus(focus);
                 r.advance(1.0);
                 r.build();
-                assert_eq!(r.shell.view().explained(), Some(focus), "{spec:?}");
+                assert_eq!(r.shell.view().explained(), Some(RowRef::Setting(focus)), "{spec:?}");
                 for &id in &rows {
                     assert!(row_label(&r, id).is_some_and(|h| shows_whole(&h)), "{spec:?} focus {focus:?}: {id:?} is cut off");
                 }
@@ -3160,7 +3471,8 @@ mod tests {
             .with(SettingId::Upscaler, 1);
         let mut r = Rig::new(boot);
         r.open_settled();
-        assert!(!r.shell.conflicts().is_empty());
+        r.shell.set_tab(Tab::Controls, r.t);
+        r.build();
         let rows = r.shell.rows().as_slice().to_vec();
         let (first, last) = (rows[0], rows[rows.len() - 1]);
         r.focus(last);
@@ -3169,7 +3481,7 @@ mod tests {
         assert!(row_label(&r, last).is_some_and(|h| shows_whole(&h)));
         assert!(
             row_label(&r, first).is_none_or(|h| !shows_whole(&h)),
-            "ten rows, the blurb and the conflict card overflow at 1080p"
+            "the controls overflow at 1080p"
         );
         let (cut, h) = rows
             .iter()
@@ -3398,5 +3710,152 @@ mod tests {
             r.pad(PadButton::Rb);
             assert_ne!(r.shell.tab(), Tab::Achievements);
         }
+    }
+
+    fn extras_rig() -> Rig {
+        use crate::extra::sample;
+        let mut r = Rig::quiet();
+        let mut late = sample("tree_quality", &["low", "high"], 0, Control::Choice);
+        late.when = When::Start;
+        r.host.extras = Extras::new([
+            sample("exposure", &["-1", "0", "1", "2"], 1, Control::Choice),
+            sample("panel_scale", &["50%", "75%", "100%", "125%", "150%"], 2, Control::Slider),
+            late,
+        ]);
+        r
+    }
+
+    #[test]
+    fn a_slider_follows_the_held_mouse_and_is_kept_once_when_let_go() {
+        for spec in [SPEC, SPEC_4K] {
+            let mut r = Rig::with_spec(Rig::quiet_boot(), spec);
+            let stamp = r.open_settled();
+            let id = SettingId::Sharpening;
+            let node = node::ROW_BASE + id.index() as u32;
+            let m = SLIDER_GRAB_MARGIN_PX * ui_scale(spec.width, spec.height);
+            let track = r.shell.hit_map().iter().find(|h| h.node == node && h.part == Part::SliderTrack).expect("track").rect;
+            let at = |f: f32| (track.x + m + (track.w - 2.0 * m) * f, track.y + track.h * 0.5);
+            r.pointer(at(0.0), stamp, true);
+            for f in [0.21, 0.52, 0.9] {
+                let (x, y) = at(f);
+                r.send(InputKind::PointerMove { x, y: y + 300.0 });
+                assert_eq!(r.shell.settings().get(id), (f * 10.0).round() as u8, "{spec:?} {f}");
+            }
+            assert!(r.host.persisted.is_empty(), "nothing is written while the button is held");
+            assert!(r.shell.view().held);
+            r.pointer(at(0.9), stamp, false);
+            assert!(!r.shell.view().held);
+            assert_eq!(r.host.persisted, [(id, 9)]);
+            assert_eq!(r.shell.settings().get(id), 9);
+            // Left past the track's end it stops at the last step.
+            r.build();
+            let stamp = r.packet.stamp();
+            r.pointer(at(0.5), stamp, true);
+            r.send(InputKind::PointerMove { x: 5000.0, y: 0.0 });
+            r.key(Key::Escape);
+            assert_eq!(r.host.persisted.last(), Some(&(id, 10)), "closing keeps what the slider showed");
+            assert_eq!(r.shell.sheet_state(), SheetState::Closed);
+        }
+    }
+
+    #[test]
+    fn a_slider_that_waits_for_a_reset_is_applied_only_when_let_go() {
+        let mut r = Rig::quiet();
+        r.host.timing = vec![(SettingId::Sharpening, When::Reset)];
+        r.shell.adopt_timing(&r.host);
+        let stamp = r.open_settled();
+        let node = node::ROW_BASE + SettingId::Sharpening.index() as u32;
+        let at = r.hit_center(node, Some(Part::SliderTrack));
+        r.pointer(at, stamp, true);
+        assert_eq!(r.shell.settings().get(SettingId::Sharpening), 5);
+        assert!(r.host.applied.is_empty());
+        r.pointer(at, stamp, false);
+        assert_eq!(r.host.applied, [(SettingId::Sharpening, 5, When::Reset)]);
+        assert_eq!(r.host.persisted, [(SettingId::Sharpening, 5)]);
+    }
+
+    #[test]
+    fn the_scrollbar_drags_the_list_and_the_close_button_and_the_outside_close() {
+        let mut r = Rig::quiet();
+        r.open_settled();
+        r.shell.set_tab(Tab::Controls, r.t);
+        r.build();
+        let stamp = r.packet.stamp();
+        let bar = r.shell.hit_map().iter().find(|h| h.node == node::SCROLLBAR).expect("scrollbar").rect;
+        r.pointer((bar.x + bar.w * 0.5, bar.y + 4.0), stamp, true);
+        assert_eq!(r.shell.scroll.target(), 0.0, "the thumb is held where it was taken");
+        r.send(InputKind::PointerMove { x: 0.0, y: bar.bottom() + 50.0 });
+        assert!((r.shell.scroll.target() - r.shell.scroll_max()).abs() < 0.01);
+        r.pointer((0.0, 0.0), stamp, false);
+        assert_eq!(r.host.calls(), 0);
+        r.build();
+        let stamp = r.packet.stamp();
+        r.click(r.hit_center(node::CLOSE, None), stamp);
+        assert_eq!(r.shell.sheet_state(), SheetState::Closed);
+        let stamp = r.open_settled();
+        r.click((20.0, 500.0), stamp);
+        assert_eq!(r.shell.sheet_state(), SheetState::Closed);
+    }
+
+    #[test]
+    fn a_choice_and_back_to_default_work_from_the_card_beside_the_list() {
+        let mut r = Rig::quiet();
+        r.open_settled();
+        let id = SettingId::FrameGen;
+        r.focus(id);
+        r.build();
+        let code = row_code(RowRef::Setting(id));
+        let chip = r.hit_center(node::CHIP_BASE + code * node::CHIPS + u32::from(value::FG_4X), Some(Part::Chip));
+        r.click(chip, r.packet.stamp());
+        assert_eq!(r.shell.settings().get(id), value::FG_4X);
+        r.build();
+        let reset = r.hit_center(node::RESET_BASE + code, None);
+        r.click(reset, r.packet.stamp());
+        assert_eq!(r.shell.settings().get(id), id.spec().default);
+        r.build();
+        assert!(r.shell.hit_map().iter().all(|h| h.node != node::RESET_BASE + code), "nothing to put back");
+    }
+
+    #[test]
+    fn host_rows_step_slide_and_save_like_the_catalogs() {
+        let mut r = extras_rig();
+        r.open_settled();
+        r.shell.set_tab(Tab::Visuals, r.t);
+        let exposure = RowRef::Extra(0);
+        r.shell.set_focus(r.shell.rows().position(exposure).expect("exposure"), r.t, true);
+        r.key(Key::Right);
+        assert_eq!(r.host.extra_sets, [("exposure", 2, true)]);
+        assert_eq!(r.shell.extras().get(0).map(|e| e.value), Some(2));
+        assert_eq!(r.shell.view().notice_kind, ToastKind::ExtraSaved(Line::format(format_args!("exposure")), When::Now));
+
+        r.shell.set_tab(Tab::Interface, r.t);
+        r.build();
+        let node = node::ROW_BASE + row_code(RowRef::Extra(1));
+        let track = r.shell.hit_map().iter().find(|h| h.node == node && h.part == Part::SliderTrack).expect("track").rect;
+        let stamp = r.packet.stamp();
+        r.pointer((track.right() - 1.0, track.y + 5.0), stamp, true);
+        r.pointer((track.right() - 1.0, track.y + 5.0), stamp, false);
+        assert_eq!(r.host.extra_sets[1..], [("panel_scale", 4, false), ("panel_scale", 4, true)]);
+
+        r.shell.set_tab(Tab::Expert, r.t);
+        r.key(Key::Enter);
+        assert_eq!(r.host.extra_sets.last(), Some(&("tree_quality", 1, true)));
+        assert_eq!(r.shell.view().notice_kind, ToastKind::ExtraSaved(Line::format(format_args!("tree quality")), When::Start));
+    }
+
+    #[test]
+    fn a_locked_host_row_changes_by_no_way() {
+        let mut r = extras_rig();
+        let mut row = r.host.extras.get(1).expect("row").clone();
+        row.locked = Some(crate::host::LockReason::Override);
+        r.host.extras = Extras::new([row]);
+        r.open_settled();
+        r.shell.set_tab(Tab::Interface, r.t);
+        let i = r.shell.rows().position(RowRef::Extra(0)).expect("row");
+        r.shell.set_focus(i, r.t, true);
+        r.key(Key::Right);
+        r.build();
+        assert!(r.shell.hit_map().iter().all(|h| h.part != Part::SliderTrack || h.node == node::SCROLLBAR));
+        assert!(r.host.extra_sets.is_empty());
     }
 }

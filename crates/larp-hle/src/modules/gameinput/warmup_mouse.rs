@@ -143,6 +143,7 @@ unsafe extern "system" fn message_hook(code: i32, wparam: usize, lparam: isize) 
 #[cfg(test)]
 thread_local! {
     static TEST_BLOCKED: Cell<bool> = const { Cell::new(false) };
+    static TEST_MENU: Cell<bool> = const { Cell::new(false) };
 }
 
 fn blocked() -> bool {
@@ -173,11 +174,31 @@ fn filter_this_thread() {
     }
 }
 
+/// The settings window or the full menu is open: the mouse and keys are theirs.
+fn menu_open() -> bool {
+    #[cfg(test)]
+    if TEST_MENU.get() {
+        return true;
+    }
+    crate::settings::is_open()
+}
+
+/// What TrueKeys calls in place of `GetForegroundWindow`. It pins the cursor to the middle and
+/// turns the camera with the mouse while the game is in front, and knows nothing of our menu:
+/// while that is open it is told that no window is.
+unsafe extern "system" fn front_window() -> windows_sys::Win32::Foundation::HWND {
+    if menu_open() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: no arguments.
+    unsafe { wm::GetForegroundWindow() }
+}
+
 /// What TrueKeys calls in place of `GetAsyncKeyState`.
 unsafe extern "system" fn key_state(key: i32) -> i16 {
     // SAFETY: forwards the caller's argument.
     let state = unsafe { GetAsyncKeyState(key) };
-    if hide_poll(key as usize & 0xff, state < 0, blocked(), &POLLED) { 0 } else { state }
+    if hide_poll(key as usize & 0xff, state < 0, blocked() || menu_open(), &POLLED) { 0 } else { state }
 }
 
 /// Replaces every aligned `from` in the writable pages of the allocation at
@@ -213,21 +234,33 @@ unsafe fn swap_pointers(base: usize, from: usize, to: usize) -> usize {
     }
 }
 
-/// Swaps TrueKeys' saved `GetAsyncKeyState`, once it has looked it up.
-fn gate_truekeys() {
+/// Our menu closed: a key or button still down then was for it, and stays unseen by TrueKeys
+/// until it is let go.
+pub(super) fn menu_closed() {
+    for key in 1..=0xff_usize {
+        // SAFETY: no pointers.
+        if unsafe { GetAsyncKeyState(key as i32) } < 0 {
+            POLLED.set(key, true);
+        }
+    }
+}
+
+/// Swaps TrueKeys' saved `GetAsyncKeyState` and `GetForegroundWindow`, once it has looked them up.
+pub(super) fn gate_truekeys() {
     // TrueKeys goes by the FidelityFX loader's name in the game folder.
     let Some(base) = crate::runtime::image_named("amd_fidelityfx_loader_xbox.dll") else {
         return;
     };
-    // SAFETY: NUL-terminated names of a module that is loaded.
-    let real = unsafe {
-        GetProcAddress(GetModuleHandleW(windows_sys::w!("user32.dll")), c"GetAsyncKeyState".as_ptr().cast())
-    };
-    let Some(real) = real else { return };
-    let ours: unsafe extern "system" fn(i32) -> i16 = key_state;
-    // SAFETY: a mapped title image; the replacement has the same signature.
-    let swapped = unsafe { swap_pointers(base, real as usize, ours as usize) };
-    SWAPPED.fetch_add(swapped, Ordering::Relaxed);
+    let key_state: unsafe extern "system" fn(i32) -> i16 = key_state;
+    let front: unsafe extern "system" fn() -> windows_sys::Win32::Foundation::HWND = front_window;
+    for (name, ours) in [(c"GetAsyncKeyState", key_state as usize), (c"GetForegroundWindow", front as usize)] {
+        // SAFETY: NUL-terminated names of a module that is loaded.
+        let real = unsafe { GetProcAddress(GetModuleHandleW(windows_sys::w!("user32.dll")), name.as_ptr().cast()) };
+        let Some(real) = real else { continue };
+        // SAFETY: a mapped title image; the replacements have the same signatures.
+        let swapped = unsafe { swap_pointers(base, real as usize, ours) };
+        SWAPPED.fetch_add(swapped, Ordering::Relaxed);
+    }
 }
 
 /// Whether a mouse event is kept from the process. A press is swallowed while
@@ -407,6 +440,20 @@ pub(super) fn start() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_open_menu_takes_the_mouse_from_truekeys() {
+        TEST_MENU.set(true);
+        // SAFETY: no arguments.
+        assert!(unsafe { front_window() }.is_null(), "no pin, no camera");
+        // The click that closes the menu is not a shot: up again before it counts.
+        let held = Latch::new();
+        assert!(hide_poll(1, true, true, &held));
+        assert!(hide_poll(1, true, false, &held));
+        assert!(!hide_poll(1, false, false, &held));
+        assert!(!hide_poll(1, true, false, &held));
+        TEST_MENU.set(false);
+    }
 
     #[test]
     fn a_click_begun_on_the_shader_screen_never_reaches_the_title() {

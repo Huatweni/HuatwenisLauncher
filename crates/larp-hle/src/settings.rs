@@ -19,6 +19,7 @@
 //! (`larp_game::settings::When::Reset`).
 
 mod extra;
+mod extras;
 mod file;
 pub mod lmb_config;
 mod look;
@@ -1657,12 +1658,30 @@ pub fn live() -> bool {
     LIVE.load(Ordering::Relaxed)
 }
 
+/// A choice of `key` given as the menu gives it, for tests that compare two
+/// choices in one run (`LARP_PLANT_TURNS`). False for an unknown one.
+pub fn choose_now(key: &str, value: f64) -> bool {
+    let mut guard = state();
+    let Some(o) = guard.as_mut().and_then(|s| s.opts.iter_mut().find(|o| o.def.key == key)) else { return false };
+    let Some(i) = o.def.choices.iter().position(|c| (c.value - value).abs() < 1e-6) else { return false };
+    o.queued = Some(Some(i));
+    QUEUED.store(true, Ordering::Release);
+    true
+}
+
 /// Registers the address of the title's world LOD scale global (`larp_game::hooks::LodScale`).
 pub fn lod_scale_at(at: usize) {
     LOD_SCALE_AT.store(at, Ordering::Relaxed);
 }
 
+/// The view distance chosen in the F10 window during this run (an f32's bits, 0: none).
+static LOD_CHOSEN: AtomicU32 = AtomicU32::new(0);
+
 fn lod_default() -> Option<f64> {
+    let chosen = LOD_CHOSEN.load(Ordering::Relaxed);
+    if chosen != 0 {
+        return Some(f64::from(f32::from_bits(chosen)));
+    }
     let v = std::env::var("LARP_LOD_SCALE_DEFAULT")
         .ok()
         .and_then(|v| v.trim().parse::<f64>().ok())

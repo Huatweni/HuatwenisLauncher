@@ -1070,6 +1070,13 @@ fn sound_override_paths(json_path: Option<&Path>) -> Vec<PathBuf> {
             }
         }
     }
+    // Saves can live in a folder of their own; a sound put in the launcher's data folder counts too.
+    if let Ok(config) = larp_core::config::Config::load() {
+        let own = config.data_dir.join("achievement-sound.wav");
+        if !out.contains(&own) {
+            out.push(own);
+        }
+    }
     out
 }
 

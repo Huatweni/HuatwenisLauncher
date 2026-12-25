@@ -36,23 +36,38 @@
 //!   `LARP_PLANT_EARLY`: levels, 0 to 2, `0` for the title's own.
 //!
 //! The picture gives way to the model at a distance of the kind's own, times a
-//! factor `tree_quality` sets ([`at::MODELS`]: 1, 1, 1.5, 2). It is the title's
-//! own unless `LARP_PLANT_DISTANCE` gives a least factor, 1 to 2: 1.25 took 2 to
-//! 3 ms a frame in the first seconds of a flight and could not be told apart in
-//! its picture. It goes back to the title's, slowly, while memory is short.
+//! factor `tree_quality` sets ([`at::MODELS`]: 1, 1, 1.5, 2) and the common one
+//! of all objects. That is 60 to 110 m ahead, where a flat clump is seen to
+//! become a tree. Here the factor is at least [`FARTHER`]: the change comes
+//! three times as far away, a ninth as big on the screen.
+//! `LARP_PLANT_DISTANCE`: the factor, 1 to 6, `0` for the title's own.
+//!
+//! That setting alone leaves a gap, trees missing from where the picture ends
+//! to where the model is drawn: how far a model is drawn has the common factor
+//! only ([`at::RANGE`], asked through the object's table of functions). So a
+//! plant's answer there is as much greater ([`range`]). (Raising the common
+//! factor, as people do with the object distance at 4, moves both ends, but
+//! those of every object: at 2 it took 37.5 ms a frame where 29.4 were.) In a
+//! wood seen from one spot (RTX 3080, 1440p) the title's own took 25.6 ms, a
+//! factor of 2, 3 and 4 with `super::plant_models` 29.1, 29.1 and 28.7: a far
+//! model is a coarse one. The mean difference of the picture to the farthest was
+//! 6 with the title's own and 1.5 to 3 with those, as between two looks at the
+//! same. While memory is short both go back to the title's, slowly.
 //!
 //! From that distance on, coming closer, the picture is dithered into the model
 //! over 5 m, for every kind the same ([`at::FADE`]): at 60 km/h within 0.3 s,
-//! 60 to 110 m ahead, and as the model has other leaves and another brightness
+//! and as the model has other leaves and another brightness
 //! that is seen as a flicker of the tree. Here it takes [`FADE`] metres, and
 //! the distance is as much greater as that is more than the title's 5
 //! ([`distance`]): the change begins earlier and ends where the title's ends.
 //! (Without the greater distance it was as soft, but came 20 m closer.) A tree
-//! has the width from when it is made to its end, the title's own if memory
-//! was short then; the distance goes back slowly while memory is short.
+//! has the width from when it is made to its end. While memory is short only the
+//! distance goes back, slowly: that loads models, the width loads none. (With
+//! the title's 5 m then as well, the change was as before on a 10 GB card for
+//! half of one drive and three quarters of another.)
 //! `LARP_PLANT_FADE`: metres, 5 to 60, `0` for the title's own.
 
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -95,7 +110,15 @@ mod at {
     pub(super) const FACTOR_CALL: (usize, [u8; 5]) = (0x4E6_7224, [0xE8, 0x27, 0x00, 0x00, 0x00]);
     /// A kind's distance (f32) in it.
     pub(super) const DISTANCE: usize = 0x58;
+    /// The function that answers the factor (f32) on how far a drawn object is
+    /// drawn, given the object, and its places in the tables of functions of
+    /// the two sorts of them.
+    pub(super) const RANGE: usize = 0x4E6_56E0;
+    pub(super) const RANGE_SLOTS: [usize; 2] = [0x646_D1E0, 0x646_D850];
 }
+
+/// How many times as far a plant keeps its finer models (`super::plant_models`).
+pub(super) const MODELS: f32 = 1.5;
 
 /// How long a level stays after it was last asked for, in ms.
 const HOLD: u64 = 20_000;
@@ -107,10 +130,11 @@ const NONE: u8 = 4;
 
 /// How many levels early the finer ones are asked for.
 const EARLY: f32 = 0.5;
-/// The least factor on the distance of the models when it is only switched on,
-/// and its change in a second.
-const FARTHER: f32 = 1.25;
+/// The least factor on the distance of the models, and its change in a second
+/// once the first step has set it.
+const FARTHER: f32 = 3.0;
 const FARTHER_RATE: f32 = 0.05;
+const MOST_FARTHER: f32 = 6.0;
 /// Over how many metres a model fades, the title's own and here.
 const OWN_FADE: f32 = 5.0;
 const FADE: f32 = 25.0;
@@ -128,8 +152,16 @@ static AHEAD: OnceLock<Ahead> = OnceLock::new();
 static FADE_NOW: AtomicU32 = AtomicU32::new(OWN_FADE.to_bits());
 /// Metres added to the distance of every kind now (f32 bits).
 static PLUS_NOW: AtomicU32 = AtomicU32::new(0);
+/// By how much more than the title's own factor the models reach now (f32 bits).
+pub(super) static REACH_NOW: AtomicU32 = AtomicU32::new(0x3F80_0000);
+/// The least factor a test gives at once (f32 bits, `super::plant_models`); 0: none does.
+pub(super) static TEST: AtomicU32 = AtomicU32::new(0);
 /// The plants made since the last report with the wide fade and with the title's.
 static FADES: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+/// Set where the models can be drawn farther than the title has it.
+pub(super) static REACHES: AtomicBool = AtomicBool::new(false);
+/// Set where the models could not be made to be drawn farther.
+static FARTHER_OFF: AtomicBool = AtomicBool::new(false);
 static STATE: Mutex<State> = Mutex::new(State::new());
 
 /// 0 for no texture, 1 to 4 from the coarsest level to the finest.
@@ -265,11 +297,12 @@ fn parse_early(value: Option<&str>) -> f32 {
     }
 }
 
-/// `LARP_PLANT_DISTANCE`: the least factor, 1 (the title's own) unless given.
+/// `LARP_PLANT_DISTANCE`: the least factor, 1 for the title's own.
 fn parse_farther(value: Option<&str>) -> f32 {
     match value.map(str::trim) {
-        Some("on" | "true") => FARTHER,
-        v => v.and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).map_or(1.0, |v| v.clamp(1.0, 2.0)),
+        None | Some("" | "on" | "true") => FARTHER,
+        Some("off" | "false" | "no" | "title") => 1.0,
+        Some(v) => v.parse::<f32>().ok().filter(|v| v.is_finite()).map_or(FARTHER, |v| v.clamp(1.0, MOST_FARTHER)),
     }
 }
 
@@ -302,6 +335,24 @@ unsafe extern "system" fn factor(kind: *const u8) -> f32 {
     farther_by(own, distance, f32::from_bits(PLUS_NOW.load(Relaxed)))
 }
 
+/// In place of the title's function that answers how much farther than its own
+/// distance an object is drawn: for a tree or plant as much more as its flat
+/// picture ends farther away.
+///
+/// # Safety
+/// `object` is one of the title's drawn objects, as in the calls through its
+/// table of functions.
+unsafe extern "system" fn range(object: *const u8) -> f32 {
+    // SAFETY: the title's function with its own argument, and a byte it reads
+    // itself.
+    unsafe {
+        let own: unsafe extern "system" fn(*const u8) -> f32 = std::mem::transmute(BASE.load(Relaxed) + at::RANGE);
+        let factor = own(object);
+        let reach = f32::from_bits(REACH_NOW.load(Relaxed));
+        if reach > 1.0 && super::plant_models::row(BASE.load(Relaxed), object).is_some() { factor * reach } else { factor }
+    }
+}
+
 /// The factor that makes `distance` times `own` greater by `plus`.
 fn farther_by(own: f32, distance: f32, plus: f32) -> f32 {
     if distance > 1.0 { own + plus / distance } else { own }
@@ -316,7 +367,7 @@ fn settings(state: &mut State, base: usize, ahead: &Ahead) {
     }
     state.shorts += u32::from(state.short);
     let short = state.short || cardmem::pressure_level() >= 2;
-    FADE_NOW.store(if short { OWN_FADE } else { ahead.fade }.to_bits(), Relaxed);
+    FADE_NOW.store(ahead.fade.to_bits(), Relaxed);
     // SAFETY (both): the title's f32 settings, aligned, read by the step that
     // calls this and, a stale value being as good, by what runs beside it.
     let hold = |setting: &mut Setting, rva: usize, want: &dyn Fn(f32) -> f32| {
@@ -332,15 +383,29 @@ fn settings(state: &mut State, base: usize, ahead: &Ahead) {
         hold(&mut state.bias, at::BIAS, &|own| bias(own, ahead.early, short));
     }
     let now = Instant::now();
-    let dt = state.moved.replace(now).map_or(0.0, |t| (now - t).as_secs_f32().min(0.25));
+    let dt = match state.moved.replace(now) {
+        Some(t) => (now - t).as_secs_f32().min(0.25),
+        None => {
+            // Behind the loading screen: nothing is seen to change yet.
+            (state.farther, state.plus) = (ahead.farther, ahead.fade - OWN_FADE);
+            0.0
+        }
+    };
     let to = if short { 0.0 } else { ahead.fade - OWN_FADE };
     state.plus += (to - state.plus).clamp(-PLUS_RATE * dt, PLUS_RATE * dt);
     PLUS_NOW.store(state.plus.to_bits(), Relaxed);
-    if ahead.farther > 1.0 {
+    let test = f32::from_bits(TEST.load(Relaxed));
+    if (ahead.farther > 1.0 || test > 0.0) && !FARTHER_OFF.load(Relaxed) {
         let to = if short { 1.0 } else { ahead.farther };
         state.farther += (to - state.farther).clamp(-FARTHER_RATE * dt, FARTHER_RATE * dt);
+        if test > 0.0 {
+            state.farther = test;
+        }
         let farther = state.farther;
         hold(&mut state.models, at::MODELS, &|own| own.max(farther));
+        let own = state.models.own;
+        let reach = if own > 0.0 { (farther / own).clamp(1.0, MOST_FARTHER) } else { 1.0 };
+        REACH_NOW.store(reach.to_bits(), Relaxed);
     }
 }
 
@@ -471,6 +536,20 @@ pub(crate) fn install(hash: &str, base: usize) {
             return;
         }
     }
+    if farther > 1.0 || var("LARP_PLANT_TURNS").is_some() {
+        // SAFETY (both): the exact image, no title thread yet; each place is
+        // compared before it is changed, and the function there stays in use.
+        let there = at::RANGE_SLOTS.iter().all(|slot| unsafe { ((base + slot) as *const usize).read() } == base + at::RANGE);
+        let put = |slot: &usize| unsafe { larp_loader::patch(base + slot, &(base + at::RANGE).to_le_bytes(), &(range as *const () as usize).to_le_bytes()) };
+        if there && at::RANGE_SLOTS.iter().all(|slot| put(slot).is_ok()) {
+            REACHES.store(true, Relaxed);
+            tracing::info!("plants: the models of trees and plants are drawn as far as their flat pictures end");
+        } else {
+            // The pictures would end where there is no model yet.
+            tracing::warn!("plants: the models' distance stays the game's own, the function for it is another");
+            FARTHER_OFF.store(true, Relaxed);
+        }
+    }
     if fade_over <= OWN_FADE {
         tracing::info!("plants: models fade over the game's own 5 m (LARP_PLANT_FADE)");
         return;
@@ -550,7 +629,7 @@ mod tests {
         for (text, levels) in [(None, EARLY), (Some("0"), 0.0), (Some("off"), 0.0), (Some("0.5"), 0.5), (Some("9"), 2.0), (Some("x"), EARLY)] {
             assert_eq!(parse_early(text), levels, "{text:?}");
         }
-        for (text, factor) in [(None, 1.0), (Some("on"), FARTHER), (Some("0"), 1.0), (Some("off"), 1.0), (Some("1.5"), 1.5), (Some("9"), 2.0), (Some("x"), 1.0)] {
+        for (text, factor) in [(None, FARTHER), (Some("on"), FARTHER), (Some("0"), 1.0), (Some("off"), 1.0), (Some("1.5"), 1.5), (Some("9"), 6.0), (Some("x"), FARTHER)] {
             assert_eq!(parse_farther(text), factor, "{text:?}");
         }
         for (text, metres) in [(None, FADE), (Some("0"), OWN_FADE), (Some("off"), OWN_FADE), (Some("40"), 40.0), (Some("999"), 60.0), (Some("x"), FADE)] {
@@ -561,6 +640,45 @@ mod tests {
         assert_eq!([farther_by(1.5, 80.0, 0.0), farther_by(1.5, 0.0, 20.0), farther_by(1.5, -1.0, 20.0)], [1.5; 3]);
         // Short from 93% on, until under 85%; unknown is not short.
         assert_eq!([pool_short(false, 92, 100), pool_short(false, 93, 100), pool_short(true, 86, 100), pool_short(true, 84, 100), pool_short(true, 9, 0)], [false, true, true, false, false]);
+    }
+
+    #[test]
+    fn short_of_memory_only_the_distance_goes_back() {
+        // The pool's figures, full. Nothing here is held in the title, so no image is read.
+        let pool = [99u64, 100];
+        let ahead = Ahead { early: 0.0, small: false, farther: 1.0, fade: FADE, pool: (&raw const pool[0] as usize, &raw const pool[1] as usize) };
+        let mut state = State::new();
+        state.plus = FADE - OWN_FADE;
+        state.moved = Instant::now().checked_sub(std::time::Duration::from_millis(250));
+        settings(&mut state, 0, &ahead);
+        assert!(state.short);
+        assert!(state.plus < FADE - OWN_FADE, "{}", state.plus);
+        assert_eq!(f32::from_bits(FADE_NOW.load(Relaxed)), FADE);
+    }
+
+    #[test]
+    fn the_farther_models_are_there_from_the_first_step_and_go_back_slowly() {
+        let mut state = State::new();
+        let mut ahead = Ahead { early: 0.0, small: false, farther: 1.0, fade: FADE, pool: (0, 0) };
+        settings(&mut state, 0, &ahead);
+        assert_eq!((state.farther, state.plus), (1.0, FADE - OWN_FADE));
+        // The title's own factor, in an image of one.
+        let mut own = [1.5f32];
+        let own = &raw mut own[0];
+        let base = (own as usize).wrapping_sub(at::MODELS);
+        ahead.farther = 3.0;
+        state = State::new();
+        settings(&mut state, base, &ahead);
+        assert_eq!((unsafe { own.read_volatile() }, state.models.own), (3.0, 1.5));
+        assert_eq!(f32::from_bits(REACH_NOW.load(Relaxed)), 2.0);
+        // Short of memory: both go back by the same.
+        let pool = [99u64, 100];
+        ahead.pool = (&raw const pool[0] as usize, &raw const pool[1] as usize);
+        state.moved = Instant::now().checked_sub(std::time::Duration::from_millis(250));
+        settings(&mut state, base, &ahead);
+        let now = unsafe { own.read_volatile() };
+        assert!(now < 3.0 && now > 2.9, "{now}");
+        assert_eq!(f32::from_bits(REACH_NOW.load(Relaxed)), now / 1.5);
     }
 
     #[test]

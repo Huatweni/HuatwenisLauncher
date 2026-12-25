@@ -1,5 +1,6 @@
 use crate::achievements::{AchievementNotice, AchievementSettingsView, AchievementsSnapshot};
 use crate::bundle::BundleNotice;
+use crate::extra::Extras;
 use crate::line::Line;
 use crate::settings::{SettingId, Settings, When};
 
@@ -39,6 +40,9 @@ pub enum ToastKind {
     /// still settling; seconds left.
     Cooling(SettingId, u8),
     SaveFailed(SettingId),
+    /// A row of the host's own was changed.
+    ExtraSaved(Line<48>, When),
+    ExtraFailed(Line<48>),
     BundleCapturing,
     Bundle(BundleNotice),
     Screenshot(ScreenshotNotice),
@@ -98,6 +102,17 @@ pub trait OverlayHost {
     /// The value the host now holds for `id`, read back after a linked setting changed it.
     fn current(&self, _id: SettingId) -> Option<u8> {
         None
+    }
+
+    /// The options the host adds to the catalog's, as they stand.
+    fn extras(&self) -> Extras {
+        Extras::default()
+    }
+
+    /// Sets the host's row `key` to its option `value` and keeps it. With `keep` false
+    /// (a slider still held) a row that applies at once is only shown.
+    fn set_extra(&mut self, _key: &'static str, _value: u16, _keep: bool) -> Result<When, HostError> {
+        Err(HostError::Unavailable)
     }
 
     /// Asks the host to open its full settings menu; returns whether it will.
