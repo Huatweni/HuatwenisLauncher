@@ -1,7 +1,5 @@
 <p align="center"><img src="launcher/apps/larp-launcher/assets/huatweni.png" alt="Huatweni's Launcher" width="256"></p>
 
-Version 2.2.0 keeps detail for longer while driving, makes trees change less visibly up close and steadies DLSS frame generation on RTX 20 and 30 cards.
-
 Huatweni's Launcher combines **LMB (larp-more-better)** and **VODKA** in one Windows port. Pick a quality preset, check your system and launch from one window. The installer includes the launcher, engines and runtime support files, plus Huatweni's Menu. Bring your own legally obtained Xbox Series GDK game files.
 
 [Download the Windows installer](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v2.2.0) | [Release history](https://github.com/Huatweni/HuatwenisLauncher/releases) | [Credits](CREDITS.md)
@@ -9,6 +7,8 @@ Huatweni's Launcher combines **LMB (larp-more-better)** and **VODKA** in one Win
 ## Updating from 2.1.x
 
 Close the game, open the version menu at the bottom left and choose **Check for updates**. If your update feed is disabled, run the installer over your existing folder. Back up your settings and mods first.
+
+Version 2.2.0 keeps detail for longer while driving, makes trees change less visibly up close and steadies DLSS frame generation on RTX 20 and 30 cards.
 
 ## Install and play
 
