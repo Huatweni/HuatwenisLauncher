@@ -52,7 +52,10 @@
 //! factor of 2, 3 and 4 with `super::plant_models` 29.1, 29.1 and 28.7: a far
 //! model is a coarse one. The mean difference of the picture to the farthest was
 //! 6 with the title's own and 1.5 to 3 with those, as between two looks at the
-//! same. While memory is short both go back to the title's, slowly.
+//! same. While the title's streaming pool is short both go back to at most
+//! [`SHORT_FARTHER`], while the card is past its budget to the title's, slowly.
+//! (With the title's for both, half of the first minutes of a drive on a 10 GB
+//! card had the trees change as before.)
 //!
 //! From that distance on, coming closer, the picture is dithered into the model
 //! over 5 m, for every kind the same ([`at::FADE`]): at 60 km/h within 0.3 s,
@@ -135,6 +138,8 @@ const EARLY: f32 = 0.5;
 const FARTHER: f32 = 3.0;
 const FARTHER_RATE: f32 = 0.05;
 const MOST_FARTHER: f32 = 6.0;
+/// The most of it while only the title's streaming pool is short.
+const SHORT_FARTHER: f32 = 2.0;
 /// Over how many metres a model fades, the title's own and here.
 const OWN_FADE: f32 = 5.0;
 const FADE: f32 = 25.0;
@@ -353,6 +358,16 @@ unsafe extern "system" fn range(object: *const u8) -> f32 {
     }
 }
 
+/// The factor to go to of the one `asked` for: whether the title's pool is
+/// `short`, and the `pressure` on the card's memory.
+fn farther_for(asked: f32, short: bool, pressure: u32) -> f32 {
+    match (pressure, short) {
+        (2.., _) => 1.0,
+        (_, true) => asked.min(SHORT_FARTHER),
+        _ => asked,
+    }
+}
+
 /// The factor that makes `distance` times `own` greater by `plus`.
 fn farther_by(own: f32, distance: f32, plus: f32) -> f32 {
     if distance > 1.0 { own + plus / distance } else { own }
@@ -396,7 +411,7 @@ fn settings(state: &mut State, base: usize, ahead: &Ahead) {
     PLUS_NOW.store(state.plus.to_bits(), Relaxed);
     let test = f32::from_bits(TEST.load(Relaxed));
     if (ahead.farther > 1.0 || test > 0.0) && !FARTHER_OFF.load(Relaxed) {
-        let to = if short { 1.0 } else { ahead.farther };
+        let to = farther_for(ahead.farther, state.short, cardmem::pressure_level());
         state.farther += (to - state.farther).clamp(-FARTHER_RATE * dt, FARTHER_RATE * dt);
         if test > 0.0 {
             state.farther = test;
@@ -581,6 +596,15 @@ pub(crate) fn install(hash: &str, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trees_stay_farther_while_only_the_streaming_pool_is_short() {
+        assert_eq!(farther_for(3.0, false, 1), 3.0);
+        assert_eq!(farther_for(3.0, true, 0), SHORT_FARTHER);
+        assert_eq!(farther_for(1.5, true, 0), 1.5);
+        assert_eq!(farther_for(3.0, false, 2), 1.0);
+        assert_eq!(farther_for(3.0, true, 3), 1.0);
+    }
 
     #[test]
     fn a_level_stays_until_it_was_not_asked_for_long_enough() {

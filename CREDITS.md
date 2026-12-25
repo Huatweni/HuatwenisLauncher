@@ -43,7 +43,7 @@ Version 2.1.9 adapts from v2.PINA.42 and v2.PINA.43: table copies told apart by 
 
 ## Tequila
 
-Thanks to [Tequila](https://github.com/recompdev/tequila) by recompdev and its contributors (GPL-3.0-or-later). Version 2.2.1 adapts from v0.6.0 the patience of the game's save while another program has its files open. The idea of the settings window with tabs in the game is theirs too; ours is our own code. The engine takes from it the steady edge of the sun's shadow, the guard for scripts that read a missing object (first in LinkoArts' fork and in VODKA v0.9.1) and the guard for the parachute mission. The places where the game chooses a tree's 3D model are from larp-more-better v0.8.1 as Tequila carries them; how far trees stay 3D models is our own work.
+Thanks to [Tequila](https://github.com/recompdev/tequila) by recompdev and its contributors (GPL-3.0-or-later). Version 2.2.1 adapts from v0.6.0 the patience of the game's save while another program has its files open. The idea of the settings window with tabs in the game is theirs too; ours is our own code. The engine takes from it leaving out Reflex's sleep while unlocked DLSS frame generation runs, the steady edge of the sun's shadow, the guard for scripts that read a missing object (first in LinkoArts' fork and in VODKA v0.9.1) and the guard for the parachute mission. The places where the game chooses a tree's 3D model are from larp-more-better v0.8.1 as Tequila carries them; how far trees stay 3D models is our own work.
 
 ## LarpCity
 
