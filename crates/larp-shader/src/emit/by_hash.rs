@@ -505,6 +505,19 @@ const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 /// what reading the texel before them breaks.
 const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
 
+/// Programs whose samples of the console's 2D array dimension read a cube array: the code works
+/// out a face (`v_cubeid`) and adds 8 times the slice, and the title binds a cube array view
+/// (`lower`, `array_kind`). Read as a 2D array, the sample gets nothing (black).
+/// What each reads: with the entries.
+const CUBE_ARRAYS: &[u64] = include!("by_hash/cube_arrays.rs");
+
+/// `LARP_CUBE_ARRAYS=0` leaves [`CUBE_ARRAYS`] out (those reads come back black, as before).
+/// The key of each listed program takes it ([`rules_for`]); no other program reads it.
+fn cube_arrays_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_CUBE_ARRAYS").ok().as_deref().map(str::trim) != Some("0"))
+}
+
 /// Programs whose scalar buffer reads (`s_buffer_load_dword*`) of a table's SRV at an offset
 /// the code computes must stop at the title's view (`Lower::smem`): each such entry is taken
 /// as a slot alone (`HostShader::slot_views`), so the host binds a raw view with the title's
@@ -599,6 +612,8 @@ pub(super) struct Lowering {
     pub rounded_points: bool,
     /// [`BOUNDED_SCALAR_READS`].
     pub bounded_scalar_reads: bool,
+    /// [`CUBE_ARRAYS`].
+    pub cube_arrays: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
     /// [`SNAPSHOT_LANE_READS`].
@@ -635,6 +650,7 @@ fn lowering_of(h: u64) -> Lowering {
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        cube_arrays: CUBE_ARRAYS.contains(&h) && cube_arrays_on(),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(
             h,
@@ -666,6 +682,7 @@ thread_local! {
             exchanged_adds: false,
             rounded_points: false,
             bounded_scalar_reads: false,
+            cube_arrays: false,
             uint_buffer: None,
             snapshots: false,
             shadow_atlas: false,
@@ -1113,6 +1130,7 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
             exchanged_adds,
             rounded_points,
             bounded_scalar_reads,
+            cube_arrays,
             uint_buffer,
             snapshots,
             shadow_atlas,
@@ -1147,6 +1165,9 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
         }
         if bounded_scalar_reads {
             f.u64(10);
+        }
+        if cube_arrays {
+            f.u64(40);
         }
         if snapshots {
             f.u64(18);
@@ -1671,8 +1692,18 @@ mod tests {
     }
 
     #[test]
+    fn cube_array_programs_reach_the_lowering() {
+        assert_eq!(CUBE_ARRAYS.len(), 6);
+        for &h in CUBE_ARRAYS {
+            assert!(lowering_of(h).cube_arrays, "{h:016x}");
+        }
+        assert!(!lowering_of(0).cube_arrays);
+    }
+
+    #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 18] = [
+        let tables: [(&str, Vec<u64>); 19] = [
+            ("CUBE_ARRAYS", CUBE_ARRAYS.to_vec()),
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),

@@ -7,6 +7,21 @@ pub(crate) const CHANGELOG: u32 = 1070;
 /// (version, date, changes), newest first. The first entry is this build's version.
 pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
     (
+        "2.1.9-rc.4",
+        "25 Dec 2026",
+        &[
+            "Trees and larger plants change softly from their distant picture to the 3D model, over 25 metres instead of 5.",
+            "Street lamps in the distance light the ground and the mist again in the standard engines. Before, their light went out as you moved away.",
+            "Very crowded views no longer write past the game's list of visible objects, which could crash it.",
+            "On NVIDIA cards the sun shadows are drawn by a faster program with the same picture. It saves about half a millisecond per frame on an RTX 3080 at 1440p.",
+            "Large ray-traced reflection passes run in parts instead of being cut off at high render resolutions.",
+            "The launcher's own frame generation waits until the picture it uses is finished.",
+            "Table copies are told apart by what they show, and memory requests wait for Windows to make room.",
+            "The first start after this update prepares shaders again.",
+            "VODKA has been discontinued. The credits now open with a thank you to everyone who worked on it.",
+        ],
+    ),
+    (
         "2.1.9-rc.3",
         "24 Dec 2026",
         &[

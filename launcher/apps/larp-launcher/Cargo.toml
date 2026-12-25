@@ -1,7 +1,7 @@
 [package]
 name="larp-launcher"
 edition="2024"
-version="2.1.9-rc.3"
+version="2.1.9-rc.4"
 
 [dependencies]
 larp-ui={workspace=true,features=["soft"]}

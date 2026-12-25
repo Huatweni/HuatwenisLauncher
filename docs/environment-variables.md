@@ -22,6 +22,11 @@ Restart the game after changing these options. The first settings apply logs the
 | `LARP_PLANT_SMALL` | `1` | Trees and plants under 3 m have their distant picture from afar also at the lowest tree quality. Without it bushes and small palms are missing from a distance and appear close by. `0` is the game's own rule. |
 | `LARP_PLANT_EARLY` | `0.5` | Levels, 0 to 2, by which the distant pictures of trees and plants are asked for sharper than the screen needs yet, so that they are there in time. Less while memory is short. `0` is the game's own choice. |
 | `LARP_PLANT_DISTANCE` | `0` | Least factor, 1 to 2, on the distance up to which trees and plants are full models. Costs frame time; goes back while memory is short. `0` is the game's own choice. |
+| `LARP_PLANT_FADE` | `25` | Metres, 5 to 60, over which a tree or plant changes from its distant picture to its 3D model. Wider than the game's 5 m begins earlier and ends at the same place. `0` is the game's own. |
+| `LARP_FAST_SHADOWS` | `1` | NVIDIA only. The sun shadows are drawn by a faster program with the same picture. `0` uses the translated one. |
+| `LARP_CUBE_ARRAYS` | `1` | Lights with a profile keep their light in the distance. `0` leaves far street lamps dark, as before 2.1.9. |
+| `LARP_FG_WAIT_COMPUTE` | `1` | The launcher's own frame generation waits until the picture it uses is finished. `0` turns that off. |
+| `LARP_INSTANCE_LIST_GUARD` | `1` | Keeps the game's list of visible objects within its room. `0` leaves the game as it was. |
 | `LARP_TEXTURE_HOLD` | `8` | Most seconds a texture keeps its finer levels after the game stops asking for them. Less while the texture memory is nearly full. Set to `0` for the game's own behaviour. |
 | `LARP_START_HINT` | `1` | Show which key to press when the game waits after shader compilation. Set to `0` to hide it. |
 | `LARP_DETAIL_DISTANCE` | `1` | Set to `0` to disable automatic texture, grass and small object distance adjustments, including 2.1.8 defaults. |

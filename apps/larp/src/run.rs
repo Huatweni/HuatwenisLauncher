@@ -309,6 +309,8 @@ pub fn run(
     crate::jobpool::install(&hash, image.base());
     crate::poolfix::install(&hash, image.base());
     crate::poolfull::install(&hash, image.base());
+    // The frame's list of visible objects kept within its room.
+    crate::instance_list::install(&hash, image.base());
     crate::vehfree::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;

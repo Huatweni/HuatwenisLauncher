@@ -744,7 +744,7 @@ pub(crate) struct State {
     /// standing tables whose stage strips shifts or must materialize byte views,
     /// keyed by `(built_chunk, built_offset, table_plan_ptr)` -> `(chunk, offset, len)`.
     own_cache_list: u64,
-    own_table_cache: crate::host::FastMap<(usize, u64, usize), (usize, u64, usize)>,
+    own_table_cache: crate::host::FastMap<(usize, u64, usize, u64), (usize, u64, usize)>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     transient_tables: Option<Box<TransientTables>>,
@@ -2033,6 +2033,26 @@ fn strip_table_words_shifts(words: &mut [u32]) {
 #[inline]
 fn should_strip_packed_shifts(packed_shifts: bool, words: &[u32]) -> bool {
     !packed_shifts && has_packed_shift(words)
+}
+
+/// What the views a stage's own copy of a table was made with are: which
+/// entries, as which class, and which record each held (its number and
+/// generation). An entry's word names where its bytes begin, not how many
+/// there are, so the table's own words do not tell a view from a longer one at
+/// the same place, and a copy made with the other would be read past its end or
+/// cut short. 0 for none.
+fn viewed_hash(viewed: &[(u32, ResourceType)], record: impl Fn(u32) -> Option<(u32, u32)>) -> u64 {
+    let mix = |h: u64, w: u64| (h.rotate_left(23) ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    viewed.iter().fold(0, |h, &(k, kind)| {
+        let class = match kind {
+            ResourceType::Srv => 1,
+            ResourceType::Uav => 2,
+            ResourceType::Cbv => 3,
+            _ => 4,
+        };
+        let (i, generation) = record(k).map_or((u64::MAX, 0), |(i, g)| (u64::from(i), u64::from(g)));
+        mix(mix(mix(h, u64::from(k) << 3 | class), i), generation + 1)
+    })
 }
 
 /// Stripping shift bits depends only on the immutable source placement.
@@ -8799,7 +8819,7 @@ impl State {
             self.own_table_cache.clear();
         }
         let single_table_stage = plan.tables.len() == 1;
-        let mut last_own_cache_key: Option<(usize, u64, usize)> = None;
+        let mut last_own_cache_key: Option<(usize, u64, usize, u64)> = None;
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -8973,7 +8993,7 @@ impl State {
                 && !viewed.iter().any(|&(k, kind)| writes.at(k, kind) == Some(true))
                 && picks.is_empty()
                 && reach as usize <= len)
-                .then_some((b_chunk, b_offset, table_plan_ptr));
+                .then(|| (b_chunk, b_offset, table_plan_ptr, viewed_hash(&viewed, |k| crate::descriptor::read_view_record_key(table + u64::from(k) * 32))));
             if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 SCRATCH_VIEWED.with(|v| *v.borrow_mut() = viewed);
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: b_chunk, offset: b_offset, gpu: b_gpu, room: b_room });
@@ -13579,6 +13599,19 @@ fn cbv_snapshot_len(declared: u64) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_tables_own_copy_is_told_from_one_made_with_another_view_at_the_same_place() {
+        let viewed = [(3, ResourceType::Srv), (9, ResourceType::Uav)];
+        let of = |i, g| viewed_hash(&viewed, |k| (k == 9).then_some((i, g)));
+        assert_eq!(viewed_hash(&[], |_| Some((1, 1))), 0);
+        assert_eq!(of(7, 1), of(7, 1));
+        // The view made again at its place, longer; another record; none.
+        assert_ne!(of(7, 1), of(7, 2));
+        assert_ne!(of(7, 1), of(8, 1));
+        assert_ne!(of(7, 1), viewed_hash(&viewed, |_| None));
+        assert_ne!(viewed_hash(&[(3, ResourceType::Srv)], |_| Some((7, 1))), viewed_hash(&[(3, ResourceType::Uav)], |_| Some((7, 1))));
+    }
+
     #[test]
     fn explicit_empty_raster_state_survives_until_clear() {
         let mut state = super::State::default();

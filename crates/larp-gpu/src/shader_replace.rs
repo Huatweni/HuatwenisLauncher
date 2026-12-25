@@ -289,10 +289,90 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+/// The sun shadow's program (`CS_ShadowRenderTiledCascades`), written anew and carried by the
+/// engine itself, used where the folder has none of its own: the same picture in 0.31 ms a frame
+/// instead of the translation's 0.85 on an RTX 3080 at 1440p. Four more of Darner's programs were
+/// tried with it and were no faster than their translations. The source and its authors:
+/// `shaders/builtin`; made with `tools/builtin-shaders.sh`.
+///
+/// On NVIDIA only, where it was measured. It binds nothing the translation does not, reads no
+/// triangles' positions, and is there with `LARP_SHADER_REPLACE=0` too, which names the folder.
+const BUILTIN: &str = "191ecaed66eea3b1";
+const BUILTIN_CODE: [&[u8]; 4] = [
+    include_bytes!("shader_replace/builtin/191ecaed66eea3b1.o3.dxil"),
+    include_bytes!("shader_replace/builtin/191ecaed66eea3b1.o3-wide.dxil"),
+    include_bytes!("shader_replace/builtin/191ecaed66eea3b1.od.dxil"),
+    include_bytes!("shader_replace/builtin/191ecaed66eea3b1.od-wide.dxil"),
+];
+
+/// `LARP_FAST_SHADOWS=0`: the sun shadow's program is the translation.
+fn builtin_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FAST_SHADOWS").map_or(true, |v| !off_value(&v)))
+}
+
+fn load_builtin() -> Result<File, String> {
+    let one = |code: &[u8]| {
+        load_bytes(Path::new("191ecaed66eea3b1.compute.dxil"), code.to_vec()).map(|(_, file)| Box::new(file))
+    };
+    let [o3, wide, od, od_wide] = BUILTIN_CODE;
+    let mut od = one(od)?;
+    od.wide = Some(one(od_wide)?);
+    let mut file = *one(o3)?;
+    file.wide = Some(one(wide)?);
+    file.od = Some(od);
+    Ok(file)
+}
+
+/// The engine's own replacement for `hash`, if it has one and the host is to run it.
+fn builtin(hash: &str, stage: &str) -> Option<&'static File> {
+    static FILE: OnceLock<Option<File>> = OnceLock::new();
+    static NVIDIA: OnceLock<bool> = OnceLock::new();
+    if hash != BUILTIN || stage != "compute" || !builtin_on() || !*NVIDIA.get_or_init(nvidia_host) {
+        return None;
+    }
+    FILE.get_or_init(|| match load_builtin() {
+        Ok(file) => {
+            tracing::info!("sun shadows: the faster program is used (LARP_FAST_SHADOWS=0: the translation)");
+            Some(file)
+        }
+        Err(why) => {
+            tracing::warn!("sun shadows: the faster program is refused ({why}); the translation is used");
+            None
+        }
+    })
+    .as_ref()
+}
+
+/// What pipelines made with the engine's own replacements are told apart by.
+pub(crate) fn builtin_identity() -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    if builtin_on() {
+        for code in BUILTIN_CODE {
+            hash.update(code);
+        }
+    }
+    *hash.finalize().as_bytes()
+}
+
+#[cfg(test)]
+#[test]
+fn the_built_in_shadow_program_is_whole_in_every_variant() {
+    let file = load_builtin().expect("our own containers");
+    let od = file.od.as_deref().expect("the -Od build");
+    let all = [Some(&file), file.wide.as_deref(), Some(od), od.wide.as_deref()];
+    for one in all {
+        let one = one.expect("each heap size");
+        assert!(!one.digest_set, "compiled with validation");
+        assert!(!reads_positions(one));
+        assert_eq!(one.bindings.len(), file.bindings.len());
+    }
+}
+
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    let hash = ReplacementHash::parse(hash)?;
-    files().get(&(hash, stage))
+    let key = ReplacementHash::parse(hash)?;
+    files().get(&(key, stage)).or_else(|| builtin(hash, stage))
 }
 
 fn pick_heap_variant(file: &File) -> Option<&File> {
@@ -1071,13 +1151,16 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
 fn load(path: &Path) -> Result<((String, &'static str), File), String> {
+    load_bytes(path, std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?)
+}
+
+fn load_bytes(path: &Path, mut bytes: Vec<u8>) -> Result<((String, &'static str), File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".hdr.dxil").or_else(|| key(name, ".vignette.dxil")).or_else(|| key(name, ".dxil")) else {
         return Err(
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );
     };
-    let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
     let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
     if c.size != bytes.len() {
         return Err(format!("{} bytes, its container {}", bytes.len(), c.size));

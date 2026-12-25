@@ -1,6 +1,6 @@
-# Huatweni's Launcher 2.1.9-rc.3
+<p align="center"><img src="launcher/apps/larp-launcher/assets/huatweni.png" alt="Huatweni's Launcher" width="256"></p>
 
-This [test build](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v2.1.9-rc.3) fixes cropped menus on some 1080p setups and a short break-up of the picture with Ray Reconstruction while moving, and continues the work on texture and vegetation pop-in. After shaders compile, a prompt shows when you can press Enter or use Start or A on a controller. The stable installer below is still 2.1.8.
+This [test build](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v2.1.9-rc.4) lights the ground under distant street lamps again, draws sun shadows faster on NVIDIA cards and makes trees change less visibly up close. The recommended stable version is still 2.1.8.
 
 Startup sound and loading music are included at 15% volume. To replace either sound, put your own **bootup.mp3** or **loadingscreen.mp3** in the **sfx** folder next to the launcher. Updates leave those files alone.
 
@@ -105,6 +105,6 @@ The launcher can show its own Discord status. Turn it off in **Settings > Tools 
 
 ## License and credits
 
-Built on [larp-more-better](https://github.com/larp-more-better/larp-more-better) and VODKA. See the [license](LICENSE), [credits and third-party notices](CREDITS.md) and corresponding release tag for source. Third-party components have their own terms.
+Built on [larp-more-better](https://github.com/larp-more-better/larp-more-better) and VODKA. VODKA has been discontinued: thank you to skuza and everyone who worked on it. Read [our tribute](CREDITS.md#in-memory-of-vodka). See the [license](LICENSE), [credits and third-party notices](CREDITS.md) and corresponding release tag for source. Third-party components have their own terms.
 
 This unofficial project is independent of the game developer, publisher, Microsoft and Xbox. All trademarks belong to their owners.

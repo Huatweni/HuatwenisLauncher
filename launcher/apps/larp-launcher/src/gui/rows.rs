@@ -257,7 +257,7 @@ pub(crate) const ROWS: &[Row] = &[
     Row {
         key: "frame_generator",
         title: "Frame generator",
-        help: "Choose NVIDIA DLSS, AMD FSR or Intel XeSS, then select a multiplier below. Leave Frame Warp off for NVIDIA frame generation.",
+        help: "Choose NVIDIA DLSS, AMD FSR or Intel XeSS, then select a multiplier below.",
         section: Section::Core,
         kind: Kind::Choice(&[
             ("off", "Off"),
@@ -290,7 +290,7 @@ pub(crate) const ROWS: &[Row] = &[
     Row {
         key: "streamline",
         title: "NVIDIA DLSS backend",
-        help: "How DLSS frame generation runs, from the next start: NVIDIA Streamline, or NVIDIA's NGX directly. Skodar and Frame Warp take priority over both.",
+        help: "Choose Streamline or NGX for DLSS frame generation on the next launch. Skodar can override this choice.",
         section: Section::Core,
         kind: Kind::Choice(&[("off", "NVIDIA NGX"), ("on", "NVIDIA Streamline")]),
         get: |c| c.graphics.streamline.clone(),
@@ -569,7 +569,7 @@ pub(crate) const ROWS: &[Row] = &[
     Row {
         key: "frame_warp",
         title: "Reflex 2 Frame Warp (Exp.)",
-        help: "Experimental. Warps the view with late input. Normally needs frame generation off.",
+        help: "Adjusts the view using the latest input. On RTX 20 and 30 cards, DLSS frame generation through Streamline turns Frame Warp off by default.",
         section: Section::Advanced,
         kind: Kind::Choice(&[("off", "Off"), ("on", "On")]),
         get: |c| c.graphics.frame_warp.clone(),
