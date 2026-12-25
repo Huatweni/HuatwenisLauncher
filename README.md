@@ -2,8 +2,6 @@
 
 This [test build](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v2.1.9-rc.4) lights the ground under distant street lamps again, draws sun shadows faster on NVIDIA cards and makes trees change less visibly up close. The recommended stable version is still 2.1.8.
 
-Startup sound and loading music are included at 15% volume. To replace either sound, put your own **bootup.mp3** or **loadingscreen.mp3** in the **sfx** folder next to the launcher. Updates leave those files alone.
-
 Huatweni's Launcher combines **LMB (larp-more-better)** and **VODKA** in one Windows port. Pick a quality preset, check your system and launch from one window. The installer includes the launcher, engines and runtime support files, plus Huatweni's Menu. Bring your own legally obtained Xbox Series GDK game files.
 
 [Download the Windows installer](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v2.1.8) | [Release history](https://github.com/Huatweni/HuatwenisLauncher/releases) | [Credits](CREDITS.md)
