@@ -1,8 +1,6 @@
 <p align="center"><img src="launcher/apps/larp-launcher/assets/huatweni.png" alt="Huatweni's Launcher" width="256"></p>
 
-This [test build](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v2.1.9-rc.5) comes with its startup sound and loading song, lights the ground under distant street lamps again, draws sun shadows faster on NVIDIA cards and makes trees change less visibly up close. The recommended stable version is still 2.1.8.
-
-The startup sound and the loading song, Inner Light by Elderbrook and Bob Moses, are included at 15% volume. To replace either one, put your own **bootup.mp3** or **loadingscreen.mp3** in the **sfx** folder next to the launcher. Updates leave those files alone.
+This [test build](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v2.1.9-rc.5) lights the ground under distant street lamps again, draws sun shadows faster on NVIDIA cards and makes trees change less visibly up close. The recommended stable version is still 2.1.8.
 
 Huatweni's Launcher combines **LMB (larp-more-better)** and **VODKA** in one Windows port. Pick a quality preset, check your system and launch from one window. The installer includes the launcher, engines and runtime support files, plus Huatweni's Menu. Bring your own legally obtained Xbox Series GDK game files.
 
