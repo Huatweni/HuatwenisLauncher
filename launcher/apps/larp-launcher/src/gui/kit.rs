@@ -317,10 +317,6 @@ impl AppState {
         let kr = 8. + 1.5 * h;
         p.rect(Rect::new(kx - kr, cy - kr, kr * 2., kr * 2.), TEXT, kr);
         p.text(value, track.right() + 16., cy + 5., bold(14.5), TEXT, true);
-        if id != 0 {
-            p.hit_slider(id, track.inset(0., -8.), kx);
-            self.ring(p, id, track.inset(-6., -8.));
-        }
     }
     /// Joined choices; the selected one is filled. Clicks arrive as `base_id + i`.
     pub(crate) fn segmented(&mut self, p: &mut Painter, base_id: u32, r: Rect, items: &[&str], sel: usize) {

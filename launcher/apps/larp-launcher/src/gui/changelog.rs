@@ -7,6 +7,19 @@ pub(crate) const CHANGELOG: u32 = 1070;
 /// (version, date, changes), newest first. The first entry is this build's version.
 pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
     (
+        "2.2.2-rc.1",
+        "26 Dec 2026",
+        &[
+            "New and experimental: the native PC renderer by Tequila can be installed from the launcher, under Settings, Expert. It is off by default and needs an NVIDIA RTX card.",
+            "The native PC renderer has our menu, overlay, settings window and theme, and uses the same saves, mods and keys.",
+            "Its first start is shorter: it prepares what the game really draws first. The rest is finished in the background after you close the game.",
+            "The volume slider for the game no longer jumps back when it is dragged past the end.",
+            "Restoring saves is safer: if it is interrupted, the next start puts the earlier saves back.",
+            "Downloads that were interrupted go on where they stopped.",
+            "Match Monitor finds the right resolution on screens that are a few pixels off 16:9.",
+        ],
+    ),
+    (
         "2.2.1",
         "26 Dec 2026",
         &[

@@ -839,6 +839,7 @@ impl AppState {
         match item {
             Item::Themes => theme_picker::grid_height(),
             Item::Head(_) => HEAD_H,
+            Item::Row(i) if ROWS[i].key == "native_renderer" => ROW_STRIDE + 106.,
             Item::Row(_) => ROW_STRIDE,
             Item::Warp => WARP_H,
         }
@@ -854,6 +855,7 @@ impl AppState {
                 let hh = Self::item_height(*item);
                 let id = match item {
                     Item::Themes => 0,
+                    Item::Row(i) if ROWS[*i].key == "native_renderer" && (INSTALL_NATIVE..=CLEAR_NATIVE).contains(&self.focus) => self.focus,
                     Item::Row(i) => ROW + *i as u32,
                     Item::Head(Section::Audio) if matches!(self.focus, MUSIC_START | MUSIC_LOAD) => self.focus,
                     Item::Warp => WARP_FG_OFF,
@@ -956,6 +958,23 @@ impl AppState {
         let row = ROWS[i];
         let id = ROW + i as u32;
         let r = Rect::new(x + LIST_X, top, LIST_W, ROW_H);
+        if row.key == "native_renderer" {
+            let root = &self.root;
+            let info = updater::native::manifest().map(|m| {
+                let state = if !updater::native::installed(root) { "Not installed" }
+                    else if updater::native::current(root, &m) { "Installed" }
+                    else { "Update needed - using Classic" };
+                format!("{state}   /   {} MiB download   /   {} GiB free needed for setup", m.size.div_ceil(1<<20), updater::native::space(root))
+            }).unwrap_or_else(|| "Local build".into());
+            label(p, &info, r.x + 16., top + 74., 14., CYAN);
+            label(p, "First start takes several minutes (about 7 on a fast PC). The rest finishes after you close the game.", r.x + 16., top + 96., 14., WHITE);
+            let mut left = r.x + 16.;
+            for (action, text) in self.native_buttons() {
+                let width = if action == INSTALL_NATIVE { 108. } else if action == REMOVE_NATIVE { 166. } else { 212. };
+                self.button(p, action, Rect::new(left, top + 109., width, 36.), text, false);
+                left += width + 8.;
+            }
+        }
         let enabled = self.enabled(i);
         let a = if enabled { 1. } else { 0.42 };
         let h = self.hover_t(id);
@@ -996,7 +1015,7 @@ impl AppState {
                 let f = ((v - min) as f32 / (max - min).max(1) as f32).clamp(0., 1.);
                 p.hit(id, Part::Row, r);
                 let shown = row.label(&raw);
-                self.slider(p, 0, track, f, &shown);
+                self.slider(p, id, track, f, &shown);
                 p.hit(id, Part::SliderTrack, track.inset(0., -6.));
             }
             Kind::Text => {
@@ -1033,7 +1052,7 @@ impl AppState {
                 // Long F10 ranges can have hundreds of levels. Keep the arrows for single steps.
                 if matches!(row.kind, Kind::Choice(values) if values.len() > 25) {
                     let track = Rect::new(control.x - 151., r.y + 24., 135., 12.);
-                    self.slider(p, 0, track, idx as f32 / (count - 1) as f32, "");
+                    self.slider(p, id, track, idx as f32 / (count - 1) as f32, "");
                     p.hit(id, Part::SliderTrack, track.inset(0., -6.));
                 }
             }

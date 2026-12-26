@@ -321,6 +321,7 @@ pub fn run(
     // More parallel-for batch contexts (prevents `int3` at title+0x8F67E7, LARP_JOBPOOL_SCALE=4)
     // and vehicle pool free-list cycle/OOB guards (prevents 30 s watchdog freeze, LARP_VEH_FREELIST_GUARD).
     crate::jobpool::install(&hash, image.base());
+    crate::phone_exposure::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::poolfix::install(&hash, image.base());
     crate::poolfull::install(&hash, image.base());
     // The frame's list of visible objects kept within its room.

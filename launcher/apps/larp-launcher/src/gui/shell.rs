@@ -222,7 +222,10 @@ impl AppState {
         if let Some(t) = &self.task {
             let n = t.progress.load(Ordering::Relaxed);
             let _ = n;
-            self.progress(p, Rect::new(sx, top + 62., 300., 3.), -1.);
+            let fraction = if t.label == "Preparing native shaders" {
+                launch::native_progress(&self.root).map(|p| p.done as f32 / p.total as f32)
+            } else { None };
+            self.progress(p, Rect::new(sx, top + 62., 300., 3.), fraction.unwrap_or(-1.));
         }
 
         // PLAY and its caret, bottom right.
@@ -308,6 +311,9 @@ impl AppState {
 
     fn status_line(&self) -> (String, String, Rgba) {
         if let Some(t) = &self.task {
+            if t.label == "Preparing native shaders" && let Some(p) = launch::native_progress(&self.root) {
+                return (format!("{}  {}%", t.label, p.done.saturating_mul(100) / p.total), p.message, TEXT);
+            }
             return (format!("{}…", t.label), "Please wait".into(), TEXT);
         }
         if self.launch.is_some() {

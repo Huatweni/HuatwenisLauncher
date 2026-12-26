@@ -40,6 +40,7 @@ pub struct UpdateApplyReport {
 
 pub fn start_setup(root: &Path, bytes: &[u8], expected: &str) -> Result<()> {
     ensure!(format!("{:x}", Sha256::digest(bytes)) == expected, "Setup SHA-256 mismatch");
+    native::stop_background(root)?;
     let dir = tempfile::Builder::new().prefix("Huatweni-Update-").tempdir()?;
     let exe = dir.path().join("Setup.exe");
     fs::write(&exe, bytes)?;
@@ -59,16 +60,28 @@ pub fn start_setup(root: &Path, bytes: &[u8], expected: &str) -> Result<()> {
 
 pub trait HttpClient {
     fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>>;
+
+    fn resume_bytes(&self, url: &str, max: usize, _part: &Path) -> Result<Vec<u8>> {
+        self.get_bytes(url, max)
+    }
 }
 
 /// Zero-dependency HTTP client backed by dynamic `winhttp.dll` FFI on Windows.
 pub struct WinHttpClient;
 
+#[path = "native_component.rs"]
+pub mod native;
+
 impl HttpClient for WinHttpClient {
+    #[cfg(windows)]
+    fn resume_bytes(&self, url: &str, max: usize, part: &Path) -> Result<Vec<u8>> {
+        winhttp_get(url, max, Some(part))
+    }
+
     fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>> {
         #[cfg(windows)]
         {
-            winhttp_get(url, max_bytes)
+            winhttp_get(url, max_bytes, None)
         }
         #[cfg(not(windows))]
         {
@@ -79,7 +92,7 @@ impl HttpClient for WinHttpClient {
 }
 
 #[cfg(windows)]
-fn winhttp_get(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
+fn winhttp_get(url: &str, max_bytes: usize, partial: Option<&Path>) -> Result<Vec<u8>> {
     use std::ffi::c_void;
     use windows::{
         Win32::{
@@ -248,8 +261,17 @@ fn winhttp_get(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
         ensure!(!h_req.is_null(), "WinHttpOpenRequest failed");
         let _g_req = HandleGuard(h_req, p_close);
 
+        let mut out = match partial {
+            Some(part) if part.try_exists()? => read(part, max_bytes as u64)?,
+            _ => Vec::new(),
+        };
+        let offset = out.len();
+        let range: Vec<u16> = if offset == 0 { Vec::new() } else {
+            format!("Range: bytes={offset}-\r\n").encode_utf16().collect()
+        };
+        let extra = if range.is_empty() { std::ptr::null() } else { range.as_ptr() };
         ensure!(
-            p_send(h_req, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) != 0,
+            p_send(h_req, extra, range.len() as u32, std::ptr::null(), 0, 0, 0) != 0,
             "WinHttpSendRequest failed"
         );
         ensure!(
@@ -270,9 +292,28 @@ fn winhttp_get(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
             ) != 0,
             "WinHttpQueryHeaders failed"
         );
-        ensure!(status == 200, "Unexpected HTTP status {status}");
-
-        let mut out = Vec::new();
+        let mut expected = None;
+        match status {
+            200 => out.clear(), // server ignored Range: start clean
+            206 if offset != 0 => {
+                let mut buf = [0u16; 128];
+                let mut len = std::mem::size_of_val(&buf) as u32;
+                // WINHTTP_QUERY_CONTENT_RANGE
+                ensure!(p_headers(h_req, 53, std::ptr::null(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut()) != 0,
+                    "Missing Content-Range");
+                expected = Some(range_total(&String::from_utf16(&buf[..len as usize / 2])?, offset, max_bytes)?);
+            }
+            416 if offset != 0 => {
+                fs::remove_file(partial.context("No partial download")?)?;
+                return winhttp_get(url, max_bytes, partial);
+            }
+            _ => bail!("Unexpected HTTP status {status}"),
+        }
+        let mut checkpoint = if let Some(path) = partial {
+            // Replace the directory entry first, never append through a pre-existing hard link.
+            atomic(path, &out)?;
+            Some(std::io::BufWriter::new(fs::OpenOptions::new().append(true).open(path)?))
+        } else { None };
         loop {
             let mut avail: u32 = 0;
             ensure!(
@@ -296,9 +337,74 @@ fn winhttp_get(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
             if got == 0 {
                 break;
             }
-            out.extend_from_slice(&chunk[..got as usize]);
+            let bytes = &chunk[..got as usize];
+            if let Some(file) = &mut checkpoint { file.write_all(bytes)?; }
+            out.extend_from_slice(bytes);
         }
+        if let Some(file) = &mut checkpoint { file.flush()?; }
+        ensure!(expected.is_none_or(|n| n == out.len()), "Download interrupted. Retry to resume.");
         Ok(out)
+    }
+}
+
+// Larp-More-Better 0.9.0: resume only a pinned asset, and require the exact suffix.
+fn range_total(header: &str, offset: usize, max: usize) -> Result<usize> {
+    let (range, total) = header.trim().strip_prefix("bytes ").and_then(|v| v.split_once('/')).context("Invalid Content-Range")?;
+    let (first, last) = range.split_once('-').context("Invalid byte range")?;
+    let total: usize = total.parse()?;
+    ensure!(first.parse::<usize>()? == offset && offset < total && total <= max
+        && last.parse::<usize>()?.checked_add(1) == Some(total), "Wrong download range");
+    Ok(total)
+}
+
+pub fn fetch_pinned(root: &Path, url: &str, expected: &str, max: usize, http: &dyn HttpClient) -> Result<Vec<u8>> {
+    ensure!(url.starts_with("https://") && expected.len() == 64 && expected.bytes().all(|v| v.is_ascii_hexdigit()),
+        "Invalid download URL or SHA-256");
+    let _guard = lock(root, ".huatweni-download.lock")?;
+    let part = inside(root, Path::new(&format!(".huatweni-{expected}.part")))?;
+    let bytes = if part.is_file() && pinned(&part, &expected.to_ascii_lowercase()).is_ok() {
+        read(&part, max as u64)?
+    } else {
+        http.resume_bytes(url, max, &part)?
+    };
+    if part.try_exists()? { fs::remove_file(part)?; }
+    ensure!(format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(expected), "Download SHA-256 mismatch. Retry for a fresh copy.");
+    Ok(bytes)
+}
+
+#[test]
+fn pinned_download_retries_from_a_saved_prefix_and_checks_the_final_hash() -> Result<()> {
+    struct Cut;
+    impl HttpClient for Cut {
+        fn get_bytes(&self, _: &str, _: usize) -> Result<Vec<u8>> { unreachable!() }
+        fn resume_bytes(&self, _: &str, _: usize, part: &Path) -> Result<Vec<u8>> {
+            if !part.exists() {
+                atomic(part, b"ab")?;
+                bail!("interrupted");
+            }
+            let mut prefix = fs::read(part)?;
+            prefix.push(b'c');
+            Ok(prefix)
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let hash = format!("{:x}", Sha256::digest(b"abc"));
+    let fetch = || fetch_pinned(dir.path(), "https://example.test/asset", &hash, 3, &Cut);
+    assert!(fetch().is_err());
+    assert_eq!(fetch()?, b"abc");
+    let path = dir.path().join(format!(".huatweni-{hash}.part"));
+    assert!(!path.exists());
+    fs::write(&path, b"XX")?;
+    assert!(fetch().is_err());
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[test]
+fn resume_requires_the_exact_remaining_range() {
+    assert_eq!(range_total("bytes 5-9/10", 5, 10).unwrap(), 10);
+    for header in ["bytes 4-9/10", "bytes 5-8/10", "bytes 5-10/11", "bytes 5-9/*", ""] {
+        assert!(range_total(header, 5, 10).is_err());
     }
 }
 
@@ -413,6 +519,7 @@ pub fn apply_staged_update(
     zip_bytes: &[u8],
     expected_sha256: Option<&str>,
 ) -> Result<UpdateApplyReport> {
+    native::stop_background(root)?;
     if let Some(expected) = expected_sha256 {
         let actual = format!("{:x}", Sha256::digest(zip_bytes));
         ensure!(

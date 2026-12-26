@@ -1345,8 +1345,8 @@ pub(crate) const ROWS: &[Row] = &[
     },
     Row {
         key: "native_renderer",
-        title: "Experimental: Native PC renderer",
-        help: "RTX only. First setup takes 30+ minutes and needs 11 GB free. Uses separate graphics settings. May stutter or fail on 8 GB cards. Falls back to Classic.",
+        title: "Native PC renderer (experimental)",
+        help: "RTX only. First start takes several minutes (about 7 on a fast PC, longer on others). The rest finishes in the background after you close the game. May stutter or fail on 8 GB cards. Falls back to Classic.",
         kind: Kind::Toggle,
         get: |c| flag(c.ui.native_renderer),
         set: |c, v| c.ui.native_renderer = on(v),

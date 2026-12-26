@@ -390,13 +390,67 @@ fn section_keys(a: &AppState, section: Section) -> Vec<&'static str> {
 }
 
 #[test]
+fn game_volume_drag_and_navigation_stop_at_the_ends() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut a = app(dir.path())?;
+    a.goto(Page::Audio);
+    frame(&mut a)?;
+    let id = row_id("game_volume");
+    let r = a.hits.iter().find(|h| h.node == id && h.part == Part::SliderTrack).unwrap().rect;
+    let y = r.y + r.h / 2.;
+    a.input(Input::Down(r.x + 0.8 * r.w, y))?;
+    assert_eq!(a.cfg.overrides["LARP_AUDIO_VOLUME"], "240");
+    a.input(Input::Move(r.right() + 40., y))?;
+    a.input(Input::Up(r.right() + 40., y))?;
+    for (mode, input) in [(InputMode::Keyboard, Input::Key(39)), (InputMode::Gamepad, Input::Pad(8))] {
+        a.mode = mode;
+        a.focus = id;
+        a.input(input)?;
+        assert_eq!(a.cfg.overrides["LARP_AUDIO_VOLUME"], "300");
+    }
+    a.input(Input::Down(r.right() - 1., y))?;
+    a.input(Input::Up(r.x - 20., y))?;
+    assert_eq!(a.cfg.overrides["LARP_AUDIO_VOLUME"], "0");
+    Ok(())
+}
+
+#[test]
+fn native_controls_reflect_installation_and_keep_delete_separate() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut a = app(root)?;
+    a.hw.vendor = Some(0x10de);
+    a.hw.gpu = Some("NVIDIA GeForce RTX 3080".into());
+    a.goto(Page::Expert);
+    let Some(m) = updater::native::manifest() else { return Ok(()) };
+    frame(&mut a)?;
+    assert!(a.hits.iter().any(|h| h.node == INSTALL_NATIVE));
+    fs::create_dir_all(root.join("bin"))?;
+    fs::File::create(root.join("bin/huatweni-native.exe"))?.set_len(m.size as u64)?;
+    assert!(!a.native_buttons().iter().any(|b| b.0 == PREP_NATIVE));
+    fs::write(root.join("bin/huatweni-native.json"), serde_json::to_vec(&m)?)?;
+    fs::create_dir_all(root.join("data/native"))?;
+    fs::write(root.join("data/native/render.pack"), b"fixture")?;
+    frame(&mut a)?;
+    for id in INSTALL_NATIVE..=CLEAR_NATIVE {
+        assert!(a.hits.iter().any(|h| h.node == id), "missing button {id}");
+    }
+    click(&mut a, REMOVE_NATIVE)?;
+    assert_eq!(a.native_confirm, Some(REMOVE_NATIVE));
+    click(&mut a, CLEAR_NATIVE)?;
+    assert_eq!(a.native_confirm, Some(CLEAR_NATIVE));
+    assert!(a.task.is_none());
+    Ok(())
+}
+
+#[test]
 fn native_renderer_requires_local_helper_and_rtx() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut a = app(dir.path())?;
     let i = key("native_renderer");
     a.hw.vendor = Some(0x10de);
     a.hw.gpu = Some("NVIDIA GeForce RTX 3080".into());
-    assert!(!a.visible(i));
+    assert_eq!(a.visible(i), updater::native::manifest().is_some());
     fs::create_dir_all(dir.path().join("bin"))?;
     fs::write(dir.path().join("bin/huatweni-native.exe"), b"fixture")?;
     assert!(a.visible(i));

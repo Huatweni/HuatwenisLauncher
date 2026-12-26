@@ -121,7 +121,10 @@ fn quality(render: [u32; 2], output: [u32; 2]) -> &'static str {
         (1.0 / 3.0, "Ultra perf."),
     ] {
         let (w, h) = super::scaled_size(output[0] as i32, output[1] as i32, scale);
-        if render == [w as u32, h as u32] {
+        if render == [w as u32, h as u32] || (scale == 1.0 / 3.0 && {
+            let (w, h) = super::exact_size(super::DLSS, output[0] as i32, output[1] as i32, scale);
+            render == [w as u32, h as u32]
+        }) {
             return label;
         }
     }

@@ -140,7 +140,8 @@ fn expected_render_for_asked(asked: u64, output: [u32; 2]) -> Option<[u32; 2]> {
     if !scale.is_finite() || scale <= 0.0 {
         return None;
     }
-    let (w, h) = scaled_size(
+    let (w, h) = size_for_mode(
+        upscaler_of(asked),
         output[0] as i32,
         output[1] as i32,
         lit_scale(output[0] as i32, output[1] as i32, scale),
@@ -539,9 +540,10 @@ pub fn answers() -> bool {
 /// The render size on the path DLSS or FSR answers for an output of `width` x
 /// `height`: the scale taken of it ([`scaled_size`]).
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let asked = f64::from(f32::from_bits(taken() as u32));
+    let selected = taken();
+    let asked = f64::from(f32::from_bits(selected as u32));
     let scale = lit_scale(width, height, asked);
-    let size = scaled_size(width, height, scale);
+    let size = size_for_mode(upscaler_of(selected), width, height, scale);
     let next_effective = if scale < asked { (scale as f32).to_bits() } else { SCALE_NOT_TAKEN };
     if EFFECTIVE_SCALE.swap(next_effective, Relaxed) != next_effective {
         crate::sampler::render_scale_changed();
@@ -568,6 +570,37 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
 fn lit_scale(width: i32, height: i32, scale: f64) -> f64 {
     let longest = f64::from(width.max(height).max(1));
     scale.min(f64::from(MAX_TILES * GRID) / longest)
+}
+
+// Larp-More-Better 0.9.0: DLSS Ultra Performance wants one third of
+// each side. Keep this opt-in until non-tile-aligned surfaces are flight tested.
+fn size_for_mode(mode: u32, width: i32, height: i32, scale: f64) -> (i32, i32) {
+    static EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *EXACT.get_or_init(|| std::env::var("LARP_DLSS_EXACT_THIRD").as_deref() == Ok("1")) {
+        exact_size(mode, width, height, scale)
+    } else {
+        scaled_size(width, height, scale)
+    }
+}
+
+fn exact_size(mode: u32, width: i32, height: i32, scale: f64) -> (i32, i32) {
+    if matches!(mode, DLSS | DLSS_RR) && scale as f32 == 1.0 / 3.0 {
+        let third = |side: i32| (side.saturating_add(1) / 3).clamp(1, MAX_TILES * GRID);
+        return (third(width), third(height));
+    }
+    scaled_size(width, height, scale)
+}
+
+#[test]
+fn ultra_performance_only_rounds_dlss_to_the_nearest_third() {
+    let third = f64::from(1.0f32 / 3.0);
+    for mode in [DLSS, DLSS_RR] {
+        assert_eq!(exact_size(mode, 3440, 1440, third), (1147, 480));
+        assert_eq!(exact_size(mode, 2560, 1440, third), (853, 480));
+        assert_eq!(exact_size(mode, 3840, 2160, third), (1280, 720));
+        assert_eq!(exact_size(mode, 3440, 1440, 0.5), scaled_size(3440, 1440, 0.5));
+    }
+    assert_eq!(exact_size(FSR, 3440, 1440, third), scaled_size(3440, 1440, third));
 }
 
 /// Each side `scale` of the output's, to the nearest line of the title's

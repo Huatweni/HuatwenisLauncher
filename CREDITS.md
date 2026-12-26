@@ -43,7 +43,24 @@ Version 2.1.9 adapts from v2.PINA.42 and v2.PINA.43: table copies told apart by 
 
 ## Tequila
 
-The optional local helper uses [Tequila 0.7.0](https://github.com/recompdev/tequila/releases/tag/v0.7.0) by recompdev, including native work from Hustler by CoinTosser and Darner by C-GDev (GPL-3.0-or-later). Its source archive includes the licence and attribution. Our launcher adds a separate work folder, an RTX check and a return to Classic. Tequila also inspired the frame generation camera control and extra frame rate choices.
+### The native PC renderer
+
+The experimental native PC renderer in version 2.2.2 **is Tequila's**. We thank [Tequila](https://github.com/recompdev/tequila) by **recompdev**, **Xmarc** and its contributors (GPL-3.0-or-later) for building it and sharing it openly. Our download is a changed build of [Tequila 0.7.1](https://github.com/recompdev/tequila/releases/tag/v0.7.1); the complete source is on our branch [native-2.2.2-rc.1](https://github.com/Huatweni/HuatwenisLauncher/tree/native-2.2.2-rc.1), with Tequila's licence and its full list of credits (`ATTRIBUTION.md`).
+
+It grew from these projects, all GPL-3.0-or-later, as Tequila names them:
+
+- **Hustler** by CoinTosser: the game as a Windows program with its own Direct3D 12 renderer, input, sound and system parts, and the binding planner of its converter.
+- **Darner** by TrustNo1 and C-GDev: the tools that make the program, the shader pack and the pipeline list from the player's own files, the return to the classic version, and most of the settings, DLSS, Ray Reconstruction, frame generation, Reflex, HDR and Frame Warp parts.
+- **LarpSandwich Native** by MochaMishu: the idea of a list of often drawn pipelines, driver compile threads on one core, even steps between generated pictures, XeSS frame generation (by way of MrEikka's jaxe) and ordinary memory for cards without Resizable BAR.
+- **VI-Ultrawide** by outcome: ultrawide support. **PadLights** by WaterFB: controller light colours. **VIrage**: the benchmark harness.
+- **Ememas07**, **CubanLegend**, **Katkat95**, **moistman7**, **SPIN0ZAi** and the others Tequila lists for controller, launcher, frame rate and ultrawide work.
+- [Opus](https://opus-codec.org/) 1.5.2 (BSD-3-Clause).
+
+What we added: our menu, overlay, windows, sounds and theme, our mod menu, Discord status and key layout, the install button, and a shorter first start that makes the pipelines the game really draws with first and the rest after you close it.
+
+### Ported parts
+
+Tequila also inspired the frame generation camera control and extra frame rate choices.
 
 Thanks to [Tequila](https://github.com/recompdev/tequila) by recompdev and its contributors (GPL-3.0-or-later). Version 2.2.1 adapts from v0.6.0 the patience of the game's save while another program has its files open. The idea of the settings window with tabs in the game is theirs too; ours is our own code. The engine takes from it leaving out Reflex's sleep while unlocked DLSS frame generation runs, the steady edge of the sun's shadow, the guard for scripts that read a missing object (first in LinkoArts' fork and in VODKA v0.9.1) and the guard for the parachute mission. The places where the game chooses a tree's 3D model are from larp-more-better v0.8.1 as Tequila carries them; how far trees stay 3D models is our own work.
 

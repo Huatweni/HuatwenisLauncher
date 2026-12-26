@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 
 pub mod home;
+pub(crate) mod transaction;
 
 const PICK_GAME_FIRST: &str = "Select your game folder first, then import saves";
 
@@ -464,6 +465,7 @@ pub fn import_saves(
     merge: bool,
 ) -> Result<ImportResult> {
     let saves_rel = import_destination(title_id)?;
+    let _guard = transaction::guard(root, title_id)?;
     let dst_saves = inside(root, &saves_rel)?;
     if !is_zip(source) {
         ensure!(
@@ -540,13 +542,12 @@ fn import_dir(
     merge: bool,
 ) -> Result<ImportResult> {
     ensure_apart(from, target)?;
-    let mut result = ImportResult {
-        backup_dir: backup_saves(root, title_id)?,
-        ..Default::default()
-    };
+    let live = inside(root, &import_destination(title_id)?)?;
+    let staging = transaction::stage(&live)?;
+    let mut result = ImportResult::default();
     copy_tree_no_links(
         from,
-        target,
+        &staging.path().join(target.strip_prefix(&live)?),
         // An import keeps this install's files and game settings; a restore brings back
         // everything. Either way a save goes in above the local version, or the game drops it.
         Merge { keep_files: merge, containers: true, keep_settings: merge },
@@ -554,6 +555,7 @@ fn import_dir(
         &mut result.skipped_existing,
         &mut result.total_bytes,
     )?;
+    result.backup_dir = transaction::publish(&live, staging)?;
     Ok(result)
 }
 
@@ -790,6 +792,7 @@ pub fn restore_backup(root: &Path, title_id: &str, backup_dir: &Path) -> Result<
     ensure!(discover::valid_title_id(title_id), "Invalid title ID");
     let backups_root = inside(root, Path::new(&format!("data/{title_id}/save-backups")))?
         .canonicalize()?;
+    let _guard = transaction::guard(root, title_id)?;
     let canon_b = backup_dir.canonicalize()?;
     ensure!(
         canon_b.parent() == Some(backups_root.as_path()),

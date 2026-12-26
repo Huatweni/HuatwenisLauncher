@@ -119,6 +119,11 @@ fn row_choices(a: &AppState, i: usize) -> Vec<(ChoiceInput, String)> {
                 (ChoiceInput::Slide(fraction), value.to_string())
             })
             .collect(),
+        Kind::Choice(values) if values.len() > 25 => values.iter().enumerate()
+            .map(|(i, (v, _))| {
+                let fraction = (i as f32 / (values.len() - 1) as f32).clamp(0.0001, 0.9999);
+                (ChoiceInput::Slide(fraction), v.to_string())
+            }).collect(),
         Kind::Text => vec![
             (
                 ChoiceInput::Type("ab12cd34, WXYZ9876"),

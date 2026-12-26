@@ -28,6 +28,25 @@ pub fn read_prewarm_progress(root: &Path) -> Option<PrewarmProgress> {
     serde_json::from_slice(&bytes).ok()
 }
 
+pub fn native_progress(root: &Path) -> Option<PrewarmProgress> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut log = fs::File::open(inside(root, Path::new("logs/native-start.log")).ok()?).ok()?;
+    let len = log.metadata().ok()?.len();
+    log.seek(SeekFrom::Start(len.saturating_sub(8192))).ok()?;
+    let mut bytes = vec![];
+    log.take(8192).read_to_end(&mut bytes).ok()?;
+    String::from_utf8_lossy(&bytes).lines().rev().find_map(|line| {
+        let (fraction, message) = line.strip_prefix("PROGRESS ")?.split_once(' ')?;
+        let (done, total) = fraction.split_once('/')?;
+        let total = total.parse::<u32>().ok()?;
+        (total > 0).then_some(PrewarmProgress {
+            phase: "Preparing native shaders".into(),
+            done: done.parse::<u32>().ok()?.min(total),
+            total, message: message.to_string(), pid: 0,
+        })
+    })
+}
+
 fn same_installation(root: &Path, image: Option<&Path>) -> Result<bool> {
     let Some(path) = image.and_then(|p| p.canonicalize().ok()) else {
         eprintln!("warning: running game image could not be identified");
@@ -67,7 +86,7 @@ pub fn ensure_idle(root: &Path) -> Result<()> {
         let n = p.name().to_string_lossy().to_ascii_lowercase();
         if matches!(
             n.as_str(),
-            "larp.exe" | "larp-znver5.exe" | "larp-alderlake.exe" | "larp-beer-rr.exe" | "larp"
+            "larp.exe" | "larp-znver5.exe" | "larp-alderlake.exe" | "larp-beer-rr.exe" | "larp" | "huatweni-native.exe" | "tequila-native.exe"
         ) {
             // The read-only profile/cpu-variant queries use the same executable as the game.
             if p.cmd()
@@ -479,6 +498,7 @@ fn prepare(
     let mut r = discover::verify_for_launch_with_options(root, force_v3)?;
     let _lock =
         lock(root, ".launcher-start.lock").context("Another launch or save is in progress")?;
+    updater::native::stop_background(root)?;
     ensure_idle(root)?;
     if root.join("settings-backup/pending.json").try_exists()? {
         store::recover_for_play(root)?;
@@ -906,7 +926,7 @@ pub fn preload_shaders(root: &Path, facts: Option<&str>) -> Result<i32> {
 fn native_options(root: &Path, cfg: &LmbConfig, screen: Option<&str>) -> Map<String> {
     let g = &cfg.graphics;
     let mut out = Map::new();
-    if let Some(size) = frontier::display_resolution(&cfg.display.resolution, screen, cfg.effective_console() == "series-s") {
+    if let Some(size) = frontier::display_resolution(&cfg.display.resolution, screen, false) {
         out.insert("LARP_RESOLUTION".into(), size);
     }
     let up: &str = match g.upscaler.as_str() {
@@ -915,11 +935,64 @@ fn native_options(root: &Path, cfg: &LmbConfig, screen: Option<&str>) -> Map<Str
         _ => "off",
     };
     let scale = match g.upscaler_mode.as_str() {
-        "perf" => "performance",
-        "ultra-perf" => "ultra performance",
-        "ultra-quality" => "ultra quality",
-        v => v,
+        "perf" => "0.5",
+        "ultra-perf" => "0.33333333",
+        "ultra-quality" => "0.77",
+        "balanced" => "0.58",
+        "native" => "1",
+        _ => "0.66666667",
     };
+    let d = &cfg.display;
+    for (name, value) in [
+        ("LARP_HDR", if d.hdr { "on" } else { "off" }.to_owned()),
+        ("LARP_HDR_PAPER_WHITE", d.hdr_paper_white.clamp(80, 500).to_string()),
+        ("LARP_HDR_BRIGHTNESS", d.hdr_brightness.clamp(0.25, 4.).to_string()),
+        ("LARP_HDR_PEAK_NITS", d.hdr_peak_nits.min(10000).to_string()),
+        ("LARP_VSYNC", u8::from(d.vsync).to_string()),
+        ("HUATWENI_SETTINGS_SEED", "1".into()),
+        ("LARP_MNK", u8::from(cfg.controls.kbm_enabled).to_string()),
+        ("LARP_DS_HAPTICS", u8::from(cfg.controls.ds_haptics).to_string()),
+        ("LARP_DS_TRIGGERS", u8::from(cfg.controls.ds_triggers).to_string()),
+        ("LARP_PERF_OVERLAY", cfg.ui.perf_overlay.clone()),
+        ("LARP_PANEL_COLOR", cfg.ui.panel_color.clone()),
+        ("LARP_MENU_KEY", "F10".into()),
+        ("LARP_PANEL_KEY", "F9".into()),
+        ("LARP_SHOT_KEY", "F11".into()),
+        ("LARP_DS_SPEAKER", u8::from(cfg.controls.ds_speaker).to_string()),
+        ("LARP_REFLEX", match g.reflex.as_str() { "on" => "on", "boost" => "boost", _ => "off" }.to_owned()),
+        ("HUATWENI_ROOT", root.to_string_lossy().into_owned()),
+        ("HUATWENI_VERSION", env!("CARGO_PKG_VERSION").to_owned()),
+        ("LARP_MODS_DIR", root.join("mods").to_string_lossy().into_owned()),
+    ] {
+        out.insert(name.into(), value);
+    }
+    if d.frame_rate > 0 {
+        out.insert("LARP_FRAME_RATE".into(), d.frame_rate.min(1000).to_string());
+    }
+    for (name, text, min) in [
+        ("LARP_DRAW_SCALE", &g.view_distance, 0.2),
+        ("LARP_CROWD_DENSITY", &g.crowd_density, 0.),
+        ("LARP_TRAFFIC_DENSITY", &g.traffic_density, 0.),
+    ] {
+        let n = text.trim_end_matches('%').parse::<f32>().unwrap_or(1.);
+        let part = if text.ends_with('%') { n / 100. } else { n };
+        if part.is_finite() { out.insert(name.into(), part.clamp(min, 1.5).to_string()); }
+    }
+    if let Some(lang) = g.game.get("language").filter(|v| !matches!(v.as_str(), "" | "default")) {
+        out.insert("LARP_LANGUAGE".into(), lang.clone());
+    }
+    for (name, on) in [("LARP_DEPTH_OF_FIELD", g.depth_of_field), ("LARP_VIGNETTE", g.vignette), ("LARP_HEAT_HAZE", g.heatwave)] {
+        out.insert(name.into(), if on { "on" } else { "off" }.into());
+    }
+    if let Some(blur) = g.game.get("motion_blur").filter(|v| matches!(v.as_str(), "on" | "off")) {
+        out.insert("HUATWENI_MOTION_BLUR".into(), blur.clone());
+    }
+    if matches!(g.sharpen_mode.as_str(), "rcas" | "cas") {
+        out.insert("LARP_SHARPENER".into(), g.sharpen_mode.clone());
+    }
+    if let Some(n) = g.game.get("upscaler_sharpening").and_then(|v| v.parse::<f32>().ok()).filter(|n| (0. ..=1.).contains(n)) {
+        out.insert("LARP_SHARPENING".into(), n.to_string());
+    }
     out.insert("LARP_UPSCALER".into(), up.into());
     out.insert("LARP_UPSCALER_SCALE".into(), scale.into());
     out.insert("LARP_RR".into(), if g.upscaler == "dlss-rr" { "on" } else { "off" }.into());
@@ -939,6 +1012,71 @@ fn native_options(root: &Path, cfg: &LmbConfig, screen: Option<&str>) -> Map<Str
 }
 
 #[test]
+fn native_settings_follow_tequila_071_parser_domains() {
+    let mut cfg = LmbConfig::default();
+    for mode in ["ultra-perf", "perf", "balanced", "quality", "ultra-quality", "native"] {
+        cfg.graphics.upscaler_mode = mode.into();
+        let vars = native_options(Path::new("."), &cfg, None);
+        let ratio = vars["LARP_UPSCALER_SCALE"].parse::<f64>().unwrap();
+        assert!((0.33..=1.).contains(&ratio));
+        if mode == "balanced" { assert_eq!(ratio, 0.58); }
+    }
+    for value in ["0%", "10%", "25%", "40%", "50%", "65%", "75%", "85%", "100%", "125%", "150%"] {
+        cfg.graphics.crowd_density = value.into();
+        cfg.graphics.traffic_density = value.into();
+        let vars = native_options(Path::new("."), &cfg, None);
+        for key in ["LARP_CROWD_DENSITY", "LARP_TRAFFIC_DENSITY"] {
+            let ratio = vars[key].parse::<f32>().unwrap();
+            assert!((0.0..=1.5).contains(&ratio));
+            assert_eq!(ratio, value.trim_end_matches('%').parse::<f32>().unwrap() / 100.);
+        }
+    }
+    for v in ["0.75","0.80","1.00","1.25","1.50","2.00","3.00","4.00"] {
+        cfg.graphics.view_distance = v.into();
+        let vars = native_options(Path::new("."), &cfg, None);
+        assert!((0.2..=1.5).contains(&vars["LARP_DRAW_SCALE"].parse::<f32>().unwrap()));
+    }
+    for v in ["off", "dlss", "dlss-rr", "fsr", "xess"] {
+        cfg.graphics.upscaler = v.into();
+        for generator in ["dlss", "fsr", "xess"] {
+            cfg.graphics.frame_generator = generator.into();
+            for generation in ["off", "2x", "3x", "4x", "5x", "6x"] {
+                cfg.graphics.frame_generation = generation.into();
+                let vars = native_options(Path::new("."), &cfg, None);
+                assert!(matches!(vars["LARP_FRAME_GENERATION"].as_str(), "off" | "2x" | "3x" | "4x"));
+                assert!(matches!(vars["LARP_UPSCALER"].as_str(), "off" | "dlss" | "fsr" | "xess"));
+                assert!(matches!(vars["LARP_HDR"].as_str(), "off" | "on"));
+                assert!(matches!(vars["LARP_REFLEX"].as_str(), "off" | "on" | "boost"));
+            }
+        }
+    }
+}
+
+#[test]
+fn native_progress_ignores_partial_lines() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::create_dir(dir.path().join("logs"))?;
+    fs::write(dir.path().join("logs/native-start.log"), "text\nPROGRESS 9/20 Shader conversion\nPROGRESS 0/0 reset\nPROGRESS 10/")?;
+    let p = native_progress(dir.path()).unwrap();
+    assert_eq!((p.done, p.total, p.message.as_str()), (9, 20, "Shader conversion"));
+    Ok(())
+}
+
+#[test]
+fn native_takes_the_picture_effects_along() {
+    let mut cfg = LmbConfig::default();
+    (cfg.graphics.depth_of_field, cfg.graphics.vignette, cfg.graphics.heatwave) = (false, true, false);
+    cfg.graphics.sharpen_mode = "rcas".into();
+    cfg.graphics.game.insert("motion_blur".into(), "off".into());
+    cfg.graphics.game.insert("upscaler_sharpening".into(), "0.2".into());
+    let vars = native_options(Path::new("."), &cfg, None);
+    let got = ["LARP_DEPTH_OF_FIELD", "LARP_VIGNETTE", "LARP_HEAT_HAZE", "LARP_SHARPENER", "LARP_SHARPENING", "HUATWENI_MOTION_BLUR"].map(|k| vars[k].as_str());
+    assert_eq!(got, ["off", "on", "off", "rcas", "0.2", "off"]);
+    cfg.graphics.game.insert("motion_blur".into(), "default".into());
+    assert!(!native_options(Path::new("."), &cfg, None).contains_key("HUATWENI_MOTION_BLUR"));
+}
+
+#[test]
 fn native_maps_supported_generation_only() {
     let mut cfg = LmbConfig::default();
     cfg.graphics.upscaler = "dlss-rr".into();
@@ -954,15 +1092,47 @@ fn native_maps_supported_generation_only() {
     assert_eq!(native_options(Path::new("."), &cfg, Some("2560x1440"))["LARP_FRAME_GENERATION"], "off");
 }
 
+/// The native renderer always takes the larger console's settings. With the smaller one's it leaves out the light that
+/// walls and ground throw back: shadows and skin go nearly black. Classic shows that light with either choice.
+fn native_args(args: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = args.iter().take(5).cloned().collect();
+    if let Some(at) = out.iter().position(|a| a == "--console").filter(|at| at + 1 < out.len()) {
+        out[at + 1] = "series-x".into();
+    }
+    out
+}
+
+#[test]
+fn native_keeps_the_light_of_the_larger_console() {
+    let mut cfg = LmbConfig::default();
+    cfg.meta.console = "series-s".into();
+    cfg.display.resolution = "2560x1600".into();
+    let title = if cfg!(windows) { "C:\\game" } else { "/game" };
+    let classic = args_v07(Path::new("."), Path::new(title), &cfg).unwrap();
+    assert_eq!(classic[3..5], ["--console", "series-s"]);
+    assert_eq!(native_args(&classic), ["run", title, "--execute", "--console", "series-x"]);
+    assert_eq!(native_options(Path::new("."), &cfg, None)["LARP_RESOLUTION"], "2560x1600");
+}
+
 // Only the helper's explicit fallback exit may restart a completed process.
 fn try_native(root: &Path, args: &[String], vars: &Map<String>, overrides: &Map<String>) -> Result<i32> {
     let helper = root.join("bin/huatweni-native.exe");
     ensure!(helper.is_file(), "Native helper is missing. Install the native components first.");
+    let _verified = updater::native::verify(root)?;
     let dir = root.join("data/native");
     fs::create_dir_all(&dir)?;
-    let needed = if dir.join("render.pack").is_file() { 5 } else { 11 };
+    let needed = updater::native::space(root);
     ensure!(fs2::available_space(&dir)? >= needed << 30, "Native needs {needed} GiB free on the launcher drive.");
     let mut values = vars.clone();
+    if let Some(cache) = vars.get("LARP_CACHE_DIR") {
+        let pipelines = Path::new(cache).join("pipelines/created-pipelines.bin");
+        if pipelines.is_file() {
+            values.insert("HUATWENI_CLASSIC_PIPELINES".into(), pipelines.canonicalize()?.to_string_lossy().into_owned());
+        }
+    }
+    if values.get("LARP_CORES").is_some_and(|s| !matches!(s.as_str(), "auto" | "ccd" | "split" | "fast" | "no-lpe" | "primary" | "title" | "free")) {
+        values.insert("LARP_CORES".into(), "fast".into());
+    }
     let data = vars.get(crate::saves::home::ENGINE).or_else(|| vars.get("LARP_DATA_DIR"))
         .cloned().unwrap_or_else(|| root.join("data").to_string_lossy().into_owned());
     values.insert("LARP_DATA_DIR".into(), data);
@@ -987,7 +1157,7 @@ fn try_native(root: &Path, args: &[String], vars: &Map<String>, overrides: &Map<
     clean(&log)?;
     clean(&err)?;
     let files = (fs::File::create(&log)?, fs::File::create(err)?);
-    let mut child = spawn(root, &helper, &args[..5], &values, overrides, files)?;
+    let mut child = spawn(root, &helper, &native_args(args), &values, overrides, files)?;
     let code = match child.wait() {
         Ok(code) => code,
         Err(err) => {
@@ -1002,6 +1172,20 @@ fn try_native(root: &Path, args: &[String], vars: &Map<String>, overrides: &Map<
         anyhow::bail!("{reason}");
     }
     Ok(code)
+}
+
+pub fn prepare_native(root: &Path, hw: &discover::Hardware) -> Result<()> {
+    ensure!(updater::native::manifest().is_some(), "Preparation needs the matching native download");
+    let plan = preflight(root, hw)?;
+    ensure!(plan.use_v07, "Native preparation needs the current engine");
+    let cfg = store::load_lmb(root)?;
+    let mut vars = native_options(&plan.base, &cfg, plan.screen.as_deref());
+    vars.extend(plan.vars.clone());
+    vars.insert("HUATWENI_PREPARE_ONLY".into(), "1".into());
+    fs::create_dir_all(root.join("logs"))?;
+    let code = try_native(&plan.base, &plan.argv, &vars, &plan.env)?;
+    ensure!(code == 0, "Shader preparation stopped. See logs/native-start.log");
+    Ok(())
 }
 
 fn play_inner(
@@ -1098,6 +1282,11 @@ fn play_inner(
     if !larp_settings::theme::is_builtin(palette.id) {
         vars.insert("LARP_UI_PALETTE".into(), larp_settings::theme::to_theme_file(palette));
     }
+    // A restore may have lost power between moving out the old saves and publishing the new set.
+    let saves_home = crate::saves::home::home(root);
+    let _saves_guard = if !preload && discover::valid_title_id(&title_id) && saves_home.is_dir() {
+        Some(crate::saves::transaction::guard(&saves_home, &title_id)?)
+    } else { None };
     // Last, with the start lock held and no game of this folder running.
     if !env.contains_key("LARP_DATA_DIR") && !env.contains_key(crate::saves::home::ENGINE) {
         match crate::saves::home::settle(root).and_then(|done| Ok((done, crate::saves::home::ready(root)?))) {
@@ -1139,6 +1328,7 @@ fn play_inner(
             }
         }
     }
+    updater::native::stop_background(root)?;
     let mut child = match spawn(root, &r.exe, &argv, &vars, &env, files) {
         Ok(child) => child,
         Err(e) => {
@@ -1359,6 +1549,9 @@ mod win {
             let job = OwnedHandle::from_raw_handle(CreateJobObjectW(None, None)?.0);
             let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if exe.ends_with("huatweni-native.exe") {
+                limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+            }
             SetInformationJobObject(
                 HANDLE(job.as_raw_handle()),
                 JobObjectExtendedLimitInformation,
