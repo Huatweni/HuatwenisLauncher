@@ -49,6 +49,19 @@ Start with frame generation off and choose a preset that keeps normal gameplay s
 
 Check **System > Runtimes** and **Overview**, then restart the game after changing the upscaler or frame generation. If motion looks unstable, compare the same scene with frame generation off.
 
+## Experimental: native PC renderer
+
+The launcher normally runs the console version of the game and translates what it does while you play (**Classic**). The native PC renderer makes a Windows program from your own copy of the game and runs that instead. It is made by [Tequila](https://github.com/recompdev/tequila) and wears our menu, overlay and settings here.
+
+- **Off by default, and experimental.** Expect rough edges. Classic stays the version we recommend.
+- **For NVIDIA RTX cards only.** It needs about 11 GB of free space.
+- **To try it:** open **Settings > Expert**, install **Native PC renderer (experimental)** and switch it on. The download is a separate file, checked against a pinned SHA-256 hash.
+- **The first start takes several minutes** while your PC converts the shaders from your own game files. More shaders are finished in the background after you close the game. Later starts are fast.
+- **You can go back at any time.** Both versions use the same saves. If the native version cannot start, the launcher starts Classic and tells you why.
+- Some graphics settings only work in Classic.
+
+It currently comes with the test build [2.2.2-rc.1](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v2.2.2-rc.1), not with the stable version. Thank you to recompdev and the Tequila contributors, and to the projects it grew from: Hustler, Darner and LarpSandwich Native. See the [credits](CREDITS.md#tequila).
+
 ## Huatweni's Menu
 
 Huatweni's Menu ships with the launcher: Setup, the full ZIP and the update ZIP all include it, and it is on by default. In the game, press **F4**, or hold **RB** and press **D-pad left** on a controller. It is built on [Kerosene](CREDITS.md) and follows your launcher theme.
