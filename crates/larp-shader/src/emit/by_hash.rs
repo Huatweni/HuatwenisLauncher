@@ -73,7 +73,37 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     CODE.iter()
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
+        // digest:scoped-begin (see build.rs)
+        .chain(lamp_contact_rules(len, fnv))
+    // digest:scoped-end
 }
+
+// digest:scoped-begin (see build.rs)
+/// The contact shadows of lamps left out ([`lamp_contact_left_out`]): the branch past the march
+/// through the screen's depth of each `CS_GenerateShadowMasks*` program, taken always.
+const LAMP_CONTACT: &[Code] = include!("by_hash/lamp_contact.rs");
+
+/// `LARP_LAMP_CONTACT_SHADOWS`: an off word leaves the march out of the programs of
+/// [`LAMP_CONTACT`]. Unset, it is out while an upscaler of the host's is asked for: the march
+/// moves at random with every frame, and only the title's own upscaler averages that away.
+fn lamp_contact_left_out() -> bool {
+    static OUT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OUT.get_or_init(|| {
+        let word = |name| std::env::var(name).ok().map(|v| v.trim().to_ascii_lowercase());
+        let off = |v: &str| matches!(v, "0" | "off" | "false" | "no" | "none" | "title");
+        match word("LARP_LAMP_CONTACT_SHADOWS").filter(|v| !matches!(v.as_str(), "" | "auto" | "default")) {
+            Some(v) => off(&v),
+            None => word("LARP_UPSCALER").is_some_and(|v| !v.is_empty() && !off(&v)),
+        }
+    })
+}
+
+/// The rules of [`LAMP_CONTACT`] for the program of this key, while the march is left out.
+fn lamp_contact_rules(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
+    let rules: &'static [Code] = if lamp_contact_left_out() { LAMP_CONTACT } else { &[] };
+    rules.iter().filter(move |r| r.len == len && r.fnv == fnv)
+}
+// digest:scoped-end
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
 /// this host.
@@ -1158,6 +1188,71 @@ fn feed_override(tv: Option<tune_table::ShaderTuneVec>, f: &mut Feed) -> bool {
     true
 }
 
+// digest:scoped-begin (see build.rs)
+/// The road material, unless `LARP_ROAD_NORMALS=0`.
+pub(super) fn road_normals(hash: u64) -> Option<u8> {
+    static LEVELS: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    if hash != 0xd4f7_cbbb_f181_e452 {
+        return None;
+    }
+    *LEVELS.get_or_init(|| match std::env::var("LARP_ROAD_NORMALS").as_deref().map(str::trim) {
+        Ok("0") => None,
+        Ok(v) => Some(v.parse().ok().filter(|n| (1..=3).contains(n)).unwrap_or(ROAD_NORMAL_LEVELS)),
+        Err(_) => Some(ROAD_NORMAL_LEVELS),
+    })
+}
+
+/// How many levels softer the road's normals are read than the title's sharpened read.
+const ROAD_NORMAL_LEVELS: u8 = 3;
+
+/// The programs that draw the shadows of lamps and headlights into the screen's masks
+/// (`CS_GenerateShadowMasks*`, in the order of [`LAMP_CONTACT`]).
+pub(super) const LAMP_MASKS: [u64; 6] = [
+    0x0a5e_cfee_6b79_e13b,
+    0x12b0_005a_30bc_18a9,
+    0x208e_39fa_fbdf_639d,
+    0x5cf0_0dc3_9042_edaf,
+    0xb53d_d5ba_ea7a_c7da,
+    0xbc76_c37f_9fa3_672b,
+];
+
+/// In how many directions a program of [`LAMP_MASKS`] looks around each pixel: `LARP_LAMP_SHADOW_TAPS`
+/// of 2 to 8, the title's one with `0`, `1` or `off`.
+pub(super) fn lamp_taps(hash: u64) -> Option<u8> {
+    static SPOKES: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    if !LAMP_MASKS.contains(&hash) {
+        return None;
+    }
+    *SPOKES.get_or_init(|| match std::env::var("LARP_LAMP_SHADOW_TAPS").as_deref().map(str::trim) {
+        Ok("0" | "1" | "off") => None,
+        Ok(v) => Some(v.parse().ok().filter(|n| (2..=8).contains(n)).unwrap_or(LAMP_SHADOW_SPOKES)),
+        Err(_) => Some(LAMP_SHADOW_SPOKES),
+    })
+}
+
+const LAMP_SHADOW_SPOKES: u8 = 3;
+
+/// The programs that draw the ambient shade under and between things from the depth picture
+/// (`CS_ScreenSpaceBentCones`, its checkerboard variant and that without normals).
+pub(super) const AMBIENT_SHADE: [u64; 3] = [0xfd6b_ee80_8eca_9976, 0x1171_43a2_78e9_a631, 0x6edb_bef1_8c70_bf09];
+
+/// How many times as often a program of [`AMBIENT_SHADE`] looks around each pixel: `LARP_SHADE_TAPS`
+/// of 2 to 4, the title's own with `0`, `1` or `off`.
+pub(super) fn shade_taps(hash: u64) -> Option<u8> {
+    static TIMES: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    if !AMBIENT_SHADE.contains(&hash) {
+        return None;
+    }
+    *TIMES.get_or_init(|| match std::env::var("LARP_SHADE_TAPS").as_deref().map(str::trim) {
+        Ok("0" | "1" | "off") => None,
+        Ok(v) => Some(v.parse().ok().filter(|n| (2..=4).contains(n)).unwrap_or(SHADE_TIMES)),
+        Err(_) => Some(SHADE_TIMES),
+    })
+}
+
+const SHADE_TIMES: u8 = 2;
+// digest:scoped-end
+
 fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
         return NO_RULES;
@@ -1165,6 +1260,23 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
     let h = hash(&c);
     let mut f = Feed(blake3::Hasher::new());
     let mut any = false;
+    // digest:scoped-begin (see build.rs)
+    if let Some(levels) = road_normals(h) {
+        f.u32(levels.into());
+        f.bytes(&scoped_digest("emit/bitcode/opt/road_normals.rs"));
+        any = true;
+    }
+    if let Some(spokes) = lamp_taps(h) {
+        f.u32(spokes.into());
+        f.bytes(&scoped_digest("emit/bitcode/opt/lamp_taps.rs"));
+        any = true;
+    }
+    if let Some(times) = shade_taps(h) {
+        f.u32(times.into());
+        f.bytes(&scoped_digest("emit/bitcode/opt/shade_taps.rs"));
+        any = true;
+    }
+    // digest:scoped-end
     // [`CODE`], by the code of the program `translate` builds from
     // (`NativeProgram::patched_code`), on this host
     let program = super::translated_program(&c).ok();
@@ -2243,7 +2355,14 @@ mod scoped_cache_tests {
     #[test]
     fn scoped_gates_cover_every_scoped_source_and_open_all_when_unsure() {
         let names: Vec<&str> = scoped_gates(None, Features::default(), 0, false).iter().map(|g| g.0).collect();
-        assert_eq!(names, crate::scoped_sources());
+        // digest:scoped-begin (see build.rs)
+        // Fed by the program's hash alone, never for a program one is unsure of.
+        let by_hash_alone =
+            ["emit/bitcode/opt/lamp_taps.rs", "emit/bitcode/opt/road_normals.rs", "emit/bitcode/opt/shade_taps.rs"];
+        let listed: Vec<&str> = crate::scoped_sources().iter().copied().filter(|n| !by_hash_alone.contains(n)).collect();
+        assert_eq!(listed.len() + by_hash_alone.len(), crate::scoped_sources().len());
+        // digest:scoped-end
+        assert_eq!(names, listed);
         let conservative = |gates: &[(&str, bool)]| {
             for &(name, open) in gates {
                 assert_eq!(open, !name.ends_with("/rr_raw.rs"), "{name}");
@@ -2625,6 +2744,28 @@ mod shadow_classifier_tests {
         assert!((0..=65535).all(|id| (back(id) + 0.5).floor() as u32 == id));
         assert!((0..=65535).any(|id| back(id) as u32 != id));
         assert!((0..32).any(|id| back(id) as u32 != id));
+    }
+
+    /// Each entry turns the title's own `s_cbranch_scc1` past the march into `s_branch` to the
+    /// same place, in six programs no other rule touches.
+    #[test]
+    fn lamp_contact_rules_only_take_the_branch() {
+        assert_eq!(LAMP_CONTACT.len(), 6);
+        for rule in LAMP_CONTACT {
+            let [word] = rule.words else { panic!("one word") };
+            assert_eq!((word >> 16, rule.to - rule.from), (0xBF82, 4));
+            assert!(rule.every_host && rule.to < rule.len);
+            assert!(!CODE.iter().any(|r| r.len == rule.len && r.fnv == rule.fnv));
+        }
+        let Some(dir) = std::env::var_os("LARP_CORPUS_DXBC_DIR") else { return };
+        let programs = ["0a5ecfee6b79e13b", "12b0005a30bc18a9", "208e39fafbdf639d", "5cf00dc39042edaf", "b53dd5baea7ac7da", "bc76c37f9fa3672b"];
+        for (name, rule) in programs.iter().zip(LAMP_CONTACT) {
+            let bytes = std::fs::read(std::path::Path::new(&dir).join(format!("{name}.dxbc"))).unwrap();
+            let code = super::super::translated_program(&Container::parse(&bytes).unwrap()).unwrap().code;
+            assert_eq!((code.len(), code_key(&code)), (rule.len, rule.fnv), "{name}");
+            let was = u32::from_le_bytes(code[rule.from..rule.to].try_into().unwrap());
+            assert_eq!((was >> 16, was & 0xffff), (0xBF85, rule.words[0] & 0xffff), "{name}");
+        }
     }
 }
 

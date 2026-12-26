@@ -79,7 +79,33 @@ pub(crate) const COMPUTE: usize = 1;
 /// that type, and no move to or from a state of the graphics stages
 /// (targets, depth, pixel-shader reads) on them. The waits between the
 /// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+///
+/// With [`real_compute`] it is one: the lists of the title's compute queues,
+/// their preludes, the compare behind them and the sync ahead of them are of
+/// that type (`crate::allocators::COMPUTE`), their barriers go through
+/// `crate::barriers::for_compute`, and the card may run them beside the
+/// graphics queue's lists.
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    if real_compute() { T4_COMPUTE_TYPE } else { D3D12_COMMAND_LIST_TYPE_DIRECT }
+}
+
+/// `LARP_COMPUTE_QUEUE=1` (default off): host queue [`COMPUTE`] is a compute
+/// queue, not a second direct queue.
+pub(crate) fn real_compute() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_COMPUTE_QUEUE").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("host queues: the title's compute queues run on a real compute queue (LARP_COMPUTE_QUEUE=1)");
+        }
+        on
+    })
+}
+
+/// Whether a title list of `kind` records into compute lists.
+pub(crate) fn compute_list(kind: u32) -> bool {
+    real_compute() && for_kind(kind) == COMPUTE
+}
 
 /// The builds-only queue is independent of the two title queues.
 pub(crate) const T4_COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE =

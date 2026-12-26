@@ -1490,13 +1490,16 @@ fn parse_sleep_enabled(value: Option<&str>) -> bool {
 }
 
 /// Whether [`tick_begin`] invokes the driver's pre-tick sleep (`LARP_REFLEX_SLEEP`,
-/// default `1`). Setting `LARP_REFLEX_SLEEP=0` keeps Reflex initialized and all
+/// `auto` when unset, see [`leaves_sleep_out`]). `LARP_REFLEX_SLEEP=0` keeps Reflex initialized and all
 /// Streamline PCL frame markers active (required by DLSS Frame Generation) while
 /// allowing one queued frame ahead so copy-queue work can overlap with graphics
 /// work instead of waiting behind the pre-tick sleep.
 fn sleep_enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = testing::SLEEP_ENABLED.get() {
+        return on;
+    }
+    if let Some(on) = crate::abtest::of("LARP_REFLEX_SLEEP") {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();

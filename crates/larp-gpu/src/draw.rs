@@ -5975,6 +5975,10 @@ impl State {
         self.input_vertex = None;
         self.input_index = None;
         self.host_input.clear();
+        if list.compute {
+            // (No graphics state exists on a compute list.)
+            return;
+        }
         if self.topology_set {
             emit_topology_dedup(list, &mut self.sent, self.topology);
         }

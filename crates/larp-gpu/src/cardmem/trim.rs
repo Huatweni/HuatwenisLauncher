@@ -222,7 +222,7 @@ pub(crate) fn step(
         return out;
     }
 
-    let goal = rules::goal(&rules::without_cache(load, tier, crate::mips::kept_room_enabled()), tier);
+    let goal = rules::goal(&rules::without_cache(load, tier, crate::mips::kept_room_enabled(), crate::mips::kept_full_enabled()), tier);
     out.goal = goal;
     if goal == 0 {
         return out;

@@ -290,7 +290,7 @@ extern "system" fn csm_pssm_detour(stock_lambda: f32) {
     original(active_lambda);
     let base = CSM_BASE.load(Ordering::Acquire);
     if base != 0 {
-        let reach = f32::from_bits(CSM_REACH_BITS.load(Ordering::Relaxed));
+        let reach = larp_core::live::value("LARP_CSM_REACH").unwrap_or_else(|| f32::from_bits(CSM_REACH_BITS.load(Ordering::Relaxed)));
         if reach > 0.0 {
             // SAFETY: the title's `i32` count of cascades and the end of the fourth, aligned; the
             // thread that calls this wrote them just now and reads them next.

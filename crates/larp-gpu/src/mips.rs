@@ -2865,7 +2865,22 @@ impl Store {
     }
 
     fn is_covered(&self, name: Name) -> bool {
-        finer_on() && self.by_name.get(&name).is_some_and(|s| self.finer(name, &s.key).is_some())
+        // LarpCity #1190. A pending texture can supply a queued copy in
+        // finer(), but cannot yet justify evicting an allocated fallback.
+        if !finer_on() {
+            return false;
+        }
+        let Some(s) = self.by_name.get(&name) else { return false };
+        if s.key[0] == D3D12_RESOURCE_DIMENSION_TEXTURE3D.0 as u32 {
+            return false;
+        }
+        (0..name.first).rev().any(|first| {
+            self.by_name.get(&Name { first, ..name }).is_some_and(|other| {
+                // keep() records the size only after allocation. A live
+                // texture may have been allocated without ever being kept.
+                other.key == s.key && (other.bytes != 0 || other.hosted.bytes().is_some())
+            })
+        })
     }
 
     /// The next place in [`Store::kept`]: last, or for a covered one first.
@@ -2954,12 +2969,13 @@ impl Store {
             f.target(), kept_cap(), crate::heaps::large_card(dedicated) && kept_large_card_ram_ok(), dedicated,
             kept_mid_enabled(),
         );
+        let reserve = kept_reserve(f.reserve(), f.budget, kept_full_enabled());
         if kept_cap().is_none() && kept_room_enabled() {
-            self.limit = kept_limit_room(self.limit, self.kept_bytes, f.used, f.target(), f.reserve(), dedicated);
+            self.limit = kept_limit_room(self.limit, self.kept_bytes, f.used, f.target(), reserve, dedicated);
         }
         KEPT_LIMIT_APPROX.store(self.limit, Relaxed);
         measure(Detail::TrimLimit, || self.trim_to_limit(frame));
-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+        let asked = f.used.saturating_add(reserve).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
@@ -3328,6 +3344,33 @@ fn kept_limit_room(base: u64, kept: u64, used: u64, target: u64, reserve: u64, d
     let most = most.min(KEPT_LARGE_CARD - 1).max(base);
     let room = target.saturating_sub(reserve + margin).saturating_sub(used);
     kept.saturating_add(room).clamp(base, most)
+}
+
+/// `LARP_KEPT_FULL` (default off): on a roomy budget (`crate::cardmem::trim::rules::roomy`: 10 GB cards and up)
+/// the kept textures leave 256 MB free under the target, not a sixteenth of the budget (550 MB on a 10 GB
+/// card, on top of the 550 MB between the target and the budget), and the background trim counts them as
+/// pressure only past the target. They are the one thing on the card that can go within a few frames. In
+/// 17 minutes of play 507,000 were dropped and 403,000 of those asked for again, each a read from
+/// the disk, a detile and an upload, while 700 to 1,000 MB of the card stood free. Measured (three to four fast
+/// drives a side): 5 % fewer reads and a quarter fewer asked for again, but more pushed out and made again, the
+/// same frame times and no shorter waits. So it stays off.
+pub(crate) fn kept_full_enabled() -> bool {
+    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool_default_off(&FULL, "LARP_KEPT_FULL", "the kept mip cache fills the card to a small reserve")
+}
+
+const KEPT_RESERVE: u64 = 256 << 20;
+
+fn kept_reserve(reserve: u64, budget: u64, full: bool) -> u64 {
+    if full && crate::cardmem::trim::rules::roomy(budget) { reserve.min(KEPT_RESERVE) } else { reserve }
+}
+
+#[test]
+fn kept_textures_fill_a_roomy_card_to_a_small_reserve() {
+    const MIB: u64 = 1 << 20;
+    assert_eq!(kept_reserve(550 * MIB, 8_800 * MIB, true), 256 * MIB);
+    assert_eq!(kept_reserve(550 * MIB, 8_800 * MIB, false), 550 * MIB);
+    assert_eq!(kept_reserve(437 * MIB, 7_000 * MIB, true), 437 * MIB, "8 GB cards keep theirs");
 }
 
 pub(crate) fn kept_room_enabled() -> bool {
@@ -4461,6 +4504,18 @@ mod compaction_tests {
         store.limit = u64::MAX;
         store.by_name.get_mut(&name).unwrap().users = 0;
         store.keep(name, bytes);
+    }
+
+    #[test]
+    fn pending_finer_texture_does_not_cover_an_allocated_fallback() {
+        let mut store = Store::default();
+        let coarse = Name { path: 1, index: 0, first: 3 };
+        let_go_of(&mut store, coarse, 1024);
+        assert!(store.enter(Name { first: 2, ..coarse }, [0; 14], &Hosted::for_test(1), None));
+        assert!(!store.is_covered(coarse));
+        // A pending nearer level must not hide a ready finer one.
+        let_go_of(&mut store, Name { first: 1, ..coarse }, 16384);
+        assert!(store.is_covered(coarse));
     }
 
     #[test]

@@ -866,14 +866,15 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             if !ahead.is_empty() {
                 let order = vec![0; ahead.len()];
                 let mut held = lock(&queue(this).held);
-                if held.can_submit_directly() && crate::host::late() {
+                // (A direct list: a real compute queue takes none, and goes behind it on the other queue.)
+                let compute = crate::queues::compute_list(queue(this).kind);
+                if (held.can_submit_directly() || compute) && crate::host::late() {
                     drop(held);
-                    host.execute_late(
-                        ahead,
-                        order,
-                        crate::queues::for_kind(queue(this).kind),
-                        [0; 2],
-                    );
+                    let on = if compute { crate::queues::GRAPHICS } else { crate::queues::for_kind(queue(this).kind) };
+                    host.execute_late(ahead, order, on, [0; 2]);
+                    if compute {
+                        host.compute_behind_graphics();
+                    }
                 } else {
                     held.items.push(Held::Run(ahead, order));
                     drop(held);

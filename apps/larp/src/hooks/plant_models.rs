@@ -96,6 +96,10 @@ static FADE: AtomicU32 = AtomicU32::new(0);
 /// `LARP_PLANT_TRACE`: the calls that came here, by call, and where [`plant`] said no, by check.
 static CAME: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
 static STEP: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
+/// The same choices by the pass (its place in an object's pass bits) and the mesh they came to.
+static PASS: [[AtomicU32; 4]; 11] = [const { [const { AtomicU32::new(0) }; 4] }; 11];
+/// The factor a test gives one pass (f32 bits); 0: [`ASK`].
+static PASS_ASK: [AtomicU32; 11] = [const { AtomicU32::new(0) }; 11];
 static NO: [AtomicU32; 7] = [const { AtomicU32::new(0) }; 7];
 static TRACE: OnceLock<Mutex<Trace>> = OnceLock::new();
 
@@ -174,7 +178,7 @@ fn count(what: &AtomicU32) {
     }
 }
 
-fn no(check: usize) -> Option<u64> {
+fn no<T>(check: usize) -> Option<T> {
     count(&NO[check]);
     None
 }
@@ -188,11 +192,12 @@ fn loaded(i: u32, fade: i32, last: u32, forced: u32, lock: bool) -> (u32, i32) {
     (there, if there == i { fade } else { -1 })
 }
 
-/// The name of the plant kind the object `obj` with this `mesh` is of.
+/// The name of the plant kind the object `obj` with this `mesh` is of, and by how much more than
+/// the title has it its last mesh reaches ([`reach`], as much of it as a plant of its size gets).
 ///
 /// # Safety
 /// `obj` and `mesh` are the title's, as at the calls replaced.
-unsafe fn plant(base: usize, obj: Ptr, mesh: Ptr, last: u32) -> Option<u64> {
+unsafe fn plant(base: usize, obj: Ptr, mesh: Ptr, last: u32) -> Option<(u64, f32)> {
     if last == 0 || last > 3 || mesh.is_null() || obj.is_null() {
         return no(0);
     }
@@ -204,7 +209,7 @@ unsafe fn plant(base: usize, obj: Ptr, mesh: Ptr, last: u32) -> Option<u64> {
         }
         let row = row(base, obj)?;
         // The meshes there are must be the first `last` + 1.
-        (0..4).all(|i| (field::<usize>(mesh, 0x50 + i * 8) != 0) == (i <= last as usize)).then(|| field::<u64>(row, 0x10)).or_else(|| no(6))
+        (0..4).all(|i| (field::<usize>(mesh, 0x50 + i * 8) != 0) == (i <= last as usize)).then(|| (field::<u64>(row, 0x10), (reach() * super::plants::share(row)).max(1.0))).or_else(|| no(6))
     }
 }
 
@@ -219,7 +224,7 @@ pub(super) unsafe fn row(base: usize, obj: Ptr) -> Option<Ptr> {
     unsafe {
         let handle = field::<u32>(obj, 0x100);
         if handle & 0x3F_FFFF == 0x3F_FFFF {
-            no(2);
+            no::<()>(2);
             return None;
         }
         let count = ((base + at::COUNT) as *const u32).read_volatile();
@@ -231,18 +236,18 @@ pub(super) unsafe fn row(base: usize, obj: Ptr) -> Option<Ptr> {
             || !groups.is_power_of_two()
             || ((base + at::MAP) as *const Ptr).read_volatile().is_null()
         {
-            no(3);
+            no::<()>(3);
             return None;
         }
         let lookup: Lookup = std::mem::transmute(base + at::LOOKUP);
         let id = lookup(handle);
         if id >= count {
-            no(4);
+            no::<()>(4);
             return None;
         }
         let row = rows.add(id as usize * at::ROW);
         if field::<u32>(row, 0) != handle || field::<u16>(row, 0x2A) != id as u16 {
-            no(5);
+            no::<()>(5);
             return None;
         }
         Some(row)
@@ -312,23 +317,30 @@ unsafe extern "win64" fn scalar<const SITE: usize>(
             count(&STEP[if last == 0 { 0 } else if least & 4 != 0 && !any { 1 } else { 2 }]);
             return;
         }
-        let Some(name) = plant(base, obj, mesh, last) else {
+        let Some((name, reach)) = plant(base, obj, mesh, last) else {
             count(&STEP[3]);
             return;
         };
         count(&STEP[4]);
-        let ask = f32::from_bits(ASK.load(Relaxed));
+        let pass = (shift / 3).min(10) as usize;
+        let ask = f32::from_bits(match PASS_ASK[pass].load(Relaxed) {
+            0 => ASK.load(Relaxed),
+            given => given,
+        });
         let own = field::<[f32; 4]>(mesh, 0x70);
         let common = common(base);
-        if ask > 1.0 && sound(&own, last as usize) && common.is_finite() && common > 0.0 {
+        if (ask > 1.0 || ask > 0.0 && PASS_ASK[pass].load(Relaxed) != 0) && sound(&own, last as usize) && common.is_finite() && common > 0.0 {
             let mut ends = own.map(|v| v * common);
             // The one factor here is all objects': the last mesh reaches farther.
-            ends[last as usize] *= reach();
+            ends[last as usize] *= reach;
             let ends = stretched(&ends, last as usize, ask);
             let (i, f) = choose(&ends, last as usize, distance, f32::from_bits(FADE.load(Relaxed)));
             let (i, f) = if any { loaded(i, f, last, forced, lock != 0) } else if i < least { (least, -1) } else { (i, f) };
             index.write_unaligned(i);
             fade.write_unaligned(f);
+        }
+        if TRACE.get().is_some() {
+            PASS[pass][index.read_unaligned().min(3) as usize].fetch_add(1, Relaxed);
         }
         if let Some(trace) = TRACE.get() {
             let (i, f) = (index.read_unaligned(), fade.read_unaligned());
@@ -351,10 +363,9 @@ unsafe extern "win64" fn bounds(obj: Ptr, entity: Ptr, pass: Ptr, scale: f32, ma
         let original: Bounds = std::mem::transmute(base + at::BOUNDS);
         let last = u32::from(field::<u8>(obj, 0x127) & 3);
         count(&CAME[3]);
-        let reach = reach();
-        if (ask > 1.0 || reach > 1.0) && last != 0 && scale.is_finite() && scale > 0.0 {
+        if (ask > 1.0 || reach() > 1.0) && last != 0 && scale.is_finite() && scale > 0.0 {
             let mesh = field::<Ptr>(obj, 8);
-            if plant(base, obj, mesh, last).is_some() {
+            if let Some((_, reach)) = plant(base, obj, mesh, last) {
                 let d = field::<[f32; 4]>(mesh, 0x70);
                 // What the first mesh's end really grew by: the function knows
                 // one factor for all, with the farther reach in it or not. Every
@@ -385,15 +396,20 @@ unsafe extern "win64" fn bounds(obj: Ptr, entity: Ptr, pass: Ptr, scale: f32, ma
 /// As the function's own.
 unsafe extern "win64" fn distances<const RVA: usize>(obj: Ptr, out: *mut f32, fades: *mut f32) -> u32 {
     let base = BASE.load(Relaxed);
-    // The title's answer has the farther reach of the last mesh in all of them.
-    let ask = f32::from_bits(ASK.load(Relaxed)) / reach();
     // SAFETY: the title's own function and arguments; it has written four
     // floats to each.
     unsafe {
         let original: Draw = std::mem::transmute(base + RVA);
         let last = original(obj, out, fades);
         count(&CAME[4]);
-        if ask != 1.0 && (1..=3).contains(&last) && plant(base, obj, field(obj, 8), last).is_some() {
+        let asked = f32::from_bits(ASK.load(Relaxed));
+        if (asked != 1.0 || reach() != 1.0)
+            && (1..=3).contains(&last)
+            && let Some((_, reach)) = plant(base, obj, field(obj, 8), last)
+            // The title's answer has the farther reach of the last mesh in all of them.
+            && let ask = asked / reach
+            && ask != 1.0
+        {
             let last = last as usize;
             let own = out.cast::<[f32; 4]>().read_unaligned();
             let ends = stretched(&own, last, ask);
@@ -484,6 +500,17 @@ impl Trace {
     }
 }
 
+/// The factor a test asks for while the game runs ([`larp_core::live`]).
+pub(super) fn live() {
+    if let Some(ask) = larp_core::live::value("LARP_PLANT_MODELS") {
+        ASK.store(ask.max(1.0).to_bits(), Relaxed);
+        for (i, to) in PASS_ASK.iter().enumerate() {
+            let name = ["PASS_0", "PASS_1", "PASS_2", "PASS_3", "PASS_4", "PASS_5", "PASS_6", "PASS_7", "PASS_8", "PASS_9", "PASS_10"][i];
+            to.store(larp_core::live::value(name).unwrap_or(0.0).to_bits(), Relaxed);
+        }
+    }
+}
+
 /// Puts it in place in the image at `base`, if it is the build it is known in.
 /// Call before the title runs.
 pub(crate) fn install(hash: &str, base: usize) {
@@ -528,7 +555,7 @@ pub(crate) fn install(hash: &str, base: usize) {
     if trace {
         std::thread::spawn(|| loop {
             std::thread::sleep(std::time::Duration::from_secs(10));
-            tracing::info!(came = ?CAME.each_ref().map(|c| c.swap(0, Relaxed)), no = ?NO.each_ref().map(|c| c.swap(0, Relaxed)), step = ?STEP.each_ref().map(|c| c.swap(0, Relaxed)), "plant models: calls in 10 s and where they were not a plant's");
+            tracing::info!(came = ?CAME.each_ref().map(|c| c.swap(0, Relaxed)), no = ?NO.each_ref().map(|c| c.swap(0, Relaxed)), step = ?STEP.each_ref().map(|c| c.swap(0, Relaxed)), pass = ?PASS.each_ref().map(|p| p.each_ref().map(|c| c.swap(0, Relaxed))), "plant models: calls in 10 s and where they were not a plant's");
         });
     }
     BASE.store(base, Relaxed);

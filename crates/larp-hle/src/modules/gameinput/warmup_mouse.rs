@@ -207,7 +207,7 @@ unsafe extern "system" fn key_state(key: i32) -> i16 {
 /// # Safety
 ///
 /// `base` is the start of a live allocation, and `to` does what `from` does.
-unsafe fn swap_pointers(base: usize, from: usize, to: usize) -> usize {
+pub(super) unsafe fn swap_pointers(base: usize, from: usize, to: usize) -> usize {
     const WRITABLE: PAGE_PROTECTION_FLAGS = PAGE_READWRITE | PAGE_WRITECOPY;
     let mut at = base;
     let mut swapped = 0;
@@ -251,6 +251,7 @@ pub(super) fn gate_truekeys() {
     let Some(base) = crate::runtime::image_named("amd_fidelityfx_loader_xbox.dll") else {
         return;
     };
+    super::truekeys_status::spare(base);
     let key_state: unsafe extern "system" fn(i32) -> i16 = key_state;
     let front: unsafe extern "system" fn() -> windows_sys::Win32::Foundation::HWND = front_window;
     for (name, ours) in [(c"GetAsyncKeyState", key_state as usize), (c"GetForegroundWindow", front as usize)] {

@@ -34,7 +34,9 @@ fn translator_files() -> impl Iterator<Item = &'static str> {
 }
 
 fn translator_digest(files: &BTreeMap<String, String>) -> [u8; 32] {
-    let listed = larp_shader::sources().iter().map(|&n| (n, files[n].as_str()));
+    let core: Vec<(&str, String)> =
+        larp_shader::sources().iter().map(|&n| (n, normalize::without_scoped(&files[n]))).collect();
+    let listed = core.iter().map(|(n, t)| (*n, t.as_str()));
     *blake3::hash(&normalize::digest_input(normalize::TRANSLATOR_DOMAIN, listed)).as_bytes()
 }
 

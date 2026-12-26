@@ -52,10 +52,10 @@
 //! factor of 2, 3 and 4 with `super::plant_models` 29.1, 29.1 and 28.7: a far
 //! model is a coarse one. The mean difference of the picture to the farthest was
 //! 6 with the title's own and 1.5 to 3 with those, as between two looks at the
-//! same. While the title's streaming pool is short both go back to at most
-//! [`SHORT_FARTHER`], while the card is past its budget to the title's, slowly.
-//! (With the title's for both, half of the first minutes of a drive on a 10 GB
-//! card had the trees change as before.)
+//! same. While the title's streaming pool is short or the card near its budget
+//! both go back to at most [`SHORT_FARTHER`], slowly, and stay there: what goes
+//! up and down with the memory is seen to change. (With the title's for both, 59 and 88 % of two long
+//! drives on a 10 GB card had the trees change as before.)
 //!
 //! From that distance on, coming closer, the picture is dithered into the model
 //! over 5 m, for every kind the same ([`at::FADE`]): at 60 km/h within 0.3 s,
@@ -113,6 +113,8 @@ mod at {
     pub(super) const FACTOR_CALL: (usize, [u8; 5]) = (0x4E6_7224, [0xE8, 0x27, 0x00, 0x00, 0x00]);
     /// A kind's distance (f32) in it.
     pub(super) const DISTANCE: usize = 0x58;
+    /// The radius (f32, metres) of its model; 0 before it was read.
+    pub(super) const RADIUS: usize = 0x4C;
     /// The function that answers the factor (f32) on how far a drawn object is
     /// drawn, given the object, and its places in the tables of functions of
     /// the two sorts of them.
@@ -125,7 +127,9 @@ pub(super) const MODELS: f32 = 1.5;
 
 /// How long a level stays after it was last asked for, in ms.
 const HOLD: u64 = 20_000;
-/// The same while the card is near its budget.
+/// The same while the card is near its budget, where a 10 GB card is nearly
+/// all of a long drive; and past it.
+const NEAR: u64 = 12_000;
 const SHORT: u64 = 3_000;
 /// More sets than the title can have: something else is there.
 const MOST: usize = 16_384;
@@ -137,9 +141,13 @@ const EARLY: f32 = 0.5;
 /// once the first step has set it.
 const FARTHER: f32 = 3.0;
 const FARTHER_RATE: f32 = 0.05;
+/// Up to how many times its radius a plant is a model at most.
+const SIZE: f32 = 50.0;
 const MOST_FARTHER: f32 = 6.0;
-/// The most of it while only the title's streaming pool is short.
-const SHORT_FARTHER: f32 = 2.0;
+/// The most of it while the title's streaming pool is short or the card near its
+/// budget or past it. Three spots with plants (RTX 3080, 1440p, ms a frame more
+/// than with 1): 1.5 took 1.1 to 2.3, 2 took 2.5 to 4, 3 took 3.5 to 4.
+const SHORT_FARTHER: f32 = 1.5;
 /// Over how many metres a model fades, the title's own and here.
 const OWN_FADE: f32 = 5.0;
 const FADE: f32 = 25.0;
@@ -159,6 +167,8 @@ static FADE_NOW: AtomicU32 = AtomicU32::new(OWN_FADE.to_bits());
 static PLUS_NOW: AtomicU32 = AtomicU32::new(0);
 /// By how much more than the title's own factor the models reach now (f32 bits).
 pub(super) static REACH_NOW: AtomicU32 = AtomicU32::new(0x3F80_0000);
+/// Up to how many times its radius a plant is a model at most (f32 bits); 0: the same factor for all.
+static SIZE_NOW: AtomicU32 = AtomicU32::new(SIZE.to_bits());
 /// The least factor a test gives at once (f32 bits, `super::plant_models`); 0: none does.
 pub(super) static TEST: AtomicU32 = AtomicU32::new(0);
 /// The plants made since the last report with the wide fade and with the title's.
@@ -277,9 +287,10 @@ impl State {
 /// The time to hold a level for with the card's memory as it is.
 fn time(hold: u64, pressure: u32, short: bool) -> u64 {
     match pressure {
-        3.. => 0,
-        2 => hold.min(SHORT),
-        _ if short => hold.min(SHORT),
+        4.. => 0,
+        3 => hold.min(SHORT),
+        2 => hold.min(NEAR),
+        _ if short => hold.min(NEAR),
         _ => hold,
     }
 }
@@ -311,6 +322,15 @@ fn parse_farther(value: Option<&str>) -> f32 {
     }
 }
 
+/// `LARP_PLANT_SIZE`: how many times its radius, 0 for the same factor for all.
+fn parse_size(value: Option<&str>) -> f32 {
+    match value.map(str::trim) {
+        None | Some("" | "on" | "true") => SIZE,
+        Some("off" | "false" | "no") => 0.0,
+        Some(v) => v.parse::<f32>().ok().filter(|v| v.is_finite()).map_or(SIZE, |v| v.clamp(0.0, 1000.0)),
+    }
+}
+
 /// `LARP_PLANT_FADE`: metres.
 fn parse_fade(value: Option<&str>) -> f32 {
     match value.map(str::trim) {
@@ -337,6 +357,8 @@ extern "system" fn fade() -> f32 {
 unsafe extern "system" fn factor(kind: *const u8) -> f32 {
     // SAFETY: the title's f32 in its mapped image, aligned; `kind` is good.
     let (own, distance) = unsafe { (((BASE.load(Relaxed) + at::FACTOR) as *const f32).read_volatile(), kind.add(at::DISTANCE).cast::<f32>().read()) };
+    // SAFETY: as above.
+    let own = own * unsafe { share(kind) };
     farther_by(own, distance, f32::from_bits(PLUS_NOW.load(Relaxed)))
 }
 
@@ -354,16 +376,41 @@ unsafe extern "system" fn range(object: *const u8) -> f32 {
         let own: unsafe extern "system" fn(*const u8) -> f32 = std::mem::transmute(BASE.load(Relaxed) + at::RANGE);
         let factor = own(object);
         let reach = f32::from_bits(REACH_NOW.load(Relaxed));
-        if reach > 1.0 && super::plant_models::row(BASE.load(Relaxed), object).is_some() { factor * reach } else { factor }
+        match (reach > 1.0).then(|| super::plant_models::row(BASE.load(Relaxed), object)).flatten() {
+            Some(kind) => factor * (reach * share(kind)).max(1.0),
+            None => factor,
+        }
     }
+}
+
+/// How much of the farther distance ([`REACH_NOW`]) the plants of `kind` get, 1 all of it.
+///
+/// The title changes a bush of 1 m and a tree of 20 m at nearly the same distance (70 and 110 m),
+/// so with one factor for all a wood has hundreds of bushes as models that are a few pixels high
+/// there. Here a kind is a model up to [`SIZE_NOW`] times its radius, never less than the title
+/// has it and never more than the factor for all.
+///
+/// # Safety
+/// `kind` is one of the title's rows of plant kinds.
+pub(super) unsafe fn share(kind: *const u8) -> f32 {
+    // SAFETY: the caller's; two f32 of the row.
+    let (radius, distance) = unsafe { (kind.add(at::RADIUS).cast::<f32>().read_unaligned(), kind.add(at::DISTANCE).cast::<f32>().read_unaligned()) };
+    share_of(radius, distance, f32::from_bits(SIZE_NOW.load(Relaxed)), f32::from_bits(REACH_NOW.load(Relaxed)))
+}
+
+/// [`share`] by the numbers. A kind whose size is not known gets all of it.
+fn share_of(radius: f32, distance: f32, size: f32, reach: f32) -> f32 {
+    if size <= 0.0 || reach <= 1.0 || !(0.05..1000.0).contains(&radius) || !(1.0..10_000.0).contains(&distance) {
+        return 1.0;
+    }
+    (radius * size / distance).clamp(1.0, reach) / reach
 }
 
 /// The factor to go to of the one `asked` for: whether the title's pool is
 /// `short`, and the `pressure` on the card's memory.
 fn farther_for(asked: f32, short: bool, pressure: u32) -> f32 {
     match (pressure, short) {
-        (2.., _) => 1.0,
-        (_, true) => asked.min(SHORT_FARTHER),
+        (2.., _) | (_, true) => asked.min(SHORT_FARTHER),
         _ => asked,
     }
 }
@@ -381,7 +428,7 @@ fn settings(state: &mut State, base: usize, ahead: &Ahead) {
         state.short = pool_short(state.short, used, budget);
     }
     state.shorts += u32::from(state.short);
-    let short = state.short || cardmem::pressure_level() >= 2;
+    let short = state.short || cardmem::pressure_level() >= 3;
     FADE_NOW.store(ahead.fade.to_bits(), Relaxed);
     // SAFETY (both): the title's f32 settings, aligned, read by the step that
     // calls this and, a stale value being as good, by what runs beside it.
@@ -406,10 +453,15 @@ fn settings(state: &mut State, base: usize, ahead: &Ahead) {
             0.0
         }
     };
-    let to = if short { 0.0 } else { ahead.fade - OWN_FADE };
+    // A wide fade takes no memory: it stays whatever the card has left.
+    let to = ahead.fade - OWN_FADE;
     state.plus += (to - state.plus).clamp(-PLUS_RATE * dt, PLUS_RATE * dt);
     PLUS_NOW.store(state.plus.to_bits(), Relaxed);
-    let test = f32::from_bits(TEST.load(Relaxed));
+    let test = larp_core::live::value("LARP_PLANT_DISTANCE").unwrap_or_else(|| f32::from_bits(TEST.load(Relaxed)));
+    super::plant_models::live();
+    if let Some(size) = larp_core::live::value("LARP_PLANT_SIZE") {
+        SIZE_NOW.store(size.to_bits(), Relaxed);
+    }
     if (ahead.farther > 1.0 || test > 0.0) && !FARTHER_OFF.load(Relaxed) {
         let to = farther_for(ahead.farther, state.short, cardmem::pressure_level());
         state.farther += (to - state.farther).clamp(-FARTHER_RATE * dt, FARTHER_RATE * dt);
@@ -534,6 +586,7 @@ pub(crate) fn install(hash: &str, base: usize) {
         return;
     }
     let _ = HELD.set(hold);
+    SIZE_NOW.store(parse_size(var("LARP_PLANT_SIZE").as_deref()).to_bits(), Relaxed);
     let pool = larp_game::hooks::hooks(hash).and_then(|h| h.mip_counts).map_or((0, 0), |m| (base + m.used, base + m.budget));
     let _ = AHEAD.set(Ahead { early, small, farther, fade: fade_over, pool });
     BASE.store(base, Relaxed);
@@ -601,9 +654,11 @@ mod tests {
     fn trees_stay_farther_while_only_the_streaming_pool_is_short() {
         assert_eq!(farther_for(3.0, false, 1), 3.0);
         assert_eq!(farther_for(3.0, true, 0), SHORT_FARTHER);
-        assert_eq!(farther_for(1.5, true, 0), 1.5);
-        assert_eq!(farther_for(3.0, false, 2), 1.0);
-        assert_eq!(farther_for(3.0, true, 3), 1.0);
+        assert_eq!(farther_for(1.2, true, 0), 1.2);
+        assert_eq!(farther_for(3.0, false, 2), SHORT_FARTHER);
+        assert_eq!(farther_for(3.0, true, 3), SHORT_FARTHER);
+        assert_eq!(farther_for(3.0, true, 5), SHORT_FARTHER);
+        assert_eq!(farther_for(1.0, true, 4), 1.0);
     }
 
     #[test]
@@ -638,7 +693,7 @@ mod tests {
 
     #[test]
     fn memory_shortens_the_time_and_the_setting_is_seconds() {
-        assert_eq!([time(HOLD, 0, false), time(HOLD, 1, false), time(HOLD, 0, true), time(HOLD, 2, false), time(HOLD, 3, false)], [HOLD, HOLD, SHORT, SHORT, 0]);
+        assert_eq!([time(HOLD, 0, false), time(HOLD, 1, false), time(HOLD, 0, true), time(HOLD, 2, false), time(HOLD, 3, false), time(HOLD, 4, false)], [HOLD, HOLD, NEAR, NEAR, SHORT, 0]);
         assert_eq!(time(1000, 2, false), 1000);
         for (text, ms) in [(None, HOLD), (Some("0"), 0), (Some("off"), 0), (Some("5"), 5000), (Some("999"), 120_000), (Some("x"), HOLD)] {
             assert_eq!(parse(text), ms, "{text:?}");
@@ -667,7 +722,7 @@ mod tests {
     }
 
     #[test]
-    fn short_of_memory_only_the_distance_goes_back() {
+    fn short_of_memory_the_wide_fade_stays() {
         // The pool's figures, full. Nothing here is held in the title, so no image is read.
         let pool = [99u64, 100];
         let ahead = Ahead { early: 0.0, small: false, farther: 1.0, fade: FADE, pool: (&raw const pool[0] as usize, &raw const pool[1] as usize) };
@@ -676,7 +731,7 @@ mod tests {
         state.moved = Instant::now().checked_sub(std::time::Duration::from_millis(250));
         settings(&mut state, 0, &ahead);
         assert!(state.short);
-        assert!(state.plus < FADE - OWN_FADE, "{}", state.plus);
+        assert_eq!(state.plus, FADE - OWN_FADE);
         assert_eq!(f32::from_bits(FADE_NOW.load(Relaxed)), FADE);
     }
 
@@ -715,6 +770,22 @@ mod tests {
         // The title sets it anew (a menu): that is its own now.
         assert_eq!(s.step(5.0, |own| own - 1.0), Some(4.0));
         assert_eq!((s.step(4.0, |own| own - 1.0), s.own), (None, 5.0));
+    }
+
+    #[test]
+    fn small_plants_are_models_less_far() {
+        for (text, size) in [(None, SIZE), (Some("0"), 0.0), (Some("off"), 0.0), (Some("30"), 30.0), (Some("-4"), 0.0), (Some("x"), SIZE)] {
+            assert_eq!(parse_size(text), size, "{text:?}");
+        }
+        // A bush of 1 m stays at the title's 70 m, a tree of 5 m gets 250 m of its 330, a great one all.
+        assert_eq!(share_of(1.0, 70.0, 50.0, 3.0) * 3.0, 1.0);
+        assert!((share_of(5.0, 110.0, 50.0, 3.0) * 3.0 * 110.0 - 250.0).abs() < 0.1);
+        assert_eq!(share_of(12.0, 110.0, 50.0, 3.0), 1.0);
+        // Off, the title's own distance, and a kind that is not known: as before.
+        assert_eq!(share_of(1.0, 70.0, 0.0, 3.0), 1.0);
+        assert_eq!(share_of(1.0, 70.0, 50.0, 1.0), 1.0);
+        assert_eq!(share_of(0.0, 70.0, 50.0, 3.0), 1.0);
+        assert_eq!(share_of(f32::NAN, 70.0, 50.0, 3.0), 1.0);
     }
 
     #[test]

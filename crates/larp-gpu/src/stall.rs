@@ -324,6 +324,9 @@ pub(crate) fn start() {
         COARSE.store(now_ms(), Relaxed);
         let _ = std::thread::Builder::new().name("larp-stall-lease".into()).spawn(keep_lease);
         let _ = std::thread::Builder::new().name("larp-card-sample".into()).spawn(sample_card);
+        if let Some(ms) = std::env::var("LARP_STALL_MS").ok().and_then(|v| v.trim().parse().ok()) {
+            let _ = std::thread::Builder::new().name("larp-stall-short".into()).spawn(move || watch_short(ms));
+        }
         let _ = std::thread::Builder::new().name("larp-stall".into()).spawn(|| {
             let mut frame = crate::frame::current();
             let mut since = std::time::Instant::now();
@@ -370,6 +373,35 @@ pub(crate) fn start() {
             }
         });
     });
+}
+
+/// `LARP_STALL_MS=<ms>` (tests only): once the player is in the world, a frame that takes longer than this
+/// has every thread's stack written while it still lasts, for the first 16 of them, with the frame's number
+/// and, at its end, its length.
+fn watch_short(ms: u64) {
+    let step = std::time::Duration::from_millis(2);
+    let mut left = 16;
+    let mut frame = crate::frame::current();
+    let mut since = std::time::Instant::now();
+    let mut written = false;
+    while left > 0 {
+        std::thread::sleep(step);
+        let now = crate::frame::current();
+        if now != frame {
+            if written {
+                tracing::warn!("short stall: frame {frame} took {} ms", since.elapsed().as_millis());
+            }
+            (frame, since, written) = (now, std::time::Instant::now(), false);
+        } else if !written && crate::world_entered() && since.elapsed().as_millis() as u64 >= ms {
+            written = true;
+            left -= 1;
+            tracing::warn!("short stall: frame {frame} lasts {} ms already", since.elapsed().as_millis());
+            if let Some(dump) = STACKS.get() {
+                dump();
+            }
+            say(&format!("short stall of frame {frame}"));
+        }
+    }
 }
 
 /// What prints every thread's stack (`larp_loader::dump_stacks`,

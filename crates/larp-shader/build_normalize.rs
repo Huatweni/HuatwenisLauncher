@@ -394,3 +394,27 @@ pub fn digest_input_without_tracing<'a>(
     }
     out
 }
+
+/// A core source without its lines between `// digest:scoped-begin` and `// digest:scoped-end`:
+/// the places where the translator calls a scoped source. They run only for programs that
+/// `emit::rules_for` feeds with that source's own digest, so every other translation kept on disk
+/// stays good.
+pub fn without_scoped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut scoped = false;
+    for line in text.lines() {
+        let mark = line.trim_start();
+        if mark.starts_with("// digest:scoped-begin") {
+            assert!(!scoped, "digest:scoped-begin inside another");
+            scoped = true;
+        } else if mark.starts_with("// digest:scoped-end") {
+            assert!(scoped, "digest:scoped-end without its beginning");
+            scoped = false;
+        } else if !scoped {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    assert!(!scoped, "digest:scoped-begin without its end");
+    out
+}

@@ -15,6 +15,9 @@ pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
 #[cold]
 #[inline(never)]
 fn env_bool_init(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    if let Some(on) = crate::abtest::of(var) {
+        return on;
+    }
     *cell.get_or_init(|| {
         let on = flag_on(std::env::var_os(var).as_deref());
         tracing::info!(on, "perf: {label} ({var})");
@@ -144,6 +147,9 @@ pub(crate) fn env_bool_default_on(cell: &OnceLock<bool>, var: &'static str, labe
 #[cold]
 #[inline(never)]
 fn env_bool_default_on_init(cell: &OnceLock<bool>, var: &'static str, label: &str) -> bool {
+    if let Some(on) = crate::abtest::of(var) {
+        return on;
+    }
     *cell.get_or_init(|| {
         let on = flag_on_default_on(std::env::var(var).ok().as_deref());
         tracing::info!(on, "perf: {label} ({var}, default on)");
@@ -166,6 +172,9 @@ pub(crate) fn env_bool_default_off(cell: &OnceLock<bool>, var: &'static str, lab
 #[cold]
 #[inline(never)]
 fn env_bool_default_off_init(cell: &OnceLock<bool>, var: &'static str, label: &str) -> bool {
+    if let Some(on) = crate::abtest::of(var) {
+        return on;
+    }
     *cell.get_or_init(|| {
         let on = flag_on_default_off(std::env::var_os(var).as_deref());
         tracing::info!(on, "perf: {label} ({var}, default off)");

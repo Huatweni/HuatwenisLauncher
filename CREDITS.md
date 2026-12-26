@@ -43,6 +43,8 @@ Version 2.1.9 adapts from v2.PINA.42 and v2.PINA.43: table copies told apart by 
 
 ## Tequila
 
+The optional local helper uses [Tequila 0.7.0](https://github.com/recompdev/tequila/releases/tag/v0.7.0) by recompdev, including native work from Hustler by CoinTosser and Darner by C-GDev (GPL-3.0-or-later). Its source archive includes the licence and attribution. Our launcher adds a separate work folder, an RTX check and a return to Classic. Tequila also inspired the frame generation camera control and extra frame rate choices.
+
 Thanks to [Tequila](https://github.com/recompdev/tequila) by recompdev and its contributors (GPL-3.0-or-later). Version 2.2.1 adapts from v0.6.0 the patience of the game's save while another program has its files open. The idea of the settings window with tabs in the game is theirs too; ours is our own code. The engine takes from it leaving out Reflex's sleep while unlocked DLSS frame generation runs, the steady edge of the sun's shadow, the guard for scripts that read a missing object (first in LinkoArts' fork and in VODKA v0.9.1) and the guard for the parachute mission. The places where the game chooses a tree's 3D model are from larp-more-better v0.8.1 as Tequila carries them; how far trees stay 3D models is our own work.
 
 ## LarpCity
@@ -51,9 +53,13 @@ Thanks to the [LarpCity larp contributors](https://git.larpcity.xyz/larpcity/lar
 
 On 22 December 2026 we adapted #537, #239 and the Streamline token cache from #374 for both standard engines and Beer RR. The standard engines also include #375, #675, #690 and Logan's texture recovery change #708.
 
+Version 2.2.1 also takes from [v1.4-rc.4](https://git.larpcity.xyz/larpcity/larp/releases/tag/v1.4-rc.4) (GPL-3.0-or-later) the idea of leaving the lamps' screen shadows out behind an upscaler (#716).
+
 ## VODKA
 
 Thanks to [VODKA](https://git.gtahub.st/skuza/vodka) and its contributors (GPL-3.0-or-later). Version 2.1.7 adapts from v0.9.1 (`b97d1a94`) and v0.9.2 (`330ec304`): realtime texture requests in submission order by @nvdw1 (#3791), the shared frame deadline and wait for buffer copies, the low memory fallback by @twinsticks (#19) and the reuse of decompression buffers by eyyun (LarpCity #1544).
+
+The steady road surface under headlights in version 2.2.1 follows VODKA #1566.
 
 The choice of the menu and the counter key in version 2.2.1 follows VODKA's. The wait for a free batch of jobs is from VODKA v0.9.0 (`d0f2baa81`) by @switchboy and @BigBungus1234.
 

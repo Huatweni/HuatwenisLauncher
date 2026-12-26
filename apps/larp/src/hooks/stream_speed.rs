@@ -573,7 +573,7 @@ impl Objects {
     }
 
     fn step(was: f32, asked: f32, level: u32, dt: f32) -> f32 {
-        let to = if level >= 3 { asked * Self::SHORT } else { asked };
+        let to = if level >= 4 { asked * Self::SHORT } else { asked };
         was + (to - was).clamp(-Self::RATE * dt, Self::RATE * dt)
     }
 
@@ -592,7 +592,8 @@ impl Objects {
 /// How many times as far as the title has it an object that stands alone is
 /// drawn (`LARP_OBJECT_ALONE`, 1 to 4; `1`, `0` or `title`: as the title has it),
 /// and the same for grass and small plants (`LARP_GRASS_DISTANCE`).
-/// While the card is past its memory budget both go back to 1, slowly.
+/// While the card stays past its memory budget both go back to half of what is
+/// more than 1, slowly.
 struct Alone;
 
 static ALONE: AtomicU32 = AtomicU32::new(0x3F80_0000);
@@ -615,7 +616,7 @@ impl Alone {
     }
 
     fn step(was: f32, asked: f32, level: u32, dt: f32) -> f32 {
-        let to = if level >= 3 { 1.0 } else { asked };
+        let to = if level >= 4 { 1.0 + (asked - 1.0) * 0.5 } else { asked };
         was + (to - was).clamp(-Objects::RATE * dt, Objects::RATE * dt)
     }
 
@@ -833,9 +834,11 @@ fn frame() {
     let least = f32::from_bits(OBJECTS_LEAST.load(Relaxed));
     OBJECTS_LEAST.store(Objects::step(least, title.objects, level, dt).to_bits(), Relaxed);
     let alone = f32::from_bits(ALONE.load(Relaxed));
-    ALONE.store(Alone::step(alone, title.alone, level, dt).to_bits(), Relaxed);
+    let alone = larp_core::live::value("LARP_OBJECT_ALONE").map_or_else(|| Alone::step(alone, title.alone, level, dt), |v| v.max(1.0));
+    ALONE.store(alone.to_bits(), Relaxed);
     let grass = f32::from_bits(GRASS.load(Relaxed));
-    GRASS.store(Alone::step(grass, title.grass, level, dt).to_bits(), Relaxed);
+    let grass = larp_core::live::value("LARP_GRASS_DISTANCE").map_or_else(|| Alone::step(grass, title.grass, level, dt), |v| v.max(0.1));
+    GRASS.store(grass.to_bits(), Relaxed);
     if (now - w.said).as_secs() < 30 {
         return;
     }
@@ -990,13 +993,13 @@ mod tests {
         }
         let mut now = 2.0;
         for _ in 0..10 {
-            now = Alone::step(now, 2.0, 3, 0.1);
+            now = Alone::step(now, 2.0, 4, 0.1);
         }
         assert!((now - 1.95).abs() < 1e-4);
         for _ in 0..1000 {
-            now = Alone::step(now, 2.0, 3, 0.1);
+            now = Alone::step(now, 2.0, 4, 0.1);
         }
-        assert!((now - 1.0).abs() < 1e-4);
+        assert!((now - 1.5).abs() < 1e-4);
     }
 
     #[test]
@@ -1023,17 +1026,17 @@ mod tests {
             assert_eq!(Objects::parse(v), least);
         }
         let mut least = 1.0;
-        least = Objects::step(least, 1.0, 3, 0.1);
+        least = Objects::step(least, 1.0, 4, 0.1);
         assert!((least - 0.995).abs() < 1e-6);
         for _ in 0..200 {
-            least = Objects::step(least, 1.0, 3, 0.1);
+            least = Objects::step(least, 1.0, 4, 0.1);
         }
         assert!((least - Objects::SHORT).abs() < 1e-6);
         for _ in 0..200 {
             least = Objects::step(least, 1.0, 0, 0.1);
         }
         assert!((least - 1.0).abs() < 1e-6);
-        assert_eq!(Objects::step(0.0, 0.0, 3, 0.1), 0.0);
+        assert_eq!(Objects::step(0.0, 0.0, 4, 0.1), 0.0);
     }
 
     #[test]

@@ -940,6 +940,25 @@ pub(crate) fn record_buffers_and_textures(
     if buffers.is_empty() && textures.is_empty() {
         return;
     }
+    if crate::queues::real_compute() && is_compute(list7) {
+        let buffers: Vec<Buffer> = buffers
+            .iter()
+            .copied()
+            .map(|mut b| {
+                for i in 0..2 {
+                    (b.sync[i], b.access[i], _) = for_compute(b.sync[i], b.access[i], LAYOUT_COMMON);
+                }
+                sanitize_buffer(b)
+            })
+            .collect();
+        if !buffers.is_empty() {
+            emit_buffers_and_textures(list7, &buffers, &[]);
+        }
+        if !textures.is_empty() {
+            record_for_compute(list7, &[], textures);
+        }
+        return;
+    }
     if buffers.iter().all(buffer_legal) && textures.iter().all(texture_legal) {
         emit_buffers_and_textures(list7, buffers, textures);
     } else {
@@ -2998,11 +3017,112 @@ fn can_collapse_copy_wait(deferred: Option<Wait>, incoming: Wait, deep_barriers:
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    if crate::queues::real_compute() && is_compute(list7) {
+        return record_for_compute(list7, globals, textures);
+    }
     if globals.iter().all(global_legal) && textures.iter().all(texture_legal) {
         emit_globals_and_textures(list7, globals, textures);
     } else {
         record_sanitized(list7, globals, textures);
     }
+}
+
+fn is_compute(list7: &ID3D12GraphicsCommandList7) -> bool {
+    // SAFETY: a plain query of a live list.
+    let kind = unsafe { list7.GetType() };
+    kind == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE
+}
+
+/// What of a side a compute list's barrier may name: the stages, accesses
+/// and layouts of a compute queue. The graphics stages' work is on the other
+/// queue, and the fence wait between the two orders it. The layouts of the
+/// direct queue alone become their counterparts any queue may use.
+const fn for_compute(sync: u32, access: u32, layout: u32) -> (u32, u32, u32) {
+    const SYNC: u32 = SYNC_COMPUTE_SHADING
+        | SYNC_RAYTRACING
+        | SYNC_COPY
+        | SYNC_EXECUTE_INDIRECT
+        | SYNC_ALL_SHADING
+        | SYNC_NON_PIXEL_SHADING
+        | SYNC_EMIT_RTAS_POSTBUILD_INFO
+        | SYNC_CLEAR_UAV
+        | SYNC_BUILD_RTAS
+        | SYNC_COPY_RTAS;
+    const ACCESS: u32 = ACCESS_CONSTANT_BUFFER
+        | ACCESS_UNORDERED_ACCESS
+        | ACCESS_SHADER_RESOURCE
+        | ACCESS_INDIRECT_ARGUMENT
+        | ACCESS_COPY_DEST
+        | ACCESS_COPY_SOURCE
+        | ACCESS_RTAS_READ
+        | ACCESS_RTAS_WRITE;
+    let alone = sync == SYNC_NONE || sync & (SYNC_ALL | SYNC_SPLIT) != 0;
+    let sync = if alone {
+        sync
+    } else if sync & SYNC != 0 {
+        sync & SYNC
+    } else {
+        SYNC_ALL
+    };
+    let access = if access == ACCESS_NO_ACCESS || access == ACCESS_COMMON { access } else { access & ACCESS };
+    let layout = match layout {
+        LAYOUT_DIRECT_GENERIC_READ => LAYOUT_GENERIC_READ,
+        LAYOUT_DIRECT_UNORDERED_ACCESS => LAYOUT_UNORDERED_ACCESS,
+        LAYOUT_DIRECT_SHADER_RESOURCE => LAYOUT_SHADER_RESOURCE,
+        LAYOUT_DIRECT_COPY_SOURCE => LAYOUT_COPY_SOURCE,
+        other => other,
+    };
+    (sync, access, layout)
+}
+
+/// Textures a compute list takes from or to a layout of the graphics stages
+/// (targets, depth, resolve): counted, said a few times.
+static COMPUTE_GRAPHICS_LAYOUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline(never)]
+fn record_for_compute(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    let globals: Vec<Global> = globals
+        .iter()
+        .copied()
+        .map(|mut g| {
+            for i in 0..2 {
+                (g.sync[i], g.access[i], _) = for_compute(g.sync[i], g.access[i], LAYOUT_COMMON);
+            }
+            sanitize_global(g)
+        })
+        .collect();
+    let textures: Vec<Texture> = textures
+        .iter()
+        .copied()
+        .map(|mut t| {
+            for i in 0..2 {
+                if matches!(
+                    t.layout[i],
+                    LAYOUT_RENDER_TARGET | LAYOUT_DEPTH_STENCIL_WRITE | LAYOUT_DEPTH_STENCIL_READ | LAYOUT_RESOLVE_SOURCE
+                        | LAYOUT_RESOLVE_DEST | LAYOUT_SHADING_RATE_SOURCE
+                ) {
+                    let n = COMPUTE_GRAPHICS_LAYOUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n < 8 || n.is_power_of_two() {
+                        tracing::warn!(n, layouts = ?t.layout, "compute queue: a barrier names a layout of the graphics stages");
+                    }
+                }
+                (t.sync[i], t.access[i], t.layout[i]) = for_compute(t.sync[i], t.access[i], t.layout[i]);
+            }
+            sanitize_texture(t)
+        })
+        .collect();
+    emit_globals_and_textures(list7, &globals, &textures);
+}
+
+#[test]
+fn a_compute_lists_barriers_name_no_graphics_stage() {
+    assert_eq!(
+        for_compute(SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE | ACCESS_DEPTH_STENCIL_READ, LAYOUT_DIRECT_GENERIC_READ),
+        (SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE, LAYOUT_GENERIC_READ)
+    );
+    assert_eq!(for_compute(SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET, LAYOUT_COMMON), (SYNC_ALL, ACCESS_COMMON, LAYOUT_COMMON));
+    assert_eq!(for_compute(SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED), (SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED));
+    assert_eq!(for_compute(SYNC_ALL, ACCESS_COMMON, LAYOUT_UNORDERED_ACCESS), (SYNC_ALL, ACCESS_COMMON, LAYOUT_UNORDERED_ACCESS));
 }
 
 #[cold]

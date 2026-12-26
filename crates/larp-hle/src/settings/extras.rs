@@ -64,6 +64,13 @@ const SWITCHES: &[Switch] = &[
         default: "3",
     },
     Switch {
+        var: "LARP_PLANT_SIZE",
+        label: "Small plants in 3D",
+        help: "Up to how many times its own size a plant is a 3D model, inside the distance above. Bushes far away are a few pixels high, and as flat pictures they save 1 to 4 ms a picture among many plants. All keeps every plant at the full distance.",
+        values: &[("30", "30\u{d7}"), ("50", "50\u{d7}"), ("80", "80\u{d7}"), ("0", "All")],
+        default: "50",
+    },
+    Switch {
         var: "LARP_PLANT_MODELS",
         label: "Fine tree and plant models",
         help: "How much farther trees, palms and bushes keep their finer 3D model. Among many plants 3\u{d7} costs about a tenth of the frame rate more and Full about a third.",

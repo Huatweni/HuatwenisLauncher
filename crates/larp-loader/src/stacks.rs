@@ -96,7 +96,8 @@ pub fn dump_stacks() {
     }
     // SAFETY: we opened it.
     unsafe { CloseHandle(snapshot) };
-    eprintln!("larp: stacks of {} threads", ids.len());
+    // Every stack is read first and all are written after: writing takes far longer than a short stall lasts.
+    let mut read = Vec::with_capacity(ids.len());
     for id in ids {
         // SAFETY: opens a thread of our own process.
         let thread = unsafe {
@@ -109,7 +110,10 @@ pub fn dump_stacks() {
         if thread.is_null() {
             continue;
         }
-        let (frames, (priority, base)) = frames_of(thread);
+        read.push((id, thread, frames_of(thread)));
+    }
+    eprintln!("larp: stacks of {} threads", read.len());
+    for (id, thread, (frames, (priority, base))) in read {
         eprintln!(
             "  thread {id} \"{}\" start {} priority {priority} (base {base})",
             name_of(thread),

@@ -1068,7 +1068,7 @@ fn seal_rect_wave_slow(list: &mut List) -> Option<crate::indirect::RectBatchStat
     }
     // Production waves pre-acquire `prepass` in `prepare_rect_wave_if_needed`
     // before opening; `or_else(fresh_list)` covers direct unit-test harnesses.
-    let Some(prepass) = prepass.or_else(fresh_list) else {
+    let Some(prepass) = prepass.or_else(|| fresh_list(false)) else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
@@ -1132,7 +1132,7 @@ fn cut_for_rect_wave(list: &mut List) -> bool {
     let Some(current) = list.host.as_deref() else {
         return false;
     };
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(false) else {
         return false;
     };
     crate::barriers::flush(current);
@@ -1236,7 +1236,7 @@ fn prepare_rect_wave_if_needed(this: This, kind: u32) -> bool {
     if !will_expand || crate::host::host().is_none() {
         return false;
     }
-    prepare_rect_wave_with_probes(list, crate::indirect::rect_batch_available, fresh_list)
+    prepare_rect_wave_with_probes(list, crate::indirect::rect_batch_available, || fresh_list(false))
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -1365,7 +1365,7 @@ pub(crate) fn t4_eligible_for(this: This, require_p78: bool) -> bool {
 }
 
 pub(crate) fn t4_tail() -> Option<Box<crate::host::HostList>> {
-    fresh_list().or_else(|| {
+    fresh_list(false).or_else(|| {
         crate::t4::rejected(crate::t4::Reject::Allocation);
         None
     })
@@ -1495,22 +1495,24 @@ fn spare_state() -> Box<crate::draw::State> {
 }
 
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
-fn idle_list() -> Option<Box<crate::host::HostList>> {
+fn idle_list(compute: bool) -> Option<Box<crate::host::HostList>> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Idle(list, bytes) = idle.0.pop()?;
+    // (The last one, unless the title's compute queues have lists of their own type.)
+    let at = idle.0.iter().rposition(|i| i.0.compute == compute)?;
+    let Idle(list, bytes) = idle.0.remove(at);
     idle.1 -= bytes;
     Some(list)
 }
 
 /// A host list open for recording on one of this thread's allocators (for
 /// the part after a cut): one that has run, or a new one.
-fn fresh_list() -> Option<Box<crate::host::HostList>> {
-    match idle_list() {
+fn fresh_list(compute: bool) -> Option<Box<crate::host::HostList>> {
+    match idle_list(compute) {
         Some(list) => {
             list.open();
             Some(list)
         }
-        None => crate::host::host().and_then(|h| h.new_list().ok().map(Box::new)),
+        None => crate::host::host().and_then(|h| h.new_list_of(compute).ok().map(Box::new)),
     }
 }
 
@@ -1518,8 +1520,14 @@ fn fresh_list() -> Option<Box<crate::host::HostList>> {
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
-pub(crate) fn spare_list() -> Option<Box<crate::host::HostList>> {
-    idle_list().or_else(|| crate::host::host().and_then(|h| h.new_closed_list().ok().map(Box::new)))
+pub(crate) fn spare_list(compute: bool) -> Option<Box<crate::host::HostList>> {
+    idle_list(compute).or_else(|| crate::host::host().and_then(|h| h.new_closed_list_of(compute).ok().map(Box::new)))
+}
+
+/// Whether title list `this` records into compute lists.
+fn records_compute(this: This) -> bool {
+    // SAFETY: the title passes one of our lists.
+    crate::queues::real_compute() && crate::queues::compute_list(unsafe { (*this.cast::<List>()).kind })
 }
 
 thread_local! {
@@ -1675,7 +1683,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(current.compute) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1782,7 +1790,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         return;
     }
     defer_write_on(current, address, what, bytes);
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(current.compute) else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
@@ -1936,7 +1944,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 
 fn take_host(list: &mut List) -> Option<Box<crate::host::HostList>> {
     if list.taken.load(std::sync::atomic::Ordering::Relaxed) {
-        spare_list()
+        spare_list(records_compute(std::ptr::from_ref(list).cast()))
     } else {
         list.host.take()
     }
@@ -2092,7 +2100,7 @@ fn back_list_boxed(kind: u32) -> Box<List> {
 
 fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
     let host = match made {
-        Made::Title => crate::host::host().and_then(|h| match h.new_list() {
+        Made::Title => crate::host::host().and_then(|h| match h.new_list_of(crate::queues::compute_list(kind)) {
             Ok(list) => {
                 let mut state = Box::new(crate::draw::State::default());
                 state.set_pipeline(pipeline);
@@ -2215,7 +2223,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
     list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
     if list.host.is_none() {
-        list.host = spare_list();
+        list.host = spare_list(records_compute(this));
     }
     if let Some(host) = list.host.as_deref() {
         #[cfg(feature = "diagnostics")]
@@ -4696,7 +4704,7 @@ mod zero_gs_rect_wave_tests {
         assert!(prepare_rect_wave_with_probes(
             &mut list_a,
             crate::indirect::rect_batch_available,
-            fresh_list,
+            || fresh_list(false),
         ));
         for i in 0..180u64 {
             let current = list_a.host.as_deref().unwrap();
@@ -4727,7 +4735,7 @@ mod zero_gs_rect_wave_tests {
         assert!(prepare_rect_wave_with_probes(
             &mut list_b,
             crate::indirect::rect_batch_available,
-            fresh_list,
+            || fresh_list(false),
         ));
         assert!(!list_b.rect_wave_dirty);
         assert_eq!(list_b.earlier.len(), 1, "host_0 producer sealed before wave");
@@ -4796,7 +4804,7 @@ mod zero_gs_rect_wave_tests {
         assert!(prepare_rect_wave_with_probes(
             &mut list,
             crate::indirect::rect_batch_available,
-            fresh_list,
+            || fresh_list(false),
         ));
 
         let mut w1_slots = Vec::with_capacity(90);
@@ -4831,7 +4839,7 @@ mod zero_gs_rect_wave_tests {
         assert!(prepare_rect_wave_with_probes(
             &mut list,
             crate::indirect::rect_batch_available,
-            fresh_list,
+            || fresh_list(false),
         ));
         assert_eq!(list.earlier.len(), 2);
 
@@ -4882,7 +4890,7 @@ mod zero_gs_rect_wave_tests {
         // 1. Unavailable PSO -> fail closed without cutting.
         let mut list_no_pso = make_test_list(host);
         list_no_pso.rect_wave_dirty = true;
-        assert!(!prepare_rect_wave_with_probes(&mut list_no_pso, || false, fresh_list));
+        assert!(!prepare_rect_wave_with_probes(&mut list_no_pso, || false, || fresh_list(false)));
         assert!(!list_no_pso.rect_wave.has_prepass());
         assert!(list_no_pso.earlier.is_empty());
         list_no_pso.host.as_deref().unwrap().close();
@@ -4903,7 +4911,7 @@ mod zero_gs_rect_wave_tests {
         assert!(prepare_rect_wave_with_probes(
             &mut list_unused,
             crate::indirect::rect_batch_available,
-            fresh_list,
+            || fresh_list(false),
         ));
         assert!(list_unused.rect_wave.has_prepass());
         // Simulate thin.rs translator thread handoff (`clear_back_owner`) + `release_back`.
@@ -4921,7 +4929,7 @@ mod zero_gs_rect_wave_tests {
         assert!(prepare_rect_wave_with_probes(
             &mut list_thin,
             crate::indirect::rect_batch_available,
-            fresh_list,
+            || fresh_list(false),
         ));
         let (dst0, at0, _) = {
             let cur = list_thin.host.as_deref().unwrap();

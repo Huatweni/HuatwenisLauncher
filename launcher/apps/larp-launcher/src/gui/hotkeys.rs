@@ -116,7 +116,7 @@ pub(crate) const LAYOUTS: &[(&str, &[(&str, &str)])] = &[
         ("+INTERACT_LOCKON_VEH VEH_FLY_VERTICAL_FLIGHT_MODE", "E"),
         ("Quick throw", "G"), ("Detonate", "T"), ("Phone", "N"), ("Ping", "B"), ("Pocket menu", "Right"),
     ]),
-    // GTA V's PC keys: horn on E, the phone on Up, sticky bombs on G.
+    // The usual PC keys: horn on E, the phone on Up, sticky bombs on G.
     ("GTA V", &[
         ("Enter vehicle", "F"), ("Exit vehicle", "F"), ("Horn", "E"),
         ("+INTERACT_LOCKON_VEH VEH_FLY_VERTICAL_FLIGHT_MODE", "V"),

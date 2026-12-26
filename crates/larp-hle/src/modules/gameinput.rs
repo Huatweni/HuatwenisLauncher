@@ -40,6 +40,8 @@ pub(super) mod script;
 mod sdl;
 mod stats;
 mod touchpad;
+#[cfg(windows)]
+mod truekeys_status;
 mod pad_camera;
 #[cfg(windows)]
 mod warmup_mouse;
