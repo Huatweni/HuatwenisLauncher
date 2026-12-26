@@ -100,6 +100,8 @@ pub fn run(root: &Path, http: &dyn HttpClient, index: usize) -> Result<String> {
         .arg(&argv[1])
         .arg("--runs")
         .arg(&dir);
+    // A test drive plays on a save of its own, never on the player's.
+    cmd.env_remove(crate::saves::home::ENGINE);
     for arg in &argv[3..] {
         cmd.arg(format!("--arg={arg}"));
     }

@@ -114,19 +114,19 @@ const CURATED: &[(u8, &str, &[&str])] = &[
 /// names every key any of them moves, so picking one after another always lands the same.
 pub(crate) const LAYOUTS: &[(&str, &[(&str, &str)])] = &[
     ("Huatweni", &[
-        ("Enter vehicle", "F"), ("Exit vehicle", "F"), ("Horn", "V"),
+        ("Enter vehicle", "F"), ("Exit vehicle", "F"), ("Horn", "V"), ("Vehicle ability", "V"),
         ("+INTERACT_LOCKON_VEH VEH_FLY_VERTICAL_FLIGHT_MODE", "E"),
         ("Quick throw", "G"), ("Detonate", "T"), ("Phone", "N"), ("Ping", "B"), ("Pocket menu", "Right"),
     ]),
-    // GTA V's PC keys: horn on E, the phone on Up, sticky bombs on G.
+    // The usual PC keys: horn on E, the camera on V, the phone on Up, sticky bombs on G.
     ("GTA V", &[
-        ("Enter vehicle", "F"), ("Exit vehicle", "F"), ("Horn", "E"),
-        ("+INTERACT_LOCKON_VEH VEH_FLY_VERTICAL_FLIGHT_MODE", "V"),
+        ("Enter vehicle", "F"), ("Exit vehicle", "F"), ("Horn", "E"), ("Vehicle ability", "E"),
+        ("+INTERACT_LOCKON_VEH VEH_FLY_VERTICAL_FLIGHT_MODE", "J"),
         ("Quick throw", "T"), ("Detonate", "G"), ("Phone", "Up"), ("Ping", "B"), ("Pocket menu", "Right"),
     ]),
     // Red Dead Redemption 2's PC keys: E mounts / enters and leaves, B opens the satchel.
     ("RDR2", &[
-        ("Enter vehicle", "E"), ("Exit vehicle", "E"), ("Horn", "V"),
+        ("Enter vehicle", "E"), ("Exit vehicle", "E"), ("Horn", "V"), ("Vehicle ability", "V"),
         ("+INTERACT_LOCKON_VEH VEH_FLY_VERTICAL_FLIGHT_MODE", "F"),
         ("Quick throw", "G"), ("Detonate", "T"), ("Phone", "Up"), ("Ping", "N"), ("Pocket menu", "B"),
     ]),
@@ -281,6 +281,67 @@ pub(crate) fn key_of(binds: &[(String, Vec<String>)], tokens: &[String]) -> Opti
         .map(|(k, _)| k.clone())
 }
 
+/// What the engine itself keeps a key for, whatever truekeys.ini says (Settings, Interface).
+fn reserved(cfg: &LmbConfig, key: &str) -> Option<&'static str> {
+    let uses = ["opens the settings window", "shows the frame counter", "saves a screenshot"];
+    rows::own_keys(cfg).iter().zip(uses).find(|(own, _)| own.eq_ignore_ascii_case(key)).map(|(_, use_)| use_)
+}
+
+/// The settings that are also in truekeys' `[mouse]`, which turns the camera where it is
+/// installed: the row, its key there, and the values under both names (none: a number).
+const SHARED: [(&str, &str, &[(&str, &str)]); 4] = [
+    ("mouse_sens", "sensitivity", &[]),
+    ("ads_sens", "aim_sensitivity", &[]),
+    ("mouse_invert_y", "invert_y", &[("on", "true"), ("off", "false")]),
+    ("vehicle_auto_center", "vehicle_auto_center", &[("1", "on"), ("auto", "auto"), ("0", "off")]),
+];
+
+fn shared_row(key: &str) -> &'static rows::Row {
+    rows::ROWS.iter().find(|r| r.key == key).expect("a shared row")
+}
+
+fn same_value(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || matches!((a.parse::<f32>(), b.parse::<f32>()), (Ok(a), Ok(b)) if (a - b).abs() < 1e-3)
+}
+
+/// `cfg` with truekeys' own values, where they differ. Whether any did.
+fn mouse_from_keys(cfg: &mut LmbConfig, text: &str) -> bool {
+    let mut changed = false;
+    for (row, key, names) in SHARED {
+        let Some(now) = mouse_value(text, key).filter(|v| !v.is_empty()) else { continue };
+        let value = match names {
+            [] if now.parse::<f32>().is_ok_and(f32::is_finite) => now.as_str(),
+            _ => match names.iter().find(|(_, n)| n.eq_ignore_ascii_case(&now)) {
+                Some((value, _)) => value,
+                None => continue,
+            },
+        };
+        let row = shared_row(row);
+        if !same_value(&(row.get)(cfg), value) {
+            (row.set)(cfg, value);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// `text` with the settings changed between `was` and `now`, or `None` when it has them.
+fn mouse_to_keys(text: &str, was: &LmbConfig, now: &LmbConfig) -> Option<String> {
+    let mut out = text.to_string();
+    for (row, key, names) in SHARED {
+        let row = shared_row(row);
+        let value = (row.get)(now);
+        if same_value(&value, &(row.get)(was)) {
+            continue;
+        }
+        let value = names.iter().find(|(v, _)| *v == value).map_or(value, |(_, n)| (*n).to_string());
+        if mouse_value(&out, key).is_none_or(|v| !same_value(&v, &value)) {
+            out = set_mouse_value(&out, key, &value).ok()?;
+        }
+    }
+    (out != text).then_some(out)
+}
+
 // DROP shares Space with jump and both pickup actions in the stock file.
 // Moving it must never move those actions or displace another binding.
 fn validate_drop_key(text: &str, key: &str) -> Result<()> {
@@ -295,9 +356,10 @@ fn validate_drop_key(text: &str, key: &str) -> Result<()> {
     Ok(())
 }
 
-/// What a state section ([foot], [vehicle]...) puts on a key, for the conflict note.
+/// What a state section does with `key` on top of its native actions, and when: truekeys' own
+/// uses, which this page does not move. An action put on such a key happens together with it.
 pub(crate) fn layered(text: &str, key: &str) -> Vec<String> {
-    let mut out = vec![];
+    let mut out: Vec<String> = vec![];
     let mut sec = String::new();
     for l in text.lines() {
         if let Some(s) = section_of(l) {
@@ -310,12 +372,51 @@ pub(crate) fn layered(text: &str, key: &str) -> Vec<String> {
         if let Some((k, w, _)) = binding(l)
             && k.eq_ignore_ascii_case(key)
             && !w.is_empty()
-            && !out.contains(&sec)
         {
-            out.push(sec.clone());
+            let what = w.iter().find_map(|w| layered_use(w)).unwrap_or("more");
+            let when = match sec.as_str() {
+                "common" => "always",
+                "foot" => "on foot",
+                "aim" => "while aiming",
+                "melee" => "with empty hands",
+                "wheel" => "in the weapon wheel",
+                "vehicle" => "driving",
+                "passenger" => "as a passenger",
+                "menu" => "in menus",
+                "map" => "on the map",
+                other => other,
+            };
+            let line = format!("{what} ({when})");
+            if !out.contains(&line) {
+                out.push(line);
+            }
         }
     }
     out
+}
+
+fn layered_use(word: &str) -> Option<&'static str> {
+    let has = |t: &str| word.contains(t);
+    Some(match () {
+        _ if has("key:F23") => "hit, kick doors in",
+        _ if has("key:F22") => "interact, loot",
+        _ if has("key:F21") => "pick up",
+        _ if has("key:F20") => "camera view",
+        _ if has("key:F19") => "aim down the sight",
+        _ if has("key:F17") || has("key:F18") => "zoom",
+        _ if has("key:F16") => "switch shoulder",
+        _ if has("key:F15") => "radio",
+        _ if has("key:Tab") => "holster",
+        _ if has("key:C") => "look behind",
+        _ if has("key:Esc") => "pause",
+        _ if has("weapon:") => "weapon slot",
+        _ if has("LOCKON_POS") => "greet, yes",
+        _ if has("LOCKON_NEG") => "taunt, no",
+        _ if has("ACCELERATE") => "accelerate",
+        _ if has("@LS_") => "walk",
+        _ if has("@STEER") => "steer",
+        _ => return None,
+    })
 }
 
 /// Moves `tokens` to `key` in `[native]`: off every real key they are on (a line left with no
@@ -511,7 +612,50 @@ pub(crate) fn layout() -> Vec<Cap> {
     v
 }
 
+/// The name truekeys gives a pressed key: it goes by what the key types, like Windows, and tells
+/// the left and right Shift, Ctrl and Alt apart. `scan` and `ext` are the message's. Esc has none
+/// here: it lets go of the picked action.
+pub(crate) fn key_name(vk: u32, scan: u8, ext: bool) -> Option<&'static str> {
+    let names: (u32, &[&'static str]) = match vk {
+        0x30..=0x39 => (0x30, &["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]),
+        0x41..=0x5a => (0x41, &["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R",
+            "S", "T", "U", "V", "W", "X", "Y", "Z"]),
+        0x60..=0x6f => (0x60, &["Num0", "Num1", "Num2", "Num3", "Num4", "Num5", "Num6", "Num7", "Num8", "Num9", "NumMul",
+            "NumAdd", "", "NumSub", "NumDecimal", "NumDiv"]),
+        0x70..=0x7b => (0x70, &["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"]),
+        0x20..=0x28 => (0x20, &["Space", "PageUp", "PageDown", "End", "Home", "Left", "Up", "Right", "Down"]),
+        0xba..=0xc0 => (0xba, &["Semicolon", "Equals", "Comma", "Minus", "Period", "Slash", "Grave"]),
+        0xdb..=0xde => (0xdb, &["LBracket", "Backslash", "RBracket", "Quote"]),
+        0x08 => (0x08, &["Backspace"]),
+        0x09 => (0x09, &["Tab"]),
+        0x0d if !ext => (0x0d, &["Enter"]),
+        0x10 => (0x10, if scan == 0x36 { &["RShift"] } else { &["LShift"] }),
+        0x11 => (0x11, if ext { &["RCtrl"] } else { &["LCtrl"] }),
+        0x12 => (0x12, if ext { &["RAlt"] } else { &["LAlt"] }),
+        0x13 => (0x13, &["Pause"]),
+        0x14 => (0x14, &["CapsLock"]),
+        0x2d => (0x2d, &["Insert"]),
+        0x2e => (0x2e, &["Delete"]),
+        _ => return None,
+    };
+    names.1.get((vk - names.0) as usize).copied().filter(|n| !n.is_empty())
+}
+
 impl AppState {
+    /// An action is picked and the next key pressed is for it.
+    pub(crate) fn waits_for_key(&self) -> bool {
+        self.page == Page::Hotkeys && self.hk.selected.is_some() && self.search.is_none() && self.menu.is_none()
+    }
+    /// The key pressed for the picked action: the same as a click on that key.
+    pub(crate) fn hk_bind(&mut self, name: &str) -> Result<()> {
+        if !self.waits_for_key() {
+            return Ok(());
+        }
+        match layout().iter().position(|c| c.name == name) {
+            Some(i) => self.hk_activate(HK_KEY + i as u32),
+            None => Ok(()),
+        }
+    }
     fn hk_dir(&self) -> Option<PathBuf> {
         self.game.as_ref()?.parent().map(Path::to_path_buf)
     }
@@ -537,9 +681,47 @@ impl AppState {
         if !backup.exists() {
             std::fs::copy(&path, &backup).context("Could not back up truekeys.ini")?;
         }
+        let text = larp_launcher::truekeys::settle(&text).unwrap_or(text);
         std::fs::write(&path, &text).context("Could not save truekeys.ini")?;
         self.hk.text = Some(text);
+        self.mouse_settings_from_keys();
         Ok(())
+    }
+    /// truekeys' file, where it is installed and not switched off.
+    fn keys_file(&self) -> Option<PathBuf> {
+        let off = self.cfg.overrides.get("LARP_TRUEKEYS").is_some_and(|v| v.trim() == "0");
+        let dir = self.hk_dir().filter(|dir| !off && dir.join("amd_fidelityfx_loader_xbox_original.dll").is_file())?;
+        Some(dir.join(FILE)).filter(|path| path.is_file())
+    }
+    /// The mouse settings truekeys has go into ours: the Hotkeys page, the game and the player
+    /// change its file, and it is what the camera follows. Not over an edit that is not saved.
+    pub(crate) fn mouse_settings_from_keys(&mut self) {
+        if !self.writable() || self.launch.is_some() || self.pending.is_some() || self.cfg != self.saved {
+            return;
+        }
+        let Some(text) = self.keys_file().and_then(|path| std::fs::read_to_string(path).ok()) else { return };
+        let mut cfg = self.cfg.clone();
+        if !mouse_from_keys(&mut cfg, &text) {
+            return;
+        }
+        match store::save_lmb(&self.root, &cfg, "Mouse settings as in truekeys.ini") {
+            Ok(_) => {
+                self.saved = cfg.clone();
+                self.cfg = cfg;
+                self.stamp = file_stamp(&self.root);
+            }
+            Err(e) => self.log(&format!("Mouse settings of truekeys not kept: {e:#}")),
+        }
+    }
+    /// What was changed in ours goes to truekeys.
+    pub(crate) fn mouse_settings_to_keys(&mut self, was: &LmbConfig) {
+        let Some(path) = self.keys_file() else { return };
+        let new = std::fs::read_to_string(&path).ok().and_then(|text| mouse_to_keys(&text, was, &self.cfg));
+        if let Some(new) = new
+            && let Err(e) = self.hk_write(new)
+        {
+            self.log(&format!("truekeys.ini did not take the mouse settings: {e:#}"));
+        }
     }
     /// Where Import starts: the keybinds Save put in the launcher's folder.
     pub(crate) fn keybinds_dir(&self) -> PathBuf {
@@ -701,6 +883,9 @@ impl AppState {
                     self.hk.info = Some(cap.name.to_string());
                     return Ok(());
                 };
+                if let Some(use_) = reserved(&self.cfg, cap.name) {
+                    anyhow::bail!("{} {use_} in the game. Choose another key", cap.cap);
+                }
                 let act = &acts[i];
                 let old = key_of(&binds, &act.tokens);
                 if old.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(cap.name)) {
@@ -856,7 +1041,7 @@ impl AppState {
         let info = if let Some(i) = selected {
             let a = &acts[i];
             format!(
-                "{} is on {} — click a key to move it there (Esc or Clear to cancel).",
+                "{} is on {} — press or click a key to move it there (Esc or Clear to cancel).",
                 a.label,
                 sel_key.as_deref().map(cap_of).unwrap_or("no key")
             )
@@ -871,6 +1056,10 @@ impl AppState {
                     }
                     v
                 });
+            let names = match reserved(&self.cfg, &k) {
+                Some(use_) => vec![format!("{use_} (built in)")],
+                None => names,
+            };
             let layers = self.hk.text.as_deref().map(|t| layered(t, &k)).unwrap_or_default();
             let mut s = if names.is_empty() {
                 format!("{}: no game action.", cap_of(&k))
@@ -878,7 +1067,7 @@ impl AppState {
                 format!("{}: {}", cap_of(&k), names.join(", "))
             };
             if !layers.is_empty() {
-                s += &format!("  ·  truekeys also uses it in: {}", layers.join(", "));
+                s += &format!("  ·  Also: {}", layers.join(", "));
             }
             match &self.hk.note {
                 Some(n) => format!("{n}  ·  {s}"),
@@ -1021,7 +1210,12 @@ mod tests {
 
     #[test]
     fn layered_names_state_sections() {
-        assert_eq!(layered(INI, "g"), vec!["foot".to_string()]);
+        assert_eq!(layered(INI, "g").len(), 1);
+        assert!(layered(INI, "g")[0].ends_with("(on foot)"));
+        let text = "[native]\nJ = DUCK\n[foot]\nJ = key:F23\nK =\nE = short(0-80):key:F21 hold:key:F22\n[vehicle]\nJ = key:F20\n";
+        assert_eq!(layered(text, "J"), ["hit, kick doors in (on foot)", "camera view (driving)"]);
+        assert_eq!(layered(text, "E"), ["pick up (on foot)"]);
+        assert!(layered(text, "K").is_empty());
         assert!(layered(INI, "Space").is_empty());
     }
 
@@ -1063,6 +1257,59 @@ mod tests {
     }
 
     #[test]
+    fn mouse_settings_are_the_same_on_both_pages() {
+        let text = "[mouse]\nsensitivity = 1.35\naim_sensitivity = 0.7\ninvert_y = true\nvehicle_auto_center = off\n\n[foot]\n";
+        let mut cfg = LmbConfig::default();
+        assert!(mouse_from_keys(&mut cfg, text));
+        assert_eq!((cfg.controls.sensitivity, cfg.controls.invert_y), (1.35, true));
+        assert_eq!(cfg.overrides.get("LARP_ADS_SENS").map(String::as_str), Some("0.7"));
+        assert_eq!((shared_row("vehicle_auto_center").get)(&cfg), "0");
+        assert!(!mouse_from_keys(&mut cfg, text), "once is enough");
+        let was = cfg.clone();
+        assert_eq!(mouse_to_keys(text, &was, &cfg), None);
+        (shared_row("mouse_invert_y").set)(&mut cfg, "off");
+        (shared_row("vehicle_auto_center").set)(&mut cfg, "auto");
+        let new = mouse_to_keys(text, &was, &cfg).unwrap();
+        assert_eq!(new, text.replace("= true", "= false").replace("= off", "= auto"));
+        // Only what was changed: a value the player has in the file stays.
+        assert_eq!(mouse_value(&new, "sensitivity").as_deref(), Some("1.35"));
+    }
+
+    #[test]
+    fn the_engines_own_keys_are_never_given_to_an_action() {
+        let mut cfg = LmbConfig::default();
+        assert!(reserved(&cfg, "F10").is_some() && reserved(&cfg, "F9").is_some() && reserved(&cfg, "Insert").is_none());
+        (shared_row("panel_key").set)(&mut cfg, "F10");
+        assert_eq!(rows::own_keys(&cfg), ["F9", "F10", "F11"].map(String::from), "the two trade places");
+        cfg.overrides.insert("LARP_MENU_KEY".into(), "Insert".into());
+        cfg.overrides.insert("LARP_PANEL_KEY".into(), "Insert".into());
+        assert_eq!(rows::own_keys(&cfg), ["Insert", "F9", "F11"].map(String::from));
+        assert!(reserved(&cfg, "Insert").is_some() && reserved(&cfg, "F10").is_none());
+    }
+
+    /// `LARP_KEYS_IN` (a truekeys.ini) and `LARP_KEYS_OUT` (a folder): writes the file as each
+    /// layout and the split leave it, for a look at what every key then does.
+    #[test]
+    fn layouts_written_out_on_request() {
+        let (Some(from), Some(to)) = (std::env::var_os("LARP_KEYS_IN"), std::env::var_os("LARP_KEYS_OUT")) else {
+            return;
+        };
+        let text = std::fs::read_to_string(from).unwrap();
+        let split = larp_launcher::truekeys::split(&text, true).unwrap_or_else(|| text.clone());
+        let split = larp_launcher::truekeys::pickup(&split, std::env::var_os("LARP_KEYS_WEAPONS").is_some()).unwrap_or(split);
+        for (name, moves) in std::iter::once(("As it is", &[][..])).chain(LAYOUTS.iter().map(|(n, m)| (*n, *m))) {
+            let new = apply_layout(&split, moves).unwrap();
+            let new = larp_launcher::truekeys::settle(&new).unwrap_or(new);
+            assert_eq!(larp_launcher::truekeys::settle(&new), None, "{name}");
+            let new = match std::env::var("LARP_KEYS_WALK") {
+                Ok(key) => larp_launcher::truekeys::walk(&new, Some((&key, 0.4))).expect("walk key"),
+                Err(_) => new,
+            };
+            std::fs::write(Path::new(&to).join(format!("{name}.ini")), new).unwrap();
+        }
+    }
+
+    #[test]
     fn the_installed_file_parses_when_present() {
         let path = Path::new(r"C:\Games\Grand Theft Auto VI\game\truekeys.ini");
         let Ok(text) = std::fs::read_to_string(path) else {
@@ -1092,6 +1339,20 @@ mod tests {
 
 /// Every group and page of the keyboard: no control may land on another.
 #[cfg(test)]
+/// Every drawn key can be pressed too, but Esc (it cancels), the wheel and the left button.
+#[test]
+fn every_drawn_key_has_a_press() {
+    let mut pressed: Vec<&str> = ["Mouse2", "Mouse3", "Mouse4", "Mouse5"].into();
+    for vk in 0..=255 {
+        for (scan, ext) in [(0, false), (0x36, false), (0, true)] {
+            pressed.extend(key_name(vk, scan, ext));
+        }
+    }
+    let missing: Vec<_> = layout().iter().map(|c| c.name).filter(|n| !pressed.contains(n)).collect();
+    assert_eq!(missing, ["Esc", "Mouse1", "WheelUp", "WheelDown"]);
+    assert!(pressed.iter().all(|n| layout().iter().any(|c| c.name == *n)));
+}
+
 #[test]
 fn keyboard_controls_never_overlap() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -1112,6 +1373,15 @@ fn keyboard_controls_never_overlap() -> Result<()> {
     app.goto(Page::Hotkeys);
     app.hk_load();
     app.until = 0.;
+    // Pressed for the picked action: the same as clicked. With none picked it does nothing.
+    let jump = |app: &AppState| key_of(&app.hk_actions().0, &["JUMP".to_owned()]);
+    app.input(Input::Bind("K"))?;
+    assert_eq!(jump(&app).as_deref(), Some("J"));
+    app.hk.selected = app.hk_actions().1.iter().position(|a| a.label == "Jump");
+    assert!(app.waits_for_key());
+    app.input(Input::Bind("K"))?;
+    assert_eq!(jump(&app).as_deref(), Some("K"));
+    assert!(!app.waits_for_key());
     for group in 0..GROUPS.len() {
         for invert in [false, true] {
             app.hk.group = group;

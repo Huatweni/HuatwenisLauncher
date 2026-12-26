@@ -226,12 +226,12 @@ fn five_main_tabs_with_settings_highlight_on_every_sub_view() -> Result<()> {
         assert!(tab_active(&a, 1), "SETTINGS tab dark on {page:?}");
     }
     for (id, page) in [
-        (SUB_NAV + 5, Page::Tools),
+        (SUB_NAV + 7, Page::Tools),
         (SHADERS, Page::Shader),
         (BACK, Page::Tools),
         (HISTORY, Page::Snapshots),
         (BACK, Page::Tools),
-        (SUB_NAV + 6, Page::Overlay),
+        (SUB_NAV + 4, Page::Overlay),
     ] {
         click(&mut a, id)?;
         assert_eq!(a.page, page);
@@ -291,13 +291,9 @@ fn every_row_is_a_real_lmb_setting() -> Result<()> {
 fn motion_blur_sits_with_visuals_and_heat_haze_label_is_searchable() -> Result<()> {
     let heat = ROWS[key("heatwave")];
     assert_eq!(heat.title, "Heat haze / heatwave");
-    let visuals: Vec<_> = ROWS
-        .iter()
-        .filter(|r| r.section == Section::Visuals)
-        .map(|r| r.key)
-        .collect();
-    let at = |k| visuals.iter().position(|v| *v == k).unwrap();
-    assert!(at("motion_blur") <= at("heatwave") + 1 && at("depth_of_field") < at("motion_blur"));
+    let effects = rows::LAYOUT.iter().find(|p| p.1 == Section::Effects).expect("effects");
+    assert_eq!((effects.0, &effects.2[..2]), (Page::Graphics, &["motion_blur", "motion_blur_limit"][..]));
+    assert!(effects.2.contains(&"heatwave") && effects.2.contains(&"depth_of_field"));
     let blur = ROWS[key("motion_blur")];
     let mut cfg = LmbConfig::default();
     assert!(!cfg.graphics.game.contains_key("motion_blur"));
@@ -362,7 +358,7 @@ fn motion_blur_strength_has_seven_steps_that_round_trip_through_lmb_toml() -> Re
 fn motion_blur_strength_steps_from_the_graphics_page() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
-    click(&mut a, NAV + 1)?;
+    settings_tab(&mut a, 1)?;
     show(&mut a, "motion_blur")?;
     let i = key("motion_blur");
     assert_eq!(a.value_label(i), "100%");
@@ -394,6 +390,25 @@ fn section_keys(a: &AppState, section: Section) -> Vec<&'static str> {
 }
 
 #[test]
+fn native_renderer_requires_local_helper_and_rtx() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut a = app(dir.path())?;
+    let i = key("native_renderer");
+    a.hw.vendor = Some(0x10de);
+    a.hw.gpu = Some("NVIDIA GeForce RTX 3080".into());
+    assert!(!a.visible(i));
+    fs::create_dir_all(dir.path().join("bin"))?;
+    fs::write(dir.path().join("bin/huatweni-native.exe"), b"fixture")?;
+    assert!(a.visible(i));
+    a.hw.vendor = Some(0x1002);
+    a.hw.gpu = Some("AMD Radeon".into());
+    assert!(!a.visible(i));
+    a.cfg.ui.native_renderer = true;
+    assert!(a.visible(i), "must be able to turn it off");
+    Ok(())
+}
+
+#[test]
 fn graphics_core_groups_upscalers_and_frame_generation() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
@@ -404,64 +419,30 @@ fn graphics_core_groups_upscalers_and_frame_generation() -> Result<()> {
         Ok(())
     })?;
     click(&mut a, NAV + 1)?;
-    assert!(!a.advanced);
+    assert_eq!(a.page, Page::Upscaling);
     assert_eq!(
         a.items()[..5],
         [
-            Item::Head(Section::Core),
+            Item::Head(Section::Upscaling),
             Item::Row(key("upscaler")),
             Item::Row(key("upscaler_mode")),
-            Item::Row(key("frame_generator")),
-            Item::Row(key("frame_generation")),
+            Item::Row(key("dlss_preset")),
+            Item::Row(key("scaling_mode")),
         ]
     );
-    let titles: Vec<_> = section_keys(&a, Section::Core)
+    let titles: Vec<_> = section_keys(&a, Section::FrameGeneration)
         .iter()
         .map(|k| ROWS[key(k)].title)
         .collect();
-    assert_eq!(titles, ["Upscaler", "Upscaling quality", "Frame generator", "Frame generation multiplier", "NVIDIA DLSS backend", "XeSS frame generation", "MFG Unlocker"]);
+    assert_eq!(titles, ["Frame generation multiplier", "Frame generator", "NVIDIA DLSS backend", "Frame Gen camera", "XeSS frame generation", "MFG Unlocker", "Clean frames for generation"]);
     let multipliers: Vec<_> = a
         .choices(key("frame_generation"))
         .into_iter()
         .map(|(_, label)| label)
         .collect();
     assert_eq!(multipliers, ["Off", "2×", "3×", "4×", "5×", "6×"]);
-    assert_eq!(
-        section_keys(&a, Section::Visuals),
-        [
-            "sharpening",
-            "sharpen_mode",
-            "depth_of_field",
-            "vignette",
-            "heatwave",
-            "motion_blur",
-            "view_distance",
-            "driving_detail",
-            "mip_fade",
-            "crowd_density",
-            "traffic_density",
-            "movies",
-            "ultimate_edition",
-            "vice_city_pack",
-            "extra_ids",
-            "exposure", "upscaler_stabilise", "texture_bias", "taa", "motion_blur_limit",
-        ]
-    );
-    assert_eq!(a.items().last(), Some(&Item::Head(Section::Advanced)));
-    assert!(section_keys(&a, Section::Advanced).is_empty());
-    for name in ["rr_mode", "reflex"] {
-        assert!(a.row_activate(key(name), 1, None).is_err(), "{name} reachable while collapsed");
-    }
-    a.focus = ADV_TOGGLE;
-    a.reveal = true;
-    frame(&mut a)?;
-    frame(&mut a)?;
-    click(&mut a, ADV_TOGGLE)?;
-    let advanced = section_keys(&a, Section::Advanced);
-    for name in ["rr_mode", "reflex"] {
-        assert!(advanced.contains(&name), "{name} missing from Advanced");
-        assert_eq!(ROWS[key(name)].section, Section::Advanced);
-    }
+    assert_eq!(section_keys(&a, Section::RayReconstruction), ["rr_mode", "rr_preset"]);
+    assert_eq!(section_keys(&a, Section::InputDelay), ["reflex", "frame_warp"]);
     a.activate(row_id("frame_generator"), 1, None)?;
     a.activate(row_id("rr_mode"), 1, None)?;
     a.activate(row_id("reflex"), 1, None)?;
@@ -475,7 +456,7 @@ fn graphics_core_groups_upscalers_and_frame_generation() -> Result<()> {
         c.graphics.upscaler = "dlss".into();
         Ok(())
     })?;
-    assert!(!section_keys(&a, Section::Advanced).contains(&"rr_mode"));
+    assert_eq!(section_keys(&a, Section::RayReconstruction), ["rr_preset"]);
     Ok(())
 }
 
@@ -487,13 +468,15 @@ fn advanced_badge_ignores_preset_owned_values() -> Result<()> {
     a.hw.gpu = Some("NVIDIA GeForce RTX 5090".into());
     for preset in 0..PRESETS.len() {
         a.preset(preset)?;
-        assert_eq!(a.advanced_changes(), 0, "{}", PRESETS[preset].0);
+        for place in rows::layout() {
+            assert_eq!(a.changes(place.1), 0, "{} {:?}", PRESETS[preset].0, place.1);
+        }
     }
     a.save_now("Reflex off", |c| {
         c.graphics.reflex = "off".into();
         Ok(())
     })?;
-    assert_eq!(a.advanced_changes(), 1);
+    assert_eq!(a.changes(Section::InputDelay), 1);
     Ok(())
 }
 
@@ -650,7 +633,7 @@ fn new_cache_epoch_rotates_the_default_cache_and_offers_one_click_cleanup() -> R
     assert!(notices(&a).is_empty() && a.cache_dir() == fresh);
 
     frame(&mut a)?;
-    settings_tab(&mut a, 5)?;
+    settings_tab(&mut a, 7)?;
     frame(&mut a)?;
     click(&mut a, SHADERS)?;
     frame(&mut a)?;
@@ -734,7 +717,7 @@ fn old_cache_cleanup_refuses_paths_the_launcher_does_not_own() -> Result<()> {
 fn dlc_dualsense_vodka_and_hdr_dimming() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
-    click(&mut a, NAV + 1)?;
+    settings_tab(&mut a, 1)?;
     for name in ["ultimate_edition", "vice_city_pack"] {
         show(&mut a, name)?;
         click(&mut a, row_id(name))?;
@@ -750,7 +733,7 @@ fn dlc_dualsense_vodka_and_hdr_dimming() -> Result<()> {
     show(&mut a, "preset")?;
     click(&mut a, row_id("preset"))?;
     // The controller speaker is on the Audio tab.
-    settings_tab(&mut a, 4)?;
+    settings_tab(&mut a, 5)?;
     frame(&mut a)?;
     show(&mut a, "ds_speaker")?;
     let speaker = a.cfg.controls.ds_speaker;
@@ -826,13 +809,13 @@ fn controller_polish_rows_edit_and_save() -> Result<()> {
         ]
     );
     for (name, title, section) in [
-        ("first_person", "First-person mode", Section::Controls),
-        ("pad_first_person", "First-Person shortcut", Section::Controls),
+        ("first_person", "First-person mode", Section::Driving),
+        ("pad_first_person", "First-Person shortcut", Section::Controller),
         ("ds_touchpad_map", "DualSense touchpad map", Section::DualSense),
-        ("pad_chord", "Start + Select F10 chord", Section::Overlay),
+        ("pad_chord", "Start + Select opens the menu", Section::Controller),
     ] {
         let row = ROWS[key(name)];
-        assert_eq!((row.title, row.section), (title, section));
+        assert_eq!((row.title, rows::place(key(name)).1), (title, section));
     }
     assert!(ROWS[key("pad_chord")].help.contains("lag-free"));
 
@@ -858,13 +841,7 @@ fn controller_polish_rows_edit_and_save() -> Result<()> {
         show(&mut a, name)?;
         click(&mut a, row_id(name))?;
     }
-    assert!(parts(&a, row_id("pad_chord")).is_empty());
-    settings_tab(&mut a, 5)?;
-    frame(&mut a)?;
-    settings_tab(&mut a, 6)?;
-    frame(&mut a)?;
     show(&mut a, "pad_chord")?;
-    assert!(parts(&a, row_id("first_person")).is_empty());
     click(&mut a, row_id("pad_chord"))?;
     a.flush()?;
     let s = saved(&a)?;
@@ -920,7 +897,6 @@ fn wheel_scrolls_without_leaving_pointer_mode() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
     click(&mut a, NAV + 1)?;
-    a.advanced = true;
     frame(&mut a)?;
     assert!(a.scroll_max > 132.);
     a.input(Input::Move(600., 300.))?;
@@ -976,7 +952,7 @@ fn focus_reloads_external_edits_or_asks() -> Result<()> {
 fn typed_values_commit_on_blur_tab_switch_and_play() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
-    settings_tab(&mut a, 1)?;
+    settings_tab(&mut a, 2)?;
     frame(&mut a)?;
     let rate = key("frame_rate");
     a.typing = Some((rate, "144".into()));
@@ -1044,8 +1020,7 @@ fn vendor_rules_hide_nvidia_only_rows() -> Result<()> {
     let mut a = app(d.path())?;
     a.hw.vendor = Some(0x1002);
     a.hw.gpu = Some("AMD Radeon RX 7900 XTX".into());
-    a.goto(Page::Graphics);
-    a.advanced = true;
+    a.goto(Page::Upscaling);
     let items = a.items();
     for name in ["reflex", "dlss_preset", "frame_warp", "streamline", "mfg_unlocker"] {
         assert!(!items.contains(&Item::Row(key(name))), "{name} visible on AMD");
@@ -1095,11 +1070,7 @@ fn frame_warp_conflict_offers_both_fixes() -> Result<()> {
         frame(&mut a)?;
         assert!(a.warp_conflict());
     }
-    assert!(!a.items().contains(&Item::Warp));
-    a.focus = ADV_TOGGLE;
-    a.reveal = true;
-    frame(&mut a)?;
-    click(&mut a, ADV_TOGGLE)?;
+    assert_eq!(a.page, Page::Upscaling);
     a.focus = WARP_FG_OFF;
     a.reveal = true;
     frame(&mut a)?;
@@ -1320,10 +1291,13 @@ fn setup_lists_titles_and_recommends_for_vram() -> Result<()> {
     assert!(!parts(&a, BROWSE).is_empty());
     click(&mut a, NEXT)?;
     assert_eq!(a.page, Page::Setup(2));
-    assert_eq!(a.focus, PRESET + a.recommended() as u32);
     frame(&mut a)?;
     click(&mut a, NEXT)?;
     assert_eq!(a.page, Page::Setup(3));
+    assert_eq!(a.focus, PRESET + a.recommended() as u32);
+    frame(&mut a)?;
+    click(&mut a, NEXT)?;
+    assert_eq!(a.page, Page::Setup(4));
     assert!(a.selected().is_some(), "setup leaves a preset chosen");
     frame(&mut a)?;
     click(&mut a, DONE)?;
@@ -1335,7 +1309,7 @@ fn setup_lists_titles_and_recommends_for_vram() -> Result<()> {
 fn tools_open_files_and_folders() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
-    settings_tab(&mut a, 5)?;
+    settings_tab(&mut a, 7)?;
     frame(&mut a)?;
     let Action::Open(path) = click(&mut a, LMB_FILE)? else {
         bail!("lmb.toml not opened")
@@ -1357,7 +1331,7 @@ fn snapshots_show_time_and_summary_not_ids() -> Result<()> {
     let mut a = app(d.path())?;
     a.preset(0)?;
     a.preset(3)?;
-    settings_tab(&mut a, 5)?;
+    settings_tab(&mut a, 7)?;
     frame(&mut a)?;
     click(&mut a, HISTORY)?;
     assert!(!a.snapshots.is_empty());
@@ -1505,7 +1479,7 @@ fn probe_failure_and_steam_consent_never_block_play() -> Result<()> {
     a.probe = Some(std::thread::spawn(|| bail!("Driver unavailable")));
     assert!(!a.busy());
     a.first_steam = false;
-    a.goto(Page::Setup(3));
+    a.goto(Page::Setup(4));
     assert_eq!(a.activate(PLAY, 1, None)?, Action::Play);
     while !a.probe.as_ref().unwrap().is_finished() {
         std::thread::yield_now()
@@ -1517,7 +1491,7 @@ fn probe_failure_and_steam_consent_never_block_play() -> Result<()> {
     assert!(a.close_steam);
     a.steam.clear();
     a.first_steam = true;
-    a.goto(Page::Setup(3));
+    a.goto(Page::Setup(4));
     a.activate(PLAY, 1, None)?;
     assert!(a.message.contains("Tools") && !a.first_steam && !a.close_steam);
     Ok(())
@@ -1615,7 +1589,7 @@ fn hotkeys_and_changelog_pages_open_and_draw() -> Result<()> {
     assert_eq!(a.page, Page::Controls);
     frame(&mut a)?;
     assert!(tab_active(&a, 1));
-    settings_tab(&mut a, 4)?;
+    settings_tab(&mut a, 5)?;
     assert_eq!(a.page, Page::Audio);
     frame(&mut a)?;
     assert!(tab_active(&a, 1));
@@ -1679,7 +1653,7 @@ fn the_performance_page_reads_the_last_session_and_saves_a_report() -> Result<()
     larp_launcher::perf::remember(&logs, &old.summary("older", "Xbox Series S · DLSS quality · FG 2x · draw 80%"))?;
     fs::write(logs.join("play.log.err"), newer)?;
     fs::write(logs.join("play.log"), "settings       lmb.toml: LARP_UPSCALER=dlss\nsettings       lmb.toml: LARP_UPSCALER_SCALE=quality\nsettings       lmb.toml: LARP_FRAME_GENERATION=2x\nsettings       lmb.toml: LARP_LOD_SCALE_DEFAULT=0.80\nconsole        Xbox Series S\n")?;
-    settings_tab(&mut a, 5)?;
+    settings_tab(&mut a, 7)?;
     frame(&mut a)?;
     click(&mut a, PERF_PAGE)?;
     assert_eq!(a.page, Page::Performance);
@@ -1703,6 +1677,70 @@ fn the_performance_page_reads_the_last_session_and_saves_a_report() -> Result<()
     Ok(())
 }
 
+/// Four found folders and four backups: the most that is listed.
+fn crowd_saves(a: &mut AppState, dir: &Path) -> Result<()> {
+    a.save_sources.clear();
+    a.backups.clear();
+    for i in 0..4 {
+        let path = dir.join(format!("port-{i}/data/7952987A/saves"));
+        fs::create_dir_all(path.join("0009000000000001"))?;
+        fs::write(path.join(format!("0009000000000001/slot{i}.sav")), b"save")?;
+        a.save_sources.push(saves::SaveSource {
+            path,
+            label: format!("port-{i}"),
+            slot_count: 1,
+            total_bytes: 4,
+            modified_unix: 0,
+            is_zip: false,
+        });
+        a.backups.push(dir.join(format!("backup-{i}")));
+    }
+    Ok(())
+}
+
+#[test]
+fn setup_imports_saves_on_its_own_step_and_can_skip_it() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = fixture(d.path(), None, d.path().join("art"))?;
+    a.goto(Page::Setup(1));
+    frame(&mut a)?;
+    click(&mut a, SETUP_TAB + 1)?;
+    assert_eq!(a.page, Page::Setup(2));
+    let outside = tempfile::tempdir()?;
+    crowd_saves(&mut a, outside.path())?;
+    frame(&mut a)?;
+    for id in [SAVE_PICK, SETUP_SKIP, NEXT, BACK, SAVE_SOURCE, SAVE_SOURCE + 3] {
+        assert!(!parts(&a, id).is_empty(), "{id} missing on the saves step");
+    }
+    assert_eq!(click(&mut a, SAVE_PICK)?, Action::PickSave);
+    click(&mut a, SAVE_SOURCE + 2)?;
+    finish_task(&mut a)?;
+    assert_eq!(a.page, Page::Setup(2), "an import stays on the step");
+    assert!(a.save_note.starts_with("Copied 1 save files"), "{}", a.save_note);
+    let saves = d.path().join("data").join(a.title_id()).join("saves/0009000000000001");
+    assert!(saves.join("slot2.sav").is_file());
+    frame(&mut a)?;
+    click(&mut a, SETUP_SKIP)?;
+    assert_eq!(a.page, Page::Setup(3));
+    // The last step always leaves a preset chosen, also when it is opened from the top.
+    frame(&mut a)?;
+    click(&mut a, SETUP_TAB + 3)?;
+    assert!(a.page == Page::Setup(4) && a.selected().is_some());
+    for n in [3, 2, 1] {
+        frame(&mut a)?;
+        click(&mut a, BACK)?;
+        assert_eq!(a.page, Page::Setup(n));
+    }
+    // Without a game only the first step opens.
+    a.game = None;
+    frame(&mut a)?;
+    assert!(parts(&a, SETUP_TAB + 1).is_empty());
+    let refused = a.activate(NEXT, 1, None).unwrap_err();
+    assert_eq!(format!("{refused:#}"), "Choose your game folder first");
+    assert_eq!(a.page, Page::Setup(1));
+    Ok(())
+}
+
 #[test]
 fn saves_tab_lists_backs_up_and_restores() -> Result<()> {
     let d = tempfile::tempdir()?;
@@ -1715,6 +1753,11 @@ fn saves_tab_lists_backs_up_and_restores() -> Result<()> {
         assert!(!parts(&a, id).is_empty(), "{id} missing on SAVES");
     }
     assert_eq!(click(&mut a, SAVE_PICK)?, Action::PickSave);
+    crowd_saves(&mut a, d.path())?;
+    frame(&mut a)?;
+    for id in [SAVE_SOURCE, SAVE_SOURCE + 3, BACKUP, BACKUP + 3] {
+        assert!(!parts(&a, id).is_empty(), "{id} missing on a full SAVES page");
+    }
     // No Back button: it is a main tab of its own now.
     assert!(parts(&a, BACK).is_empty());
     a.input(Input::Key(27))?;
@@ -1834,5 +1877,33 @@ fn sound_pickers_copy_separate_tracks_and_preserve_existing_on_error() -> Result
         assert!(a.import_music(&src, startup).is_err());
         assert_eq!(fs::read_to_string(dir.path().join("sfx").join(name))?, name);
     }
+    Ok(())
+}
+
+/// Rows that were kept as engine variables: an old file keeps its values, now where the engine
+/// and the F10 menu read them.
+#[test]
+fn rows_kept_as_overrides_move_to_their_own_keys() -> Result<()> {
+    let old = "[controls]\nsensitivity = 1.00\ninvert_y = false\n\n[overrides]\nLARP_MOUSE_SENS = \"1.5\"\n\
+        LARP_MOUSE_INVERT_Y = \"1\"\nLARP_VEHICLE_AUTO_CENTER = \"auto\"\nLARP_HUD_SCALE = \"75%\"\n\
+        LARP_EXPOSURE = \"0.5\"\nLARP_LANGUAGE = \"de\"\nLARP_TEXTURE_DETAIL = \"own\"\nLARP_CARD_CLOCK = \"1\"\n";
+    assert!(LmbConfig::has_row_overrides(old));
+    let cfg = LmbConfig::parse(old)?;
+    let get = |cfg: &LmbConfig, k: &str| (ROWS[key(k)].get)(cfg);
+    for (k, v) in [
+        ("mouse_sens", "1.5"),
+        ("mouse_invert_y", "on"),
+        ("vehicle_auto_center", "auto"),
+        ("hud_scale", "75%"),
+        ("exposure", "+0.5"),
+        ("language", "de"),
+        ("texture_detail", "full"),
+    ] {
+        assert_eq!(get(&cfg, k), v, "{k}");
+    }
+    assert_eq!(cfg.overrides.keys().map(String::as_str).collect::<Vec<_>>(), ["LARP_CARD_CLOCK", "LARP_TEXTURE_DETAIL"]);
+    let text = cfg.serialize();
+    assert!(text.contains("sensitivity = 1.50") && text.contains("invert_y = true"));
+    assert_eq!(LmbConfig::parse(&text)?, cfg);
     Ok(())
 }

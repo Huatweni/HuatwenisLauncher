@@ -296,6 +296,20 @@ pub fn run(
     larp_loader::start_rea_profiler(image.base(), image.info().size_of_image as usize);
     #[cfg(feature = "diagnostics")]
     diagnostics();
+    // Three known ends of the title it can go on from; nothing is changed until one happens.
+    let on = |name: &str| std::env::var(name).map_or(true, |v| v.trim() != "0");
+    if on("LARP_PARACHUTE_GUARD") {
+        let known = larp_loader::enable_parachute_guard(&hash, image.base());
+        tracing::info!(known, "parachute mission: its one call on no object is skipped (LARP_PARACHUTE_GUARD=0: the title's crash)");
+    }
+    if on("LARP_SCRIPT_GUARD") {
+        let known = larp_loader::enable_script_guard(&hash, image.base());
+        tracing::info!(known, "scripts: a field of no object reads as zero (LARP_SCRIPT_GUARD=0: the title's crash)");
+    }
+    if on("LARP_JOBPOOL_WAIT") {
+        let known = larp_loader::enable_frame_batch_take(&hash, image.base());
+        tracing::info!(known, "job pool: a batch that finds every context taken waits for one (LARP_JOBPOOL_WAIT=0: the title's crash)");
+    }
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
@@ -369,10 +383,12 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::stream_speed::install(&hash, image.base());
     crate::hooks::plants::install(&hash, image.base());
+    crate::hooks::plant_models::install(&hash, image.base());
     crate::hooks::texture_hold::install(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::reflection_tiles::install(&hash, image.base());
+    crate::hooks::screen_effects::install(&hash, image.base());
     crate::hooks::rt_ultra(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());

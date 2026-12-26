@@ -2,22 +2,22 @@
 
 Huatweni's Launcher combines **LMB (larp-more-better)** and **VODKA** in one Windows port. Pick a quality preset, check your system and launch from one window. The installer includes the launcher, engines and runtime support files, plus Huatweni's Menu. Bring your own legally obtained Xbox Series GDK game files.
 
-[Download the Windows installer](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v2.2.0) | [Release history](https://github.com/Huatweni/HuatwenisLauncher/releases) | [Credits](CREDITS.md)
+[Download the Windows installer](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v2.2.1) | [Release history](https://github.com/Huatweni/HuatwenisLauncher/releases) | [Credits](CREDITS.md)
 
-## Updating from 2.1.x
+## Updating from 2.2.0 or older
 
 Close the game, open the version menu at the bottom left and choose **Check for updates**. If your update feed is disabled, run the installer over your existing folder. Back up your settings and mods first.
 
-Version 2.2.0 keeps detail for longer while driving, makes trees change less visibly up close and steadies DLSS frame generation on RTX 20 and 30 cards.
+Version 2.2.1 keeps trees, grass and small objects visible from farther away, removes short pauses while playing, makes night roads and lamp shadows cleaner and keeps saves in your Windows user folder.
 
 ## Install and play
 
-1. On 64-bit Windows with a DirectX 12 GPU, download **Huatweni-Launcher-Setup-2.2.0.exe** and **SHA256SUMS**. Run the command below in PowerShell in your download folder. Check that the hash matches the installer entry before opening it.
+1. On 64-bit Windows with a DirectX 12 GPU, download **Huatweni-Launcher-Setup-2.2.1.exe** and **SHA256SUMS**. Run the command below in PowerShell in your download folder. Check that the hash matches the installer entry before opening it.
 2. Run setup. Choose a writable folder separate from your game files. If setup misses your game, browse to the folder containing `MicrosoftGame.config`.
 3. Open **Huatweni's Launcher** and click **Play**. To compile shaders first, use the arrow beside Play. Two cats mark progress on the centered bar. The first run can take longer while caches fill.
 
 ~~~powershell
-Get-FileHash .\Huatweni-Launcher-Setup-2.2.0.exe -Algorithm SHA256
+Get-FileHash .\Huatweni-Launcher-Setup-2.2.1.exe -Algorithm SHA256
 ~~~
 
 For an upgrade, close the game and launcher, back up your installation and select the existing launcher folder in setup. Setup keeps your configuration and creates a backup under **settings-backup**. Click the version at the bottom left for updates, release notes and older versions. Keep your backup if you plan to downgrade.

@@ -21,6 +21,7 @@ pub mod framewarp;
 pub mod nr;
 #[cfg(feature = "aftermath")]
 mod aftermath;
+mod abtest;
 mod allocators;
 mod askwhy;
 mod texheap;

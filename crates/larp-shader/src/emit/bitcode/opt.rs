@@ -49,6 +49,11 @@ mod flm_bounds;
 mod gfx_flow;
 mod mesh_fold_v2;
 mod pressure;
+// digest:scoped-begin (see build.rs)
+mod lamp_taps;
+mod road_normals;
+mod shade_taps;
+// digest:scoped-end
 mod trial;
 mod guarded_facts;
 mod half_lanes;
@@ -840,6 +845,17 @@ impl Module {
         self.cliff_cap = None;
         self.allow_byte_loop = false;
         p.finish();
+        // digest:scoped-begin (see build.rs)
+        if let Some(levels) = crate::emit::by_hash::road_normals(crate::emit::by_hash::current_hash()) {
+            road_normals::apply(self, levels);
+        }
+        if let Some(spokes) = crate::emit::by_hash::lamp_taps(crate::emit::by_hash::current_hash()) {
+            lamp_taps::apply(self, spokes);
+        }
+        if let Some(times) = crate::emit::by_hash::shade_taps(crate::emit::by_hash::current_hash()) {
+            shade_taps::apply(self, times);
+        }
+        // digest:scoped-end
     }
 
     /// Runs ONLY the requested `DEAD` and/or `FOLD` cleanup passes (`passes & (DEAD | FOLD)`).

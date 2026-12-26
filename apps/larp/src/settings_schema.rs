@@ -309,7 +309,7 @@ fn frame_cap_row(order: usize) -> Row {
     }
 }
 
-const NO_READER: [&str; 4] = ["desired_fps", "graphics_quality_preset", "sharpen_intensity", "texture_quality"];
+const NO_READER: [&str; 5] = ["desired_fps", "grass_lod", "graphics_quality_preset", "sharpen_intensity", "texture_quality"];
 
 fn rows() -> Vec<Row> {
     let mut rows: Vec<Row> = SETTINGS.iter().filter(|s| !NO_READER.contains(&s.key)).enumerate().map(|(i, s)| file_row(i, s)).collect();

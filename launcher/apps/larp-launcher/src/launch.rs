@@ -332,6 +332,7 @@ pub struct LaunchPlan {
     base: PathBuf,
     r: Release,
     use_v07: bool,
+    native_renderer: Option<Map<String>>,
     argv: Vec<String>,
     vars: Map<String>,
     env: Map<String>,
@@ -545,6 +546,7 @@ fn prepare(
         let screen = hw.selected_resolution(&cfg.display.monitor);
         return Ok(LaunchPlan {
             title_id,
+            native_renderer: cfg.ui.native_renderer.then(|| native_options(root, &cfg, screen.as_deref())),
             base,
             r,
             use_v07: true,
@@ -658,6 +660,7 @@ fn prepare(
         base,
         r,
         use_v07: false,
+        native_renderer: None,
         argv,
         vars,
         env,
@@ -898,6 +901,109 @@ pub fn preload_shaders(root: &Path, facts: Option<&str>) -> Result<i32> {
     play_inner(root, facts, None, false, true)
 }
 
+// Native doesn't read lmb.toml. Translate only choices both renderers understand.
+// These values are never sent to the classic process, even on fallback.
+fn native_options(root: &Path, cfg: &LmbConfig, screen: Option<&str>) -> Map<String> {
+    let g = &cfg.graphics;
+    let mut out = Map::new();
+    if let Some(size) = frontier::display_resolution(&cfg.display.resolution, screen, cfg.effective_console() == "series-s") {
+        out.insert("LARP_RESOLUTION".into(), size);
+    }
+    let up: &str = match g.upscaler.as_str() {
+        "dlss-rr" => "dlss",
+        "dlss" | "xess" | "fsr" => &g.upscaler,
+        _ => "off",
+    };
+    let scale = match g.upscaler_mode.as_str() {
+        "perf" => "performance",
+        "ultra-perf" => "ultra performance",
+        "ultra-quality" => "ultra quality",
+        v => v,
+    };
+    out.insert("LARP_UPSCALER".into(), up.into());
+    out.insert("LARP_UPSCALER_SCALE".into(), scale.into());
+    out.insert("LARP_RR".into(), if g.upscaler == "dlss-rr" { "on" } else { "off" }.into());
+    let fg: &str = match g.frame_generation.as_str() {
+        "2x" | "3x" | "4x" if matches!(g.frame_generator.as_str(), "fsr" | "dlss" | "xess") => &g.frame_generation,
+        _ => "off",
+    };
+    out.insert("LARP_FRAME_GENERATION".into(), fg.into());
+    if fg != "off" {
+        out.insert("LARP_FRAME_GENERATOR".into(), g.frame_generator.clone());
+        let dll = root.join("bin/mfg/MFGUnlocker.dll");
+        if g.frame_generator == "dlss" && g.mfg_unlocker != "off" && dll.is_file() {
+            out.insert("LARP_MFG_UNLOCKER".into(), dll.to_string_lossy().into_owned());
+        }
+    }
+    out
+}
+
+#[test]
+fn native_maps_supported_generation_only() {
+    let mut cfg = LmbConfig::default();
+    cfg.graphics.upscaler = "dlss-rr".into();
+    cfg.graphics.frame_generation = "2x".into();
+    cfg.graphics.frame_generator = "dlss".into();
+    let vars = native_options(Path::new("."), &cfg, Some("2560x1440"));
+    assert_eq!(vars["LARP_RESOLUTION"], "2560x1440");
+    assert_eq!(vars["LARP_UPSCALER"], "dlss");
+    assert_eq!(vars["LARP_RR"], "on");
+    assert_eq!(vars["LARP_FRAME_GENERATION"], "2x");
+    assert_eq!(vars["LARP_FRAME_GENERATOR"], "dlss");
+    cfg.graphics.frame_generation = "6x".into();
+    assert_eq!(native_options(Path::new("."), &cfg, Some("2560x1440"))["LARP_FRAME_GENERATION"], "off");
+}
+
+// Only the helper's explicit fallback exit may restart a completed process.
+fn try_native(root: &Path, args: &[String], vars: &Map<String>, overrides: &Map<String>) -> Result<i32> {
+    let helper = root.join("bin/huatweni-native.exe");
+    ensure!(helper.is_file(), "Native helper is missing. Install the native components first.");
+    let dir = root.join("data/native");
+    fs::create_dir_all(&dir)?;
+    let needed = if dir.join("render.pack").is_file() { 5 } else { 11 };
+    ensure!(fs2::available_space(&dir)? >= needed << 30, "Native needs {needed} GiB free on the launcher drive.");
+    let mut values = vars.clone();
+    let data = vars.get(crate::saves::home::ENGINE).or_else(|| vars.get("LARP_DATA_DIR"))
+        .cloned().unwrap_or_else(|| root.join("data").to_string_lossy().into_owned());
+    values.insert("LARP_DATA_DIR".into(), data);
+    values.insert("LARP_ENGINE".into(), "native".into());
+    values.insert("HUATWENI_NATIVE_DIR".into(), dir.to_string_lossy().into_owned());
+    values.insert("LARP_CACHE_DIR".into(), dir.join("cache").to_string_lossy().into_owned());
+    values.insert("LARP_LOG_FILE".into(), root.join("logs/native.log").to_string_lossy().into_owned());
+    if values.contains_key("LARP_MFG_UNLOCKER") {
+        // Fresh native folder only. Preserve every user change on later launches.
+        let ini = dir.join("RTX40MFG-UI.ini");
+        match fs::File::create_new(ini) {
+            Ok(mut file) => {
+                use std::io::Write;
+                file.write_all(b"[Overlay]\r\nFirstLaunchMenuShown=1\r\n[Compatibility]\r\nRtx30FlipMetering=0\r\n")?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let log = root.join("logs/native-start.log");
+    let err = root.join("logs/native-start.err");
+    clean(&log)?;
+    clean(&err)?;
+    let files = (fs::File::create(&log)?, fs::File::create(err)?);
+    let mut child = spawn(root, &helper, &args[..5], &values, overrides, files)?;
+    let code = match child.wait() {
+        Ok(code) => code,
+        Err(err) => {
+            launcher_log(root, &format!("Lost contact with native renderer. Classic will not start while saves may be open. {err:#}"));
+            return Ok(1);
+        }
+    };
+    if code == 221 {
+        let text = fs::read_to_string(log).unwrap_or_default();
+        let reason = text.lines().find_map(|line| line.split_once("native: not used: ").map(|(_, why)| why))
+            .unwrap_or("Classic was selected during native setup.");
+        anyhow::bail!("{reason}");
+    }
+    Ok(code)
+}
+
 fn play_inner(
     root: &Path,
     facts: Option<&str>,
@@ -926,6 +1032,7 @@ fn play_inner(
         base,
         r,
         use_v07,
+        native_renderer,
         argv,
         vars,
         env,
@@ -981,8 +1088,8 @@ fn play_inner(
     }
     if !preload && let Some(dir) = argv.get(1).and_then(|title| Path::new(title).parent()) {
         let on = env.get(crate::truekeys::OVERRIDE).is_none_or(|v| v.trim() != "0");
-        match crate::truekeys::apply(dir, on) {
-            Ok(true) => launcher_log(root, &format!("truekeys: hit and pick up on separate keys: {on}")),
+        match crate::truekeys::apply(dir, on, env.get(crate::truekeys::PICKUP).is_some_and(|v| v.trim() == "1"), crate::truekeys::chosen_walk(&env)) {
+            Ok(true) => launcher_log(root, &format!("truekeys: keys brought in line (hit and pick up on separate keys: {on})")),
             Ok(false) => {}
             Err(err) => launcher_log(root, &format!("truekeys: {err:#}")),
         }
@@ -991,7 +1098,47 @@ fn play_inner(
     if !larp_settings::theme::is_builtin(palette.id) {
         vars.insert("LARP_UI_PALETTE".into(), larp_settings::theme::to_theme_file(palette));
     }
+    // Last, with the start lock held and no game of this folder running.
+    if !env.contains_key("LARP_DATA_DIR") && !env.contains_key(crate::saves::home::ENGINE) {
+        match crate::saves::home::settle(root).and_then(|done| Ok((done, crate::saves::home::ready(root)?))) {
+            Ok((done, home)) => {
+                for settled in done {
+                    launcher_log(root, &settled.note());
+                }
+                if home != root {
+                    vars.insert(crate::saves::home::ENGINE.into(), home.join("data").to_string_lossy().into_owned());
+                }
+            }
+            Err(err) => launcher_log(root, &format!("Saves stay in the launcher's folder this time: {err:#}")),
+        }
+    }
     let play_log = crate::session_log::Session::start(root);
+    if let Some(mut native) = native_renderer.filter(|_| !preload) {
+        native.extend(vars.clone());
+        match try_native(root, &argv, &native, &env) {
+            Ok(code) => {
+                play_log.finish(Some(code));
+                session["image"] = "huatweni-native.exe".into();
+                session["sha256"] = discover::sha(&root.join("bin/huatweni-native.exe"))?.into();
+                session["pending"] = false.into();
+                session["exit_code"] = code.into();
+                atomic(&root.join("logs/session.json"), &canonical(&session)?)?;
+                return Ok(code);
+            }
+            Err(why) => {
+                let message = format!("Starting Classic.\n\n{why:#}");
+                launcher_log(root, &message);
+                #[cfg(windows)]
+                {
+                    use windows::{Win32::UI::WindowsAndMessaging::*, core::{HSTRING, w}};
+                    // SAFETY: both strings live through this synchronous call.
+                    unsafe {
+                        let _ = MessageBoxW(None, &HSTRING::from(message), w!("Native PC renderer"), MB_OK | MB_ICONINFORMATION);
+                    }
+                }
+            }
+        }
+    }
     let mut child = match spawn(root, &r.exe, &argv, &vars, &env, files) {
         Ok(child) => child,
         Err(e) => {

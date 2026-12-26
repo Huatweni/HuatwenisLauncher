@@ -129,6 +129,12 @@ fn backend_streamline_from(env: Option<&str>, preferred: bool, inputs: BackendIn
 pub fn backend_streamline() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
+        // Streamline's swap chain presents generated frames of DLSS only: with
+        // FSR or MVFG chosen and `streamline` kept in the settings, none came.
+        if matches!(crate::dlssfg::chosen(), crate::dlssfg::Generator::Fsr | crate::dlssfg::Generator::Mvfg) {
+            tracing::info!("frame generation: our own swap chain, as FSR and MVFG need");
+            return false;
+        }
         let env = std::env::var("LARP_FG_BACKEND").ok();
         let preferred = PREFERRED.load(Acquire);
         let ask = backend_ask(env.as_deref());
@@ -3110,7 +3116,7 @@ pub(crate) mod tests {
     fn the_backend_is_decided_from_the_frame_generation_asked_for_at_startup() {
         const CHILD: &str = "LARP_TEST_FG_AT_STARTUP";
         let Ok(scenario) = std::env::var(CHILD) else {
-            for (asked, backend) in [("0", "streamline"), ("0", "auto"), ("1", "streamline"), ("3", "sl")] {
+            for (asked, backend) in [("0", "streamline"), ("0", "auto"), ("1", "streamline"), ("3", "sl"), ("1 2", "streamline"), ("1 3", "sl")] {
                 let status = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", "slfg::tests::the_backend_is_decided_from_the_frame_generation_asked_for_at_startup"])
                     .env(CHILD, asked)
@@ -3125,9 +3131,12 @@ pub(crate) mod tests {
             }
             return;
         };
-        let asked: u32 = scenario.parse().unwrap();
+        // How many frames, and the generator when one is named (2: FSR, 3: MVFG).
+        let (asked, generator) = scenario.split_once(' ').map_or((scenario.as_str(), None), |(n, g)| (n, g.parse().ok()));
+        let asked: u32 = asked.parse().unwrap();
+        crate::dlssfg::ask_generator(generator);
         crate::dlssfg::ask(asked);
-        assert_eq!(backend_streamline(), asked > 0);
+        assert_eq!(backend_streamline(), asked > 0 && generator.is_none());
         assert!(!live());
         assert!(dlss_edit_needs_restart(live()));
     }

@@ -471,7 +471,7 @@ pub fn effective_resolution(cfg: &LmbConfig, hw: &discover::Hardware) -> Option<
     )
 }
 
-fn display_resolution(choice: &str, screen: Option<&str>, series_s: bool) -> Option<String> {
+pub(crate) fn display_resolution(choice: &str, screen: Option<&str>, series_s: bool) -> Option<String> {
     match choice {
         "monitor" | "match_monitor" => screen.map(|s| clamp_match_monitor(s, series_s)),
         "default" | "" => None,

@@ -1012,7 +1012,7 @@ pub(crate) fn t4_eligible(this: This) -> bool {
 }
 
 pub(crate) fn t4_tail() -> Option<Box<crate::host::HostList>> {
-    fresh_list().or_else(|| {
+    fresh_list(false).or_else(|| {
         crate::t4::rejected(crate::t4::Reject::Allocation);
         None
     })
@@ -1131,22 +1131,24 @@ fn spare_state() -> Box<crate::draw::State> {
 }
 
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
-fn idle_list() -> Option<Box<crate::host::HostList>> {
+fn idle_list(compute: bool) -> Option<Box<crate::host::HostList>> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Idle(list, bytes) = idle.0.pop()?;
+    // (The last one, unless the title's compute queues have lists of their own type.)
+    let at = idle.0.iter().rposition(|i| i.0.compute == compute)?;
+    let Idle(list, bytes) = idle.0.remove(at);
     idle.1 -= bytes;
     Some(list)
 }
 
 /// A host list open for recording on one of this thread's allocators (for
 /// the part after a cut): one that has run, or a new one.
-fn fresh_list() -> Option<Box<crate::host::HostList>> {
-    match idle_list() {
+fn fresh_list(compute: bool) -> Option<Box<crate::host::HostList>> {
+    match idle_list(compute) {
         Some(list) => {
             list.open();
             Some(list)
         }
-        None => crate::host::host().and_then(|h| h.new_list().ok().map(Box::new)),
+        None => crate::host::host().and_then(|h| h.new_list_of(compute).ok().map(Box::new)),
     }
 }
 
@@ -1154,8 +1156,14 @@ fn fresh_list() -> Option<Box<crate::host::HostList>> {
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
-pub(crate) fn spare_list() -> Option<Box<crate::host::HostList>> {
-    idle_list().or_else(|| crate::host::host().and_then(|h| h.new_closed_list().ok().map(Box::new)))
+pub(crate) fn spare_list(compute: bool) -> Option<Box<crate::host::HostList>> {
+    idle_list(compute).or_else(|| crate::host::host().and_then(|h| h.new_closed_list_of(compute).ok().map(Box::new)))
+}
+
+/// Whether title list `this` records into compute lists.
+fn records_compute(this: This) -> bool {
+    // SAFETY: the title passes one of our lists.
+    crate::queues::real_compute() && crate::queues::compute_list(unsafe { (*this.cast::<List>()).kind })
 }
 
 thread_local! {
@@ -1310,7 +1318,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(current.compute) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1414,7 +1422,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         return;
     }
     defer_write_on(current, address, what, bytes);
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(current.compute) else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
@@ -1512,7 +1520,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
+        let Some(fresh) = spare_list(records_compute(this)) else {
             continue;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -1617,7 +1625,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend(start..end);
             continue;
         }
-        let Some(fresh) = spare_list() else {
+        let Some(fresh) = spare_list(records_compute(this)) else {
             continue;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -1743,7 +1751,7 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
-        host: crate::host::host().and_then(|h| match h.new_list() {
+        host: crate::host::host().and_then(|h| match h.new_list_of(crate::queues::compute_list(kind)) {
             Ok(list) => {
                 let mut state = Box::new(crate::draw::State::default());
                 state.set_pipeline(pipeline);

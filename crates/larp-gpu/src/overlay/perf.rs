@@ -124,10 +124,10 @@ fn poll_key() {
     if ours {
         // SAFETY: as above.
         let down = |vk| unsafe { GetAsyncKeyState(vk) < 0 };
-        let held = down(0x78);
+        let held = down(i32::from(larp_ingame_ui::keys::counter()));
         key(held, held && [0x10, 0xA0, 0xA1].into_iter().any(down));
         if !bench() {
-            crate::hdrshot::key_state(down(0x7A));
+            crate::hdrshot::key_state(down(i32::from(larp_ingame_ui::keys::screenshot())));
         }
     }
 }

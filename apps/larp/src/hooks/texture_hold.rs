@@ -83,13 +83,13 @@ impl Hold {
 
     /// The part of the time the memory allows.
     fn room(used: u64, budget: u64, short: bool, level: u32, past: bool) -> f32 {
-        if budget == 0 || short || level >= 2 {
+        if budget == 0 || short || level >= 3 {
             return 0.0;
         }
         let part = used as f32 / budget as f32;
         let pool = ((Self::FULL - part) / (Self::FULL - Self::FREE)).clamp(0.0, 1.0);
         // A second or two still spares the quickest changes, for little memory.
-        if past || level == 1 { pool * 0.2 } else { pool }
+        if past || level >= 1 { pool * 0.2 } else { pool }
     }
 
     /// The time a frame later: down over a second at the least, so that what
@@ -430,7 +430,8 @@ mod tests {
         assert_eq!(room(500, true, 0, false), 0.0);
         assert_eq!(room(500, false, 1, false), 0.2);
         assert_eq!(room(500, false, 1, true), 0.2);
-        assert_eq!(room(500, false, 2, false), 0.0);
+        assert_eq!(room(500, false, 2, true), 0.2);
+        assert_eq!(room(500, false, 3, false), 0.0);
         assert_eq!(room(500, false, 0, true), 0.2);
         assert_eq!(Hold::room(0, 0, false, 0, false), 0.0);
         let mut last = 1.0;

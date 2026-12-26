@@ -27,6 +27,8 @@ const CSM_PSSM_ENTRY: [u8; 12] = [
 const CSM_SPLITS_RVA: usize = 0x084D_DB40;
 /// Cascades drawn now, written by `+0x980640`.
 const CSM_STEPS_RVA: usize = 0x084D_DBDC;
+/// Cascades set up, 4 in play.
+const CSM_STEPS_SET_RVA: usize = 0x084D_DBE0;
 
 // Retail build `ShouldUseHalfResShadows(mgr) -> bool` (+0x03282450), sole caller +0x0146E483.
 // Returning 1 flips `0x084DDA01` (`g_useHalfResShadowMap`), dropping the entire CSM shadow map
@@ -45,6 +47,23 @@ const CSM_HALFRES_ENTRY: [u8; 6] = [
 const CSM_TIGHT_C0_CALL_RVA: usize = 0x0098_142E;
 const CSM_TIGHT_C0_STOCK: [u8; 5] = [0xE8, 0xBD, 0xCC, 0x96, 0xFF];
 const CSM_TIGHT_C0_NOP: [u8; 5] = [0x31, 0xC0, 0x90, 0x90, 0x90];
+
+// The last cascade ends at 159 to 188 m by the camera, and +0x97DB60 draws none past the 170.0 its
+// `vbroadcastss xmm0, [rip+..]` reads. In a low sun the shade of buildings lies farther away than
+// that: it is light there and goes dark as one comes close. The other cascades keep their ends.
+const CSM_CAP_RVA: usize = 0x0097_DFB3;
+const CSM_CAP_STOCK: [u8; 9] = [0xC4, 0xE2, 0x79, 0x18, 0x05, 0xC4, 0x38, 0x7E, 0x05];
+/// The same instruction reading the title's 1000.0 at `+0x6159C28`.
+const CSM_CAP_FAR: [u8; 9] = [0xC4, 0xE2, 0x79, 0x18, 0x05, 0x6C, 0xBC, 0x7D, 0x05];
+/// The last end the title makes for a camera on foot, metres, and the range outdoors.
+const CSM_OWN_END: f32 = 158.9;
+const CSM_OWN_ENDS: std::ops::RangeInclusive<f32> = 60.0..=260.0;
+/// `LARP_CSM_REACH` where it is not set, metres.
+const CSM_REACH: f32 = 320.0;
+/// The reach in use (f32 bits), 0 for the title's own.
+static CSM_REACH_BITS: AtomicU32 = AtomicU32::new(0);
+/// The end put there last (f32 bits): met again, it is ours and not the title's.
+static CSM_LAST_PUT: AtomicU32 = AtomicU32::new(0);
 
 static CSM_BASE: AtomicUsize = AtomicUsize::new(0);
 static CSM_PSSM_ORIG: AtomicUsize = AtomicUsize::new(0);
@@ -241,18 +260,49 @@ fn parse_csm_lambda(value: Option<&str>) -> Option<f32> {
     }
 }
 
+/// `LARP_CSM_REACH`: metres to which the sun's shadows are drawn, `None` for the title's own.
+fn parse_csm_reach(value: Option<&str>) -> Option<f32> {
+    match value.map(str::trim) {
+        None | Some("" | "on" | "true") => Some(CSM_REACH),
+        Some("0" | "off" | "stock" | "title" | "false") => None,
+        Some(v) => match v.parse::<f32>() {
+            Ok(metres) if (180.0..=1000.0).contains(&metres) => Some(metres),
+            _ => {
+                tracing::warn!("LARP_CSM_REACH={v}: expected metres in 180..=1000 or 0; the default {CSM_REACH} is used");
+                Some(CSM_REACH)
+            }
+        },
+    }
+}
+
+/// The last cascade's end for the title's own `end`: as much farther as `reach` is than the end it
+/// has on foot. Another value (indoors, a scene, the one `put` here before) stays.
+fn csm_last_end(end: f32, reach: f32, put: f32) -> f32 {
+    if reach > CSM_OWN_END && end != put && CSM_OWN_ENDS.contains(&end) { end * (reach / CSM_OWN_END) } else { end }
+}
+
 extern "system" fn csm_pssm_detour(stock_lambda: f32) {
     type Original = extern "system" fn(f32);
     // SAFETY: `csm_tuning` stored the trampoline with this exact Win64 ABI (`xmm0: f32 -> void`).
     let original: Original = unsafe { std::mem::transmute(CSM_PSSM_ORIG.load(Ordering::Acquire)) };
-    let active_lambda = if stock_lambda > 0.0 {
-        f32::from_bits(CSM_LAMBDA_BITS.load(Ordering::Relaxed))
-    } else {
-        stock_lambda
-    };
+    let lambda = f32::from_bits(CSM_LAMBDA_BITS.load(Ordering::Relaxed));
+    let active_lambda = if stock_lambda > 0.0 && lambda > 0.0 { lambda } else { stock_lambda };
     original(active_lambda);
     let base = CSM_BASE.load(Ordering::Acquire);
     if base != 0 {
+        let reach = larp_core::live::value("LARP_CSM_REACH").unwrap_or_else(|| f32::from_bits(CSM_REACH_BITS.load(Ordering::Relaxed)));
+        if reach > 0.0 {
+            // SAFETY: the title's `i32` count of cascades and the end of the fourth, aligned; the
+            // thread that calls this wrote them just now and reads them next.
+            unsafe {
+                let last = (base + CSM_SPLITS_RVA + 16) as *mut f32;
+                if ((base + CSM_STEPS_SET_RVA) as *const i32).read_volatile() == 4 {
+                    let end = csm_last_end(last.read_volatile(), reach, f32::from_bits(CSM_LAST_PUT.load(Ordering::Relaxed)));
+                    CSM_LAST_PUT.store(end.to_bits(), Ordering::Relaxed);
+                    last.write_volatile(end);
+                }
+            }
+        }
         // SAFETY: `CSM_SPLITS_RVA` holds the five live `f32` cascade splits written by `original`.
         let splits: [f32; 5] =
             unsafe { std::ptr::read_unaligned((base + CSM_SPLITS_RVA) as *const [f32; 5]) };
@@ -277,8 +327,8 @@ extern "system" fn csm_pssm_detour(stock_lambda: f32) {
 }
 
 /// Optional CSM directional shadow tuning (`LARP_CSM_RES`, `LARP_CSM_LAMBDA`,
-/// `LARP_CSM_NO_HALFRES`, `LARP_CSM_FULL_FRUSTUM`) for the verified retail build.
-/// Default on: the near cascade across the full view, and the sun's shadows kept at the title's top
+/// `LARP_CSM_REACH`, `LARP_CSM_NO_HALFRES`, `LARP_CSM_FULL_FRUSTUM`) for the verified retail build.
+/// Default on: the last cascade reaching [`CSM_REACH`] metres, the near cascade across the full view, and the sun's shadows kept at the title's top
 /// level. The title's own scaler never draws the last of the four cascades and halves the map with
 /// the card's load: shadows at mid distance are missing until one is close. Other map sizes and
 /// splits are opt-in.
@@ -287,7 +337,8 @@ pub fn csm_tuning(blake3_hex: &str, base: usize) {
     let lambda = parse_csm_lambda(std::env::var("LARP_CSM_LAMBDA").ok().as_deref());
     let no_halfres = title_fixes_impl::asked(std::env::var("LARP_CSM_NO_HALFRES").ok().as_deref(), true);
     let full_frustum = title_fixes_impl::asked(std::env::var("LARP_CSM_FULL_FRUSTUM").ok().as_deref(), true);
-    if res.is_none() && lambda.is_none() && !no_halfres && !full_frustum {
+    let reach = parse_csm_reach(std::env::var("LARP_CSM_REACH").ok().as_deref());
+    if res.is_none() && lambda.is_none() && reach.is_none() && !no_halfres && !full_frustum {
         return;
     }
     if blake3_hex != RETAIL_BUILD {
@@ -307,9 +358,24 @@ pub fn csm_tuning(blake3_hex: &str, base: usize) {
             Err(error) => tracing::warn!(%error, "hook: could not patch CSM resolution table"),
         }
     }
-    if let Some(lambda) = lambda {
+    // Past the cap a farther end would only spread the map: both or none.
+    let reach = reach.filter(|metres| {
+        // SAFETY: the verified 9-byte instruction on `RETAIL_BUILD`, no title code running yet.
+        match unsafe { larp_loader::patch(base + CSM_CAP_RVA, &CSM_CAP_STOCK, &CSM_CAP_FAR) } {
+            Ok(()) => {
+                tracing::info!("hook: the sun's shadows reach {metres:.0} m, the game's own {CSM_OWN_END:.0} m (LARP_CSM_REACH=0: the game's own)");
+                true
+            }
+            Err(error) => {
+                tracing::warn!(%error, "hook: the sun's shadows end where the game has it");
+                false
+            }
+        }
+    });
+    if lambda.is_some() || reach.is_some() {
         CSM_BASE.store(base, Ordering::Release);
-        CSM_LAMBDA_BITS.store(lambda.to_bits(), Ordering::Release);
+        CSM_LAMBDA_BITS.store(lambda.unwrap_or(0.0).to_bits(), Ordering::Release);
+        CSM_REACH_BITS.store(reach.unwrap_or(0.0).to_bits(), Ordering::Release);
         // SAFETY: `CSM_PSSM_RVA` is verified on `RETAIL_BUILD`, its first 12 bytes are whole
         // instructions with no branches or RIP-relative operands, and no title code runs yet.
         match unsafe {
@@ -322,8 +388,9 @@ pub fn csm_tuning(blake3_hex: &str, base: usize) {
             )
         } {
             Ok(()) => tracing::info!(
-                lambda,
-                "hook: CSM PSSM lambda override installed (stock 0.90 -> {lambda:.3})"
+                ?lambda,
+                ?reach,
+                "hook: CSM split override installed (stock lambda 0.90)"
             ),
             Err(error) => tracing::warn!(%error, "hook: could not install CSM PSSM lambda detour"),
         }
@@ -675,8 +742,28 @@ mod title_fixes_impl {
 
 #[cfg(test)]
 mod tests {
-    use super::{CSM_REPORT, Watch, parse_csm_lambda, parse_csm_res};
+    use super::{CSM_CAP_FAR, CSM_CAP_RVA, CSM_REACH, CSM_REPORT, Watch, csm_last_end, parse_csm_lambda, parse_csm_reach, parse_csm_res};
     use std::time::Instant;
+
+    #[test]
+    fn the_suns_last_shadow_step_reaches_farther_and_only_once() {
+        assert_eq!(parse_csm_reach(None), Some(CSM_REACH));
+        assert_eq!(parse_csm_reach(Some("0")), None);
+        assert_eq!(parse_csm_reach(Some("title")), None);
+        assert_eq!(parse_csm_reach(Some("250")), Some(250.0));
+        assert_eq!(parse_csm_reach(Some("5000")), Some(CSM_REACH));
+        let far = csm_last_end(158.9, 320.0, 0.0);
+        assert!((far - 320.0).abs() < 0.1);
+        // Called again on its own answer, and where the title means something else.
+        assert_eq!(csm_last_end(far, 320.0, far), far);
+        assert_eq!(csm_last_end(20.0, 320.0, 0.0), 20.0);
+        assert_eq!(csm_last_end(158.9, 0.0, 0.0), 158.9);
+        // In a car the title's own end is farther.
+        assert!((csm_last_end(188.0, 320.0, far) - 378.6).abs() < 0.1);
+        // The instruction reads the title's 1000.0.
+        let disp = i32::from_le_bytes(CSM_CAP_FAR[5..9].try_into().unwrap());
+        assert_eq!(CSM_CAP_RVA as i64 + 9 + i64::from(disp), 0x615_9C28);
+    }
 
     #[test]
     fn csm_env_parsers_validate_bounds() {

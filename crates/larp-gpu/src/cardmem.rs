@@ -756,15 +756,21 @@ fn band_drop_with(user: u32, level: u32, band: u32) -> u32 {
 /// | 0     | 0               | 0      | 0             |
 /// | 1     | 1               | 0      | 0             |
 /// | 2     | 1               | 1      | 0             |
-/// | 3     | 2               | 1      | 1             |
-/// | 4     | 2               | 2      | 2             |
+/// | 3     | 2               | 1      | 0             |
+/// | 4     | 2               | 2      | 1             |
+/// | 5     | 2               | 2      | 2             |
+///
+/// The nearest band is what the player looks at (a car's paint, a face, the
+/// road): it was cut from level 3 on, and a drive on a 10 GB card spent a third
+/// of its time there. The far and the middle ones give first now.
 fn adaptive_drop(level: u32, band: u32) -> u32 {
     let far = band <= 1;
     match level {
         0 => 0,
         1 => u32::from(far),
         2 => u32::from(band <= 2),
-        3 => 1 + u32::from(far),
+        3 => [2, 2, 1, 0][band.min(3) as usize],
+        4 => u32::from(band <= 2) + 1,
         _ => MOST_TEXTURE_DROP,
     }
 }
@@ -784,7 +790,8 @@ fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// [`RAISE_FRAMES`] frames in a row with refusals or the use past the target,
 /// up to [`CARD_OVER_MOST`], so the nearest band stays whole on a card with
 /// room whose pool refuses; past [`CARD_OVER_MOST`] up to [`MOST_PRESSURE`]
-/// only while the use is past the budget; down one after a calm of [`LOWER_FRAMES`] frames, the
+/// only while the use is past the budget, each after [`RAISE_NEAR_FRAMES`]; down one after a calm of
+/// [`LOWER_FRAMES`] frames ([`LOWER_NEAR_FRAMES`] from the levels past [`CARD_OVER_MOST`]), the
 /// calm asked for doubling each time a lowering is undone within
 /// [`BOUNCE_FRAMES`], up to [`MOST_BOUNCES`] doublings. A card with room
 /// stays at level 0. A full quiet interval there clears residual backoff.
@@ -810,13 +817,19 @@ pub(crate) struct Sample {
     pub(crate) card_over_budget: bool,
 }
 
-const MOST_PRESSURE: u32 = 4;
+const MOST_PRESSURE: u32 = 5;
 /// The most refusals or the use past the target raise the pressure to: the
 /// far and middle bands thinned, the nearest whole. Only the use past the
 /// budget, where the system pages, thins the nearest band.
 const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
+/// The same above [`CARD_OVER_MOST`], where near textures are at stake: a moment
+/// past the budget passes by itself. The last level only after a long time.
+const RAISE_NEAR_FRAMES: u32 = 30;
+const RAISE_LAST_FRAMES: u32 = 600;
 const LOWER_FRAMES: u32 = 450;
+/// The same above [`CARD_OVER_MOST`]: near textures come back soon.
+const LOWER_NEAR_FRAMES: u32 = 150;
 const BOUNCE_FRAMES: u32 = 300;
 const MOST_BOUNCES: u32 = 3;
 
@@ -829,6 +842,22 @@ impl Default for Pressure {
 impl Pressure {
     const NEW: Pressure = Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX };
 
+    /// The frames in a row that raise `level` by one.
+    const fn raise_frames(level: u32) -> u32 {
+        if level + 1 >= MOST_PRESSURE {
+            RAISE_LAST_FRAMES
+        } else if level >= CARD_OVER_MOST {
+            RAISE_NEAR_FRAMES
+        } else {
+            RAISE_FRAMES
+        }
+    }
+
+    /// The calm frames that lower `level` by one.
+    const fn lower_frames(level: u32, bounces: u32) -> u32 {
+        if level > CARD_OVER_MOST { LOWER_NEAR_FRAMES << bounces } else { LOWER_FRAMES << bounces }
+    }
+
     /// Steps by one frame's figures; the new level if it changed.
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
@@ -837,7 +866,7 @@ impl Pressure {
         if pressed && self.level < cap {
             self.calm = 0;
             self.hot += 1;
-            if self.hot >= RAISE_FRAMES {
+            if self.hot >= Self::raise_frames(self.level) {
                 self.hot = 0;
                 if self.since_lower <= BOUNCE_FRAMES {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
@@ -865,7 +894,7 @@ impl Pressure {
             return None;
         }
         self.calm += 1;
-        if self.calm >= LOWER_FRAMES << self.bounces {
+        if self.calm >= Self::lower_frames(self.level, self.bounces) {
             self.calm = 0;
             self.level -= 1;
             self.since_lower = 0;
@@ -2418,8 +2447,8 @@ mod pressure_tests {
     use std::ffi::OsStr;
 
     use super::{
-        BOUNCE_FRAMES, CARD_OVER_MOST, Figures, LOWER_FRAMES, MOST_BOUNCES, MOST_PRESSURE, Pressure, RAISE_FRAMES,
-        Sample, adaptive_drop, band_drop_with, compaction_threshold_for, parse_pressure, refusals_since,
+        BOUNCE_FRAMES, CARD_OVER_MOST, Figures, LOWER_FRAMES, LOWER_NEAR_FRAMES, MOST_BOUNCES, MOST_PRESSURE, Pressure,
+        RAISE_FRAMES, RAISE_LAST_FRAMES, RAISE_NEAR_FRAMES, Sample, adaptive_drop, band_drop_with, compaction_threshold_for, parse_pressure, refusals_since,
     };
 
     const GIB: u64 = 1 << 30;
@@ -2450,7 +2479,7 @@ mod pressure_tests {
         }
         let table: Vec<Vec<u32>> =
             (0..=MOST_PRESSURE).map(|level| (0..=3).map(|band| adaptive_drop(level, band)).collect()).collect();
-        assert_eq!(table, [[0, 0, 0, 0], [1, 1, 0, 0], [1, 1, 1, 0], [2, 2, 1, 1], [2, 2, 2, 2]]);
+        assert_eq!(table, [[0, 0, 0, 0], [1, 1, 0, 0], [1, 1, 1, 0], [2, 2, 1, 0], [2, 2, 2, 1], [2, 2, 2, 2]]);
     }
 
     #[test]
@@ -2514,9 +2543,13 @@ mod pressure_tests {
         let mut p = Pressure::default();
         assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * 2), [1, 2]);
         let hot_over_budget = Sample { refused: 5, ..OVER_BUDGET };
-        assert_eq!(run(&mut p, hot_over_budget, RAISE_FRAMES * 2), [3, 4]);
-        assert!(run(&mut p, hot_over_budget, 10_000).is_empty());
+        assert!(run(&mut p, hot_over_budget, RAISE_NEAR_FRAMES - 1).is_empty());
+        assert_eq!(run(&mut p, hot_over_budget, RAISE_NEAR_FRAMES + 1), [3, 4]);
+        assert_eq!((0..=3).map(|b| adaptive_drop(3, b)).collect::<Vec<_>>(), [2, 2, 1, 0]);
+        assert!(run(&mut p, hot_over_budget, RAISE_LAST_FRAMES - 1).is_empty());
+        assert_eq!(run(&mut p, hot_over_budget, 10_000), [5]);
         assert_eq!((0..=3).map(|b| adaptive_drop(p.level, b)).collect::<Vec<_>>(), [2, 2, 2, 2]);
+        assert_eq!(run(&mut p, PRESSED, LOWER_NEAR_FRAMES), [4]);
         assert_eq!(run(&mut p, PRESSED, 1_000_000), [3, 2]);
         assert_eq!(p.level, CARD_OVER_MOST);
         assert_eq!(run(&mut p, CALM, 1_000_000), [1, 0]);
@@ -2536,7 +2569,7 @@ mod pressure_tests {
     fn the_card_past_its_target_thins_far_bands_only_and_holds() {
         let mut p = Pressure::default();
         assert_eq!(run(&mut p, OVER_TARGET, 100_000), (1..=CARD_OVER_MOST).collect::<Vec<_>>());
-        assert_eq!(run(&mut p, OVER_BUDGET, RAISE_FRAMES * 2), [3, 4]);
+        assert_eq!(run(&mut p, OVER_BUDGET, RAISE_NEAR_FRAMES * 2), [3, 4]);
         let levels = run(&mut p, OVER_TARGET, 1_000_000);
         assert_eq!(levels, [3, CARD_OVER_MOST]);
         assert_eq!(run(&mut p, CALM, 1_000_000).last(), Some(&0));
@@ -2545,7 +2578,7 @@ mod pressure_tests {
     #[test]
     fn the_card_past_its_budget_steps_to_the_most_and_recovers() {
         let mut p = Pressure::default();
-        assert_eq!(run(&mut p, OVER_BUDGET, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
+        assert_eq!(run(&mut p, OVER_BUDGET, 10_000), [1, 2, 3, 4, 5]);
         assert!(run(&mut p, OVER_BUDGET, 10_000).is_empty());
         assert_eq!(run(&mut p, OVER_TARGET, 1_000_000).last(), Some(&CARD_OVER_MOST));
         assert_eq!(run(&mut p, CALM, 1_000_000).last(), Some(&0));

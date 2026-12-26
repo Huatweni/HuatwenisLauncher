@@ -149,7 +149,7 @@ pub(crate) fn made_in_order(
         crate::list::recycle(vec![list], &[]);
     }
     let began = Instant::now();
-    let made = crate::list::spare_list().map(|list| {
+    let made = crate::list::spare_list(false).map(|list| {
         list.reset();
         if let Some(buffer) = host.strides_buffer() {
             list.keep(buffer);
@@ -232,7 +232,7 @@ fn make(heap: This) -> Option<Detached> {
     }
     let heap = crate::descriptor::heap(heap);
     let host = heap.host()?;
-    let list = crate::list::spare_list()?;
+    let list = crate::list::spare_list(false)?;
     list.reset();
     list.first_use(ASKED);
     if let Some(buffer) = host.strides_buffer() {

@@ -1,0 +1,16 @@
+--- a/apps/larp/src/native.rs
++++ b/apps/larp/src/native.rs
+@@ -132,3 +132,3 @@
+     unsafe { std::env::set_var(ENGINE, "classic") };
+-    Start::Classic
++    std::process::exit(221)
+ }
+@@ -137,3 +137,3 @@
+     let beside = std::env::current_exe()?.parent().context("the folder of tequila.exe")?.to_owned();
+-    let folder = beside.join("native");
++    let folder = std::env::var_os("HUATWENI_NATIVE_DIR").map(PathBuf::from).filter(|p| p.is_absolute()).context("Native work folder missing")?;
+     // (Also before a classic start: what goes on behind the last game would take the card and the processor from this one.)
+@@ -231,2 +231,3 @@
+         let card = card::ask(self.cvv)?;
++        if !card.to_ascii_uppercase().contains("RTX") || !card::kind(&card).starts_with("nvidia") { bail!("Native requires NVIDIA RTX: {card}"); }
+         println!("native         {card}");

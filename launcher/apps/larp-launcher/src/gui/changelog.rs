@@ -7,6 +7,50 @@ pub(crate) const CHANGELOG: u32 = 1070;
 /// (version, date, changes), newest first. The first entry is this build's version.
 pub(crate) const CHANGES: &[(&str, &str, &[&str])] = &[
     (
+        "2.2.1",
+        "26 Dec 2026",
+        &[
+            "Short pauses of about a tenth of a second while playing are gone on PCs where a virus scanner checks new files.",
+            "When video memory runs short, nearby textures such as car paint stay sharp for longer and come back sooner. Trees and grass no longer fall back to their short distances.",
+            "Small plants are drawn lighter in the distance, which brings a few more fps in places with many plants. A new option, Small plants in 3D, sets how far.",
+            "Roads lit by headlights at night no longer break up into small dark blocks.",
+            "Shadows of street lamps and headlights under cars are smooth with an upscaler instead of dotted.",
+            "New option for TrueKeys, Weapons on their own key: E takes money and other things and never swaps your gun.",
+            "Frame rate limits of 80 and 100 fps, and a choice of the camera data for DLSS frame generation.",
+        ],
+    ),
+    (
+        "2.2.1-rc.2",
+        "25 Dec 2026",
+        &[
+            "Grass, small plants and leaves on the ground appear from farther away. Grass distance sets how far.",
+            "Fountains and other single objects appear from farther away. A new option, Small objects, sets how far.",
+            "At sunrise and sunset, areas in the shade stay dark in the distance instead of turning dark when you come close. A new option, Sun shadow distance, sets how far.",
+            "Trees change their models less often while the space for textures is short.",
+            "DLSS frame generation together with Reflex no longer leaves strong ghosting.",
+            "If you use Low End, choose it once more in the launcher to keep the shorter, lighter distances.",
+        ],
+    ),
+    (
+        "2.2.1-rc.1",
+        "25 Dec 2026",
+        &[
+            "Trees, palms and bushes stay 3D models three times as far away, so you no longer see flat pictures turn into trees while you come closer. A new option, Trees in 3D, sets how far.",
+            "Finer tree models reach farther too, and change softly.",
+            "F10 is now a window with tabs that you use with your mouse. It holds every option of the engine, and the launcher's Settings follow the same order.",
+            "Keys chosen in the launcher now change in the game as well: menu, counter and screenshot key, walking, camera, horn and lock-on. You can pick a key by pressing it.",
+            "Mouse speed, aiming speed and inverted mouse from the launcher now work in the game.",
+            "Saves are kept in your Windows user folder (AppData, Roaming), so they stay when the launcher's folder goes. Your saves are copied there once. The old ones stay where they are.",
+            "New switches: dark edges while aiming, lens flare and black bars in cutscenes.",
+            "FSR and MVFG frame generation start again when Streamline is chosen in the settings. Before, no pictures were generated.",
+            "The edge of the sun's shadow behind moving cars is steadier.",
+            "Three more known crashes of the game are caught, one of them in the parachute mission.",
+            "A save no longer fails while a virus scanner looks at its files.",
+            "Setup has a step for your saves and shows where other ports keep theirs.",
+            "Discord says Benchmarking.. while a VIrage benchmark runs.",
+        ],
+    ),
+    (
         "2.2.0",
         "25 Dec 2026",
         &[

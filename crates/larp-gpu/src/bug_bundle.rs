@@ -1050,7 +1050,9 @@ fn collect_priority(
     }
 
     // --- P1Core: newest save container under SAVE_GUARD ---
-    let saves = places.settings.as_deref().and_then(Path::parent).map(|d| d.join("saves").join(SAVE_USER));
+    let saves = places.settings.as_deref().and_then(Path::parent).map(|d| {
+        larp_core::config::progress_dir(d).join("saves").join(SAVE_USER)
+    });
     let mut picked = Err(SaveSkip::NoneFound);
     let mut pick = || picked = saves.as_deref().map_or(Err(SaveSkip::NoneFound), |d| pick_save(d, scrub, look));
     match SAVE_GUARD.get() {
@@ -1151,7 +1153,9 @@ fn collect(zip: &mut Zip, places: &Places, scrub: &Scrub, shot: Result<&Picture,
         }
         None => zip.note("state/spawn_spot.json: none found".into()),
     }
-    let saves = places.settings.as_deref().and_then(Path::parent).map(|d| d.join("saves").join(SAVE_USER));
+    let saves = places.settings.as_deref().and_then(Path::parent).map(|d| {
+        larp_core::config::progress_dir(d).join("saves").join(SAVE_USER)
+    });
     let mut picked = Err(SaveSkip::NoneFound);
     let mut pick = || picked = saves.as_deref().map_or(Err(SaveSkip::NoneFound), |d| pick_save(d, scrub, look));
     match SAVE_GUARD.get() {

@@ -74,6 +74,9 @@ pub(crate) fn canvas(w: u32, h: u32) -> (f32, f32, f32) {
 fn readable_mib(mib: usize) -> String {
     format!("{:.0} GB", mib as f64 / 1024.)
 }
+/// Save folders and backups listed at most.
+const SAVE_ROWS: usize = 4;
+
 impl AppState {
     fn background(&mut self, w: u32, h: u32) {
         if (self.backdrop.width, self.backdrop.height) == (w, h) {
@@ -252,7 +255,8 @@ impl AppState {
                     Page::Home => self.home(&mut p, x, slide),
                     Page::Graphics
                     | Page::Display
-                    | Page::Hdr
+                    | Page::Upscaling
+                    | Page::Expert
                     | Page::Controls
                     | Page::Audio
                     | Page::Overlay => self.list(&mut p, x, lifted),
@@ -308,7 +312,9 @@ impl AppState {
             }
             if self.until > 0. && self.task.is_none() {
                 let off = self.spring(901, 30., 0., SPRING_TOAST);
-                let r = Rect::new(x + 350., BOTTOM_TOP - 70. + off, 580., 52.);
+                // Setup keeps its buttons at the foot, so the message goes above the steps there.
+                let top = if matches!(self.page, Page::Setup(_)) { 28. } else { BOTTOM_TOP - 70. };
+                let r = Rect::new(x + 350., top + off, 580., 52.);
                 p.rect(Rect::new(r.x, r.y + 4., r.w, r.h), BASE.alpha(0.6), 10.);
                 p.rect(r, Rgba::hex(0x232c4a), 10.);
                 p.border(r, LINE, 1., 10., None);
@@ -642,12 +648,22 @@ impl AppState {
     fn setup(&mut self, p: &mut Painter, x: f32, y: f32, n: u8) {
         let left = x + 96.;
         label(p, "HUATWENI'S LAUNCHER · SETUP", left, y + 113., 17., PINK);
-        for i in 0..3 {
-            p.rect(
-                Rect::new(left + i as f32 * 83., y + 145., 73., 5.),
-                if i < n { CYAN } else { LINE },
-                3.,
-            );
+        for (i, name) in SETUP_STEPS.iter().enumerate() {
+            let step = i as u8 + 1;
+            let r = Rect::new(left + i as f32 * 276., y + 124., 260., 38.);
+            let ink = match step.cmp(&n) {
+                std::cmp::Ordering::Less => CYAN,
+                std::cmp::Ordering::Equal => WHITE,
+                std::cmp::Ordering::Greater => SUB,
+            };
+            label(p, &format!("{step}  {name}"), r.x + 2., r.y + 22., 15., ink);
+            p.rect(Rect::new(r.x, r.bottom() - 5., r.w, 5.), if step <= n { CYAN } else { LINE }, 3.);
+            // Later steps open once there is a game.
+            if step <= n || self.game.is_some() {
+                let id = SETUP_TAB + i as u32;
+                p.hit(id, Part::Button, r);
+                self.mark(p, id, r);
+            }
         }
         let back = if n == 1 && !self.cfg.meta.setup_done {
             "Quit"
@@ -728,6 +744,31 @@ impl AppState {
                 );
             }
             2 => {
+                use super::kit::{Ink, Size, Tone};
+                label(p, "Bring your saves", left, y + 210., 40., WHITE);
+                self.text(
+                    p,
+                    "Import saves from another port, or skip this. You can also do it later under SAVES. Saves already here are backed up first.",
+                    left,
+                    y + 242.,
+                    Size::Body,
+                    Ink::Dim,
+                );
+                let top = y + 262.;
+                let h = self.found_saves(p, left, top, 540.);
+                self.save_hints(p, left + 556., top, 532., 1);
+                let by = top + h + 16.;
+                self.btn(p, SAVE_PICK, Rect::new(left, by, 236., 46.), "Import from folder…", Tone::Secondary);
+                let (note, ink) = if self.task.is_some() {
+                    ("Importing saves…".to_string(), Ink::Dim)
+                } else {
+                    (self.save_note.clone(), Ink::Ok)
+                };
+                self.text(p, &note, left + 256., by + 28., Size::Body, ink);
+                self.btn(p, SETUP_SKIP, Rect::new(left + 740., y + 690., 148., 56.), "Skip", Tone::Ghost);
+                self.button(p, NEXT, Rect::new(left + 904., y + 690., 184., 56.), "NEXT", false);
+            }
+            3 => {
                 label(p, "Pick a quality preset", left, y + 210., 40., WHITE);
                 let gb = self
                     .hw
@@ -814,7 +855,6 @@ impl AppState {
                 let id = match item {
                     Item::Themes => 0,
                     Item::Row(i) => ROW + *i as u32,
-                    Item::Head(Section::Advanced) => ADV_TOGGLE,
                     Item::Head(Section::Audio) if matches!(self.focus, MUSIC_START | MUSIC_LOAD) => self.focus,
                     Item::Warp => WARP_FG_OFF,
                     Item::Head(_) => 0,
@@ -870,31 +910,16 @@ impl AppState {
                 self.button(p, id, Rect::new(x + LIST_X + offset, top + 5., 200., HEAD_H - 8.), title, false);
             }
         }
-        if section != Section::Advanced {
-            p.text(section.title(), x + LIST_X + 16., top + 32., bold(17.), WHITE, false);
-            return;
-        }
-        let r = Rect::new(x + LIST_X, top + 4., LIST_W, HEAD_H - 8.);
-        let h = self.hover_t(ADV_TOGGLE);
-        p.rect(r, WHITE.alpha(0.03 + 0.04 * h), 8.);
-        let turn = self.spring(0x4700_0010, if self.advanced { 1. } else { 0. }, if self.advanced { 1. } else { 0. }, SPRING_SNAP);
-        let (w, hh, shape) = if turn > 0.5 {
-            (11., 7., Shape::TriangleDown)
-        } else {
-            (7., 11., Shape::TriangleRight)
-        };
-        p.shape(Rect::new(r.x + 20. - w * 0.5, r.y + 18. - hh * 0.5, w, hh), shape, SUB);
-        p.text(section.title(), r.x + 36., r.y + 24., bold(16.), WHITE, false);
-        let n = self.advanced_changes();
+        p.text(section.title(), x + LIST_X + 16., top + 32., bold(17.), WHITE, false);
+        // On the Expert page: how many of a group's values are not the preset's.
+        let n = if self.page == Page::Expert { self.changes(section) } else { 0 };
         if n > 0 {
             let badge = format!("{n} changed");
             let bw = p.measure(&badge, bold(12.5), false) + 20.;
-            let br = Rect::new(r.right() - bw - 12., r.y + 7., bw, 22.);
+            let br = Rect::new(x + LIST_X + LIST_W - bw - 12., top + 14., bw, 22.);
             p.rect(br, AMBER.alpha(0.18), 11.);
             p.text_center(&badge, br.x + bw * 0.5, br.y + 16., bold(12.5), AMBER);
         }
-        p.hit(ADV_TOGGLE, Part::Button, r);
-        self.ring(p, ADV_TOGGLE, r);
     }
     fn warp(&mut self, p: &mut Painter, x: f32, top: f32) {
         let r = Rect::new(x + LIST_X, top + 4., LIST_W, WARP_H - 10.);
@@ -1060,7 +1085,7 @@ impl AppState {
                 SUB,
             );
         }
-        if self.page != Page::Graphics {
+        if !matches!(self.page, Page::Upscaling | Page::Graphics) {
             return;
         }
         let mut top = r.bottom() + 16.;
@@ -1343,48 +1368,92 @@ impl AppState {
             );
         }
     }
-    /// SAVES: save folders found on this PC, and the backups made here.
+    /// SAVES: save folders found on this PC, the backups made here, and where to look.
     fn saves(&mut self, p: &mut Painter, a: Rect) {
-        use super::kit::{Ink, Size, Tone, clip_text, tok};
+        use super::kit::{Ink, Size, Tone};
         self.heading(p, a.x, a.y + 38., "Save manager");
-        self.text(p, "Import, back up and restore your saves.", a.x, a.y + 62., Size::Body, Ink::Dim);
+        let kept = saves::home::home(&self.root);
+        let place = if kept == self.root {
+            "Your saves are kept in the launcher's own data folder.".into()
+        } else {
+            let folder = kept.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            format!(r"Your saves are kept in %APPDATA%\{folder}, safe when this folder goes.")
+        };
+        let place = super::kit::clip_text(p, &place, a.w - 610., super::kit::tok(Size::Body));
+        self.text(p, &place, a.x, a.y + 62., Size::Body, Ink::Dim);
+        self.btn(p, SAVE_FOLDER, Rect::new(a.right() - 612., a.y + 16., 146., 46.), "Open folder", Tone::Ghost);
         self.btn(p, SAVE_PICK, Rect::new(a.right() - 454., a.y + 16., 236., 46.), "Import from folder…", Tone::Secondary);
         self.btn(p, SAVE_BACKUP, Rect::new(a.right() - 206., a.y + 16., 206., 46.), "Back up now", Tone::Primary);
-
-        let sources: Vec<String> = self
-            .save_sources
-            .iter()
-            .take(4)
-            .map(|s| format!("{}|{} saves · {}", s.label, s.slot_count, legacy_cache::readable(s.total_bytes)))
-            .collect();
         let backups: Vec<String> = self
             .backups
             .iter()
-            .take(4)
+            .take(SAVE_ROWS)
             .map(|d| format!("{}|", d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()))
             .collect();
-        let mut top = a.y + 90.;
-        for (title, empty, rows, base, action) in [
-            ("Found save folders", "No other saves found. Use Import from folder…", sources, SAVE_SOURCE, "Import"),
-            ("Backups", "No backups yet. Back up now makes the first one.", backups, BACKUP, "Restore"),
-        ] {
-            let h = 56. + rows.len().max(1) as f32 * 54.;
-            let card = Rect::new(a.x, top, a.w, h);
-            self.card(p, card, false);
-            self.text(p, title, card.x + 22., card.y + 34., Size::H, Ink::Main);
-            if rows.is_empty() {
-                self.text(p, empty, card.x + 22., card.y + 76., Size::Body, Ink::Dim);
-            }
-            for (i, row) in rows.iter().enumerate() {
-                let y = card.y + 50. + i as f32 * 54.;
-                p.rect(Rect::new(card.x + 22., y, card.w - 44., 1.), LINE, 0.);
-                let (name, detail) = row.split_once('|').unwrap_or((row, ""));
-                let name = clip_text(p, name, card.w - 240., tok(Size::Body));
-                self.text(p, &name, card.x + 22., y + if detail.is_empty() { 33. } else { 24. }, Size::Body, Ink::Main);
-                self.text(p, detail, card.x + 22., y + 43., Size::Small, Ink::Dim);
-                self.btn(p, base + i as u32, Rect::new(card.right() - 152., y + 9., 130., 37.), action, Tone::Secondary);
-            }
-            top += h + 16.;
+        let w = (a.w - 16.) / 2.;
+        let top = a.y + 84.;
+        let found = self.found_saves(p, a.x, top, w);
+        let empty = "No backups yet. Back up now makes the first one.";
+        let made = self.save_card(p, Rect::new(a.x + w + 16., top, w, 0.), ("Backups", empty), &backups, BACKUP, "Restore");
+        self.save_hints(p, a.x, top + found.max(made) + 14., a.w, 2);
+    }
+    /// The save folders found on this PC, each with Import. Returns the card's height.
+    fn found_saves(&mut self, p: &mut Painter, x: f32, y: f32, w: f32) -> f32 {
+        let rows: Vec<String> = self
+            .save_sources
+            .iter()
+            .take(SAVE_ROWS)
+            .map(|s| format!("{}|{} saves · {}", s.label, s.slot_count, legacy_cache::readable(s.total_bytes)))
+            .collect();
+        let words = ("Found save folders", "No other saves found. Use Import from folder…");
+        self.save_card(p, Rect::new(x, y, w, 0.), words, &rows, SAVE_SOURCE, "Import")
+    }
+    /// A titled list of `name|detail` rows with a button each. Returns the card's height.
+    fn save_card(
+        &mut self,
+        p: &mut Painter,
+        at: Rect,
+        (title, empty): (&str, &str),
+        rows: &[String],
+        base: u32,
+        action: &str,
+    ) -> f32 {
+        use super::kit::{Ink, Size, Tone, clip_text, tok};
+        let h = 56. + rows.len().max(1) as f32 * 54.;
+        let card = Rect::new(at.x, at.y, at.w, h);
+        self.card(p, card, false);
+        self.text(p, title, card.x + 22., card.y + 34., Size::H, Ink::Main);
+        if rows.is_empty() {
+            self.text(p, empty, card.x + 22., card.y + 76., Size::Body, Ink::Dim);
+        }
+        for (i, row) in rows.iter().enumerate() {
+            let y = card.y + 50. + i as f32 * 54.;
+            p.rect(Rect::new(card.x + 22., y, card.w - 44., 1.), LINE, 0.);
+            let (name, detail) = row.split_once('|').unwrap_or((row, ""));
+            let name = clip_text(p, name, card.w - 200., tok(Size::Body));
+            self.text(p, &name, card.x + 22., y + if detail.is_empty() { 33. } else { 24. }, Size::Body, Ink::Main);
+            self.text(p, detail, card.x + 22., y + 43., Size::Small, Ink::Dim);
+            self.btn(p, base + i as u32, Rect::new(card.right() - 152., y + 9., 130., 37.), action, Tone::Secondary);
+        }
+        h
+    }
+    /// Where other ports keep their saves, in one or two columns.
+    fn save_hints(&mut self, p: &mut Painter, x: f32, y: f32, w: f32, columns: usize) {
+        use super::kit::{Ink, Size, clip_text, tok};
+        const ROW_H: f32 = 44.;
+        // The tip takes the cell after the last port.
+        let cells = saves::SAVE_HINTS.len() + 1;
+        let card = Rect::new(x, y, w, 56. + cells.div_ceil(columns) as f32 * ROW_H);
+        self.card(p, card, false);
+        self.text(p, "Where other ports keep their saves", card.x + 22., card.y + 34., Size::H, Ink::Main);
+        let cell_w = (card.w - 44.) / columns as f32;
+        let tip = ("Hidden folder?", "Type %APPDATA% in the folder window. A port's main folder works too.");
+        for (i, (port, place)) in saves::SAVE_HINTS.into_iter().chain([tip]).enumerate() {
+            let cx = card.x + 22. + (i % columns) as f32 * cell_w;
+            let cy = card.y + 48. + (i / columns) as f32 * ROW_H;
+            self.text(p, port, cx, cy + 16., Size::Body, Ink::Main);
+            let place = clip_text(p, place, cell_w - 8., tok(Size::Small));
+            self.text(p, &place, cx, cy + 34., Size::Small, Ink::Dim);
         }
     }
     fn history(&mut self, p: &mut Painter, x: f32, y: f32) {

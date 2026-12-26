@@ -163,7 +163,22 @@ fn link(id: SettingId) -> Link {
     }
 }
 
-fn takes(when: When) -> Takes {
+/// Whether the window's catalog has the option `key` in a row of its own.
+pub(super) fn linked(key: &str) -> bool {
+    matches!(key, UPSCALER | MOTION_BLUR | MOTION_BLUR_SCALE)
+        || SettingId::ALL.into_iter().any(|id| matches!(link(id), Link::Opt { key: k, .. } if k == key))
+}
+
+/// The same for a start option, by its key in the menu's values.
+pub(super) fn linked_value(key: &str) -> bool {
+    SettingId::ALL.into_iter().any(|id| matches!(link(id), Link::Kept { key: k, .. } if k == key))
+}
+
+pub(super) fn untested(key: &str) -> bool {
+    larp_game::settings::SETTINGS.iter().any(|d| d.key == key && d.page == super::Page::Untested)
+}
+
+pub(super) fn takes(when: When) -> Takes {
     match when {
         When::Now => Takes::Now,
         When::Reset => Takes::Reset,
@@ -182,7 +197,7 @@ fn pick_of(s: &State, o: usize, text: Option<&str>) -> Result<Pick, HostError> {
     }
 }
 
-fn chosen(o: &Opt) -> Option<&str> {
+pub(super) fn chosen(o: &Opt) -> Option<&str> {
     match &o.env {
         Some((text, number)) => o.def.choices.iter().find(|c| c.value == *number).map_or(Some(text.trim()), |c| Some(c.text)),
         None => o.wanted.map(|i| o.def.choices[i].text),
@@ -1045,6 +1060,18 @@ impl OverlayHost for OverlaySettings {
         let result = persist(s, id, value);
         if let Err(e) = result {
             tracing::warn!(?id, value, ?e, "in-game overlay: setting not saved");
+        }
+        result
+    }
+
+    fn extras(&self) -> larp_ingame_ui::extra::Extras {
+        super::extras::rows()
+    }
+
+    fn set_extra(&mut self, key: &'static str, value: u16, keep: bool) -> Result<Takes, HostError> {
+        let result = super::extras::set(key, value, keep);
+        if let Err(error) = result {
+            tracing::warn!(key, value, ?error, "in-game overlay: option not set");
         }
         result
     }

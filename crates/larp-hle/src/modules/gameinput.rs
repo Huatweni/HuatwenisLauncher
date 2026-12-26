@@ -40,6 +40,8 @@ pub(super) mod script;
 mod sdl;
 mod stats;
 mod touchpad;
+#[cfg(windows)]
+mod truekeys_status;
 mod pad_camera;
 #[cfg(windows)]
 mod warmup_mouse;
@@ -652,6 +654,25 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
+/// The keys chosen for the settings window, the counter and the screenshot
+/// (`LARP_MENU_KEY`, `LARP_PANEL_KEY`, `LARP_SHOT_KEY`): everything after this
+/// knows them as F10, F9 and F11. A stock key nothing is on any more is dropped.
+fn chosen_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    use larp_ingame_ui::keys as own;
+    static CHOSEN: std::sync::Once = std::sync::Once::new();
+    CHOSEN.call_once(|| {
+        let asked = ["LARP_MENU_KEY", "LARP_PANEL_KEY", "LARP_SHOT_KEY"].map(|k| std::env::var(k).ok());
+        own::set(own::resolve([asked[0].as_deref(), asked[1].as_deref(), asked[2].as_deref()]));
+        #[cfg(windows)]
+        own::hints_by_touch(mouse::truekeys_active());
+    });
+    let chosen = own::chosen();
+    if chosen != own::STOCK {
+        keys.retain_mut(|k| own::stock(k.virtual_key, chosen).map(|vk| k.virtual_key = vk).is_some());
+    }
+    keys
+}
+
 /// The screenshot key, F11 (`larp_gpu::hdrshot`): active in both SDR and HDR unless `LARP_F11_SCREENSHOT=0`.
 fn hdr_shot_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     if !larp_gpu::hdrshot::hotkey_enabled() {
@@ -1231,6 +1252,7 @@ impl Hub {
             });
             (pads, connections, keys, fingers, grips)
         };
+        let keys = chosen_keys(keys);
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);

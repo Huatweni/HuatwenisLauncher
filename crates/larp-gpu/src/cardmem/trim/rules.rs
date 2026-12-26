@@ -228,8 +228,16 @@ pub(crate) fn goal(load: &Load, tier: Tier) -> u64 {
 /// uses and give it up by themselves at the reserve (`crate::mips`
 /// `Store::trim`). Counted as pressure they were dropped here after 20 s with
 /// a gigabyte free: of 1,771 dropped in 150 s of play 792 came back within 30 s.
-pub(crate) fn without_cache(load: Load, tier: Tier, enabled: bool) -> Load {
-    if enabled && matches!(tier, Tier::Steady | Tier::Warm) && roomy(load.budget) {
+///
+/// With `full` (`LARP_KEPT_FULL`) in `Critical` too, while the use is under the target: that tier starts at 92%
+/// of the budget and drains to 88%, which emptied the cache of what was older than ten seconds with 700 MB free.
+pub(crate) fn without_cache(load: Load, tier: Tier, enabled: bool, full: bool) -> Load {
+    let counted = match tier {
+        Tier::Steady | Tier::Warm => false,
+        Tier::Critical => !full || load.used > load.target(),
+        _ => true,
+    };
+    if enabled && !counted && roomy(load.budget) {
         return Load { used: load.used.saturating_sub(load.kept), ..load };
     }
     load
@@ -242,16 +250,24 @@ fn a_cache_in_free_room_is_no_pressure_until_critical_or_on_a_small_card() {
     let at = tier(&load, Tier::Calm);
     assert_eq!(at, Tier::Warm);
     assert!(goal(&load, at) > 400 * MIB);
-    assert_eq!(goal(&without_cache(load, at, true), at), 0);
-    assert_eq!(without_cache(load, at, false), load);
+    assert_eq!(goal(&without_cache(load, at, true, false), at), 0);
+    assert_eq!(without_cache(load, at, false, false), load);
     // What is not cache is trimmed as before.
     let full = Load { kept: 100 * MIB, ..load };
-    assert_eq!(goal(&without_cache(full, at, true), at), goal(&full, at) - 100 * MIB);
+    assert_eq!(goal(&without_cache(full, at, true, false), at), goal(&full, at) - 100 * MIB);
     for tier in [Tier::Calm, Tier::Critical, Tier::Over] {
-        assert_eq!(without_cache(load, tier, true), load);
+        assert_eq!(without_cache(load, tier, true, false), load);
     }
+    // Critical, still under the target: the cache is no pressure with the full cache on.
+    let near = Load { used: 8_150 * MIB, kept: 900 * MIB, budget: 8_800 * MIB };
+    assert_eq!(tier(&near, Tier::Calm), Tier::Critical);
+    assert!(goal(&near, Tier::Critical) > 400 * MIB);
+    assert_eq!(goal(&without_cache(near, Tier::Critical, true, true), Tier::Critical), 0);
+    let past = Load { used: near.target() + MIB, ..near };
+    assert_eq!(without_cache(past, Tier::Critical, true, true), past);
     let small = Load { used: 5_900 * MIB, kept: 500 * MIB, budget: 7_000 * MIB };
-    assert_eq!(without_cache(small, Tier::Warm, true), small);
+    assert_eq!(without_cache(small, Tier::Critical, true, true), small);
+    assert_eq!(without_cache(small, Tier::Warm, true, false), small);
 }
 
 /// Coordinated VRAM trim sources.

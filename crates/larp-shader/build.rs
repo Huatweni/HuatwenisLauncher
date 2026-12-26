@@ -72,7 +72,10 @@ const SCOPED_SOURCES: &[&str] = &[
     "emit/join.rs",
     "emit/alike.rs",
     "emit/bitcode/mesh_fold.rs",
+    "emit/bitcode/opt/lamp_taps.rs",
     "emit/bitcode/opt/mesh_fold_v2.rs",
+    "emit/bitcode/opt/road_normals.rs",
+    "emit/bitcode/opt/shade_taps.rs",
     "emit/exchanges.rs",
     "emit/intersect.rs",
     "emit/lower/perm.rs",
@@ -100,6 +103,7 @@ const DATA_SOURCES: &[&str] = &[
     "emit/by_hash/half_wave_lds.rs",
     "emit/by_hash/idle_lds_reads.rs",
     "emit/by_hash/idle_raw_loads.rs",
+    "emit/by_hash/lamp_contact.rs",
     "emit/by_hash/lds_bytes.rs",
     "emit/by_hash/loops_open.rs",
     "emit/by_hash/ordered_views.rs",
@@ -226,7 +230,7 @@ fn emit_translator_digest() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_normalize.rs");
     println!("cargo:rerun-if-changed={}", src.display());
-    let core: Vec<(&str, String)> = SOURCES.iter().map(|&n| (n, read_listed(&src, n))).collect();
+    let core: Vec<(&str, String)> = SOURCES.iter().map(|&n| (n, normalize::without_scoped(&read_listed(&src, n)))).collect();
     let translator = blake3::hash(&normalize::digest_input(
         normalize::TRANSLATOR_DOMAIN,
         core.iter().map(|(n, t)| (*n, t.as_str())),

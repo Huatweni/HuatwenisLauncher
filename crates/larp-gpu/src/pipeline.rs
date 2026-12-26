@@ -1119,6 +1119,8 @@ struct Pipeline {
     /// One of its shaders is in `LARP_SKIP_PIPELINES` ([`skipped_shader`]),
     /// decided once at creation rather than scanning on every draw/dispatch.
     skipped: bool,
+    /// The group of [`live_group`] one of its shaders is in.
+    live: Option<&'static str>,
     /// Runtime Depth of Field toggle action (`crate::dof`, #108). Purely runtime;
     /// never affects shader cache keys, PSO blob keys, or `LARP_SKIP_PIPELINES`.
     dof_action: crate::dof::Action,
@@ -1275,6 +1277,22 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         .map(|shader| shader.hash.as_str())
 }
 
+/// `LARP_LIVE_SKIP=<group>=<hash>+<hash>..;..` (tests only): the group of programs one of `shaders`
+/// is in. While `LARP_LIVE`'s file has `<group>=1` their draws and dispatches are left out.
+fn live_group(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+    static GROUPS: OnceLock<Vec<(String, Vec<String>)>> = OnceLock::new();
+    let groups = GROUPS.get_or_init(|| {
+        let value = std::env::var("LARP_LIVE_SKIP").unwrap_or_default();
+        value
+            .split(';')
+            .filter_map(|group| group.split_once('='))
+            .map(|(name, hashes)| (name.trim().to_owned(), hashes.split('+').map(|h| h.trim().to_ascii_lowercase()).collect()))
+            .collect()
+    });
+    let (name, _) = groups.iter().find(|(_, hashes)| shaders.iter().any(|s| hashes.contains(&s.hash)))?;
+    Some(name.as_str())
+}
+
 /// Whether `this`'s first stage is the program `hash` (16 lower-case hex digits).
 pub(crate) fn first_program_is(this: This, hash: &str) -> bool {
     !this.is_null() && pipeline(this).shaders.first().is_some_and(|s| s.hash == hash)
@@ -1300,7 +1318,9 @@ pub(crate) fn is_skipped(this: This) -> bool {
         return false;
     }
     let p = pipeline(this);
-    p.skipped || dof_should_skip(p.dof_action, crate::dof::enabled(), dof_skip_composite_ready())
+    p.skipped
+        || p.live.is_some_and(|group| larp_core::live::value(group) == Some(1.0))
+        || dof_should_skip(p.dof_action, crate::dof::enabled(), dof_skip_composite_ready())
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -1415,6 +1435,7 @@ fn hand_out(
         quad,
         builder,
         skipped,
+        live: live_group(&shaders),
         dof_action,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
@@ -1839,6 +1860,7 @@ pub(crate) fn test_indirect_split_compute_pipeline(
         quad: OnceLock::new(),
         builder: false,
         skipped: false,
+        live: None,
         dof_action: crate::dof::Action::Keep,
     }))
 }

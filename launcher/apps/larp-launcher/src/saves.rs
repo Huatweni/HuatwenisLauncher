@@ -6,7 +6,23 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 
+pub mod home;
+
 const PICK_GAME_FIRST: &str = "Select your game folder first, then import saves";
+
+/// Where other ports keep their saves: (port, place). Shown in setup and under SAVES. Only
+/// places seen on a real install; picking the port's main folder works as well.
+pub const SAVE_HINTS: [(&str, &str); 6] = [
+    ("Larp More Better", r"data\<title id>\saves, in the folder with larp-launcher.exe"),
+    ("VODKA", r"%APPDATA%\app.skuza.vodka\data\<title id>\saves"),
+    ("funk-larp", r"%APPDATA%\funk-larp\data\<title id>\saves"),
+    ("Tequila", r"%APPDATA%\app.tequila.launcher\data\<title id>\saves"),
+    ("An older Huatweni's Launcher", r"data\<title id>\saves, in the launcher's folder"),
+    ("Other ports", "Look for a data folder beside the port's launcher, or in %APPDATA%"),
+];
+/// Ports that keep their saves under `%APPDATA%`: (folder, name shown).
+const ROAMING_PORTS: [(&str, &str); 3] =
+    [("app.skuza.vodka", "VODKA"), ("app.tequila.launcher", "Tequila"), ("funk-larp", "funk-larp")];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaveSource {
@@ -172,18 +188,42 @@ pub fn discover_save_sources(
     extra_roots: &[PathBuf],
 ) -> Result<Vec<SaveSource>> {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
+    discover_save_sources_with(root, title_id, extra_roots, local.as_deref(), roaming.as_deref())
+}
+
+fn discover_save_sources_with(
+    root: &Path,
+    title_id: &str,
+    extra_roots: &[PathBuf],
+    local: Option<&Path>,
+    roaming: Option<&Path>,
+) -> Result<Vec<SaveSource>> {
     let mut extra = extra_roots.to_vec();
-    // VODKA keeps its saves in %APPDATA%\app.skuza.vodka, not beside its launcher.
-    if let Some(roaming) = std::env::var_os("APPDATA").map(PathBuf::from) {
-        let vodka = roaming.join("app.skuza.vodka").join(format!("data/{title_id}/saves"));
-        if vodka.is_dir() {
-            extra.push(vodka);
-        }
+    if let Some(roaming) = roaming {
+        extra.extend(
+            ROAMING_PORTS
+                .iter()
+                .map(|(folder, _)| roaming.join(folder).join(format!("data/{title_id}/saves")))
+                .filter(|dir| dir.is_dir()),
+        );
     }
-    let mut found = discover_save_sources_in(root, title_id, &extra, local.as_deref())?;
+    // The saves this launcher's folder held before they moved out of it.
+    let home = home::home(root);
+    let old = root.join(format!("data/{title_id}/saves"));
+    if home != root && old.is_dir() {
+        extra.push(old.clone());
+    }
+    let mut found = discover_save_sources_in(root, &home, title_id, &extra, local)?;
+    for source in found.iter_mut().filter(|s| s.path == old) {
+        source.label = "This launcher's folder (old place)".into();
+    }
     for source in &mut found {
-        if source.path.components().any(|c| c.as_os_str().eq_ignore_ascii_case("app.skuza.vodka")) {
-            source.label = "VODKA".into();
+        if let Some((_, name)) = ROAMING_PORTS
+            .iter()
+            .find(|(folder, _)| source.path.components().any(|c| c.as_os_str().eq_ignore_ascii_case(folder)))
+        {
+            source.label = (*name).into();
         }
     }
     Ok(found)
@@ -191,19 +231,20 @@ pub fn discover_save_sources(
 
 fn discover_save_sources_in(
     root: &Path,
+    home: &Path,
     title_id: &str,
     extra_roots: &[PathBuf],
     local: Option<&Path>,
 ) -> Result<Vec<SaveSource>> {
     let mut seen = BTreeSet::new();
     // Exclude active save folder (and its canonical target) from discovery results
-    let active_saves = root.join(format!("data/{title_id}/saves"));
+    let active_saves = home.join(format!("data/{title_id}/saves"));
     if active_saves.exists()
         && let Ok(id) = canonical_identity(&active_saves)
     {
         seen.insert(id);
     }
-    let active_slot = root.join(discover::saves_rel(title_id));
+    let active_slot = home.join(discover::saves_rel(title_id));
     if active_slot.exists()
         && let Ok(id) = canonical_identity(&active_slot)
     {
@@ -1036,6 +1077,28 @@ mod tests {
     }
 
     #[test]
+    fn ports_with_saves_under_roaming_are_found_and_their_main_folder_imports() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = fresh_root(d.path(), "install")?;
+        let roaming = d.path().join("AppData/Roaming");
+        for (folder, name) in ROAMING_PORTS {
+            seed(&roaming.join(folder).join("data").join(TID).join("saves"))?;
+            // The hint shown to the user names the folder that is searched.
+            let place = SAVE_HINTS.iter().find(|(port, _)| *port == name).unwrap().1;
+            assert_eq!(place, format!(r"%APPDATA%\{folder}\data\<title id>\saves"));
+        }
+        let found = discover_save_sources_with(&root, TID, &[], None, Some(&roaming))?;
+        let mut names: Vec<_> = found.iter().map(|s| s.label.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["Tequila", "VODKA", "funk-larp"]);
+        // Picking the port's main folder works, with its own old backups beside the saves.
+        seed(&roaming.join("app.skuza.vodka/data").join(TID).join("saves-backup-v1-1/saves"))?;
+        import_saves(&root, TID, &roaming.join("app.skuza.vodka"), true)?;
+        assert_eq!(files(&root.join("data"))?, seeded(TID));
+        Ok(())
+    }
+
+    #[test]
     fn appdata_larp_saves_from_an_earlier_boot_are_discovered() -> Result<()> {
         let d = tempfile::tempdir()?;
         let root = fresh_root(d.path(), "lmb-v070")?;
@@ -1043,8 +1106,8 @@ mod tests {
         seed(&local.join("larp/data").join(TID).join("saves"))?;
         seed(&local.join("unrelated/data").join(TID).join("saves"))?;
 
-        assert!(discover_save_sources_in(&root, TID, &[], None)?.is_empty());
-        let found = discover_save_sources_in(&root, TID, &[], Some(&local))?;
+        assert!(discover_save_sources_in(&root, &root, TID, &[], None)?.is_empty());
+        let found = discover_save_sources_in(&root, &root, TID, &[], Some(&local))?;
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].label, "AppData (larp)");
         assert_eq!(found[0].slot_count, 2);

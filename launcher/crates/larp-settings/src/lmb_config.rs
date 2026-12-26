@@ -364,6 +364,7 @@ pub struct UiConfig {
     pub panel_scale: u32,
     pub ui_theme: String,
     pub skip_splash: bool,
+    pub native_renderer: bool,
     /// `music`, `sfx` or `off`. Before 2.2.0 this was a bool.
     pub intro_sound: String,
     pub test_builds: bool,
@@ -386,6 +387,7 @@ impl Default for UiConfig {
             panel_scale: 100,
             ui_theme: "graphite".into(),
             skip_splash: false,
+            native_renderer: false,
             intro_sound: "music".into(),
             test_builds: false,
             update_feed: "github:Huatweni/HuatwenisLauncher".into(),
@@ -397,12 +399,38 @@ impl Default for UiConfig {
     }
 }
 
+/// Engine variables the launcher's rows used, the key of each one now, and the values it takes.
+const ROW_OVERRIDES: &[(&str, &str, &[&str])] = &[
+    ("LARP_MOUSE_SENS", "sensitivity", &[]),
+    ("LARP_MOUSE_INVERT_Y", "invert_y", &["0", "1"]),
+    ("LARP_VEHICLE_AUTO_CENTER", "vehicle_auto_center", &["1", "auto", "0"]),
+    ("LARP_HUD_SCALE", "hud_scale", &["50%", "75%", "100%", "125%", "150%"]),
+    ("LARP_HUD_PLACEMENT", "hud_placement", &["centered", "screen edges"]),
+    ("LARP_TEXTURE_DETAIL", "texture_detail", &["full", "1 level down", "2 levels down"]),
+    (
+        "LARP_EXPOSURE",
+        "exposure",
+        &["-2.0", "-1.5", "-1.0", "-0.75", "-0.5", "-0.25", "0.0", "+0.25", "+0.5", "+0.75", "+1.0", "+1.5", "+2.0"],
+    ),
+    ("LARP_LANGUAGE", "language", &["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru"]),
+];
+
 /// Engine variables older presets set through `[overrides]`. Switching preset clears them
 /// while they still hold the old value, so a hand-edited override stays.
 const LEGACY_PRESET_OVERRIDES: &[(&str, &str)] = &[
     ("LARP_FRAME_CAP", "60"),
     ("LARP_CORES", "tiers"),
     ("LARP_CARD_CLOCK", "1"),
+];
+/// What the Low End preset sets there: trees and small objects change closer
+/// than elsewhere, grass and the sun's shadows keep the game's own distance.
+/// Leaving it clears them.
+const LOW_END_OVERRIDES: &[(&str, &str)] = &[
+    ("LARP_PLANT_DISTANCE", "1.5"),
+    ("LARP_PLANT_MODELS", "0"),
+    ("LARP_GRASS_DISTANCE", "0"),
+    ("LARP_OBJECT_ALONE", "1.5"),
+    ("LARP_CSM_REACH", "0"),
 ];
 /// Game settings older presets set; switching preset resets them to the title's defaults.
 const LEGACY_PRESET_GAME: &[(&str, &str)] = &[
@@ -483,6 +511,7 @@ impl LmbConfig {
         }
 
         cfg.adopt_legacy_pad_chord(pad_chord_written);
+        cfg.adopt_row_overrides();
         cfg.dedup_canonical_game_keys();
         Ok(cfg)
     }
@@ -682,6 +711,7 @@ impl LmbConfig {
         write_u32(&mut out, "panel_scale", copy.ui.panel_scale);
         write_str(&mut out, "ui_theme", &copy.ui.ui_theme);
         write_bool(&mut out, "skip_splash", copy.ui.skip_splash);
+        write_bool(&mut out, "native_renderer", copy.ui.native_renderer);
         write_str(&mut out, "intro_sound", &copy.ui.intro_sound);
         write_bool(&mut out, "test_builds", copy.ui.test_builds);
         write_str(&mut out, "update_feed", &copy.ui.update_feed);
@@ -849,7 +879,7 @@ impl LmbConfig {
         }
         // Engine switches owned by older presets. Only values that still
         // match the preset's own are removed, so a hand-edited override stays.
-        for &(key, value) in LEGACY_PRESET_OVERRIDES.iter().chain([&OLD_INTRO_OVERRIDE, &OLD_BIAS_OVERRIDE]) {
+        for &(key, value) in LEGACY_PRESET_OVERRIDES.iter().chain(LOW_END_OVERRIDES).chain([&OLD_INTRO_OVERRIDE, &OLD_BIAS_OVERRIDE]) {
             if self.overrides.get(key).is_some_and(|v| v == value) {
                 self.overrides.remove(key);
             }
@@ -970,6 +1000,7 @@ impl LmbConfig {
                 self.graphics.reflex = "on".into();
                 self.graphics.low_memory = "auto".into();
                 self.graphics.ui_half = "off".into();
+                self.overrides.extend(LOW_END_OVERRIDES.iter().map(|&(k, v)| (k.into(), v.into())));
             }
             "series-s" => {
                 self.meta.console = "series-s".into();
@@ -1149,6 +1180,54 @@ impl LmbConfig {
         } else {
             format!("{}, +{} more", changes[..2].join(", "), changes.len() - 2)
         }
+    }
+
+    /// Rows the launcher used to keep as engine variables go to their own keys: there the F10
+    /// menu can change them too, and `[controls]` won over the variables anyway. A value the
+    /// engine's key does not take stays an override.
+    fn adopt_row_overrides(&mut self) {
+        for &(var, key, values) in ROW_OVERRIDES {
+            let Some(raw) = self.overrides.get(var).map(|v| v.trim().to_string()) else {
+                continue;
+            };
+            let known = values.iter().find(|v| {
+                v.eq_ignore_ascii_case(&raw)
+                    || matches!((v.parse::<f32>(), raw.parse::<f32>()), (Ok(a), Ok(b)) if (a - b).abs() < 1e-4)
+            });
+            let taken = match (key, known) {
+                ("sensitivity", _) => match raw.parse::<f32>() {
+                    Ok(v) if v.is_finite() && (0.05..=20.0).contains(&v) => {
+                        self.controls.sensitivity = v;
+                        true
+                    }
+                    _ => false,
+                },
+                ("invert_y", Some(v)) => {
+                    self.controls.invert_y = *v == "1";
+                    true
+                }
+                ("vehicle_auto_center", Some(v)) => {
+                    self.extra_keys.entry("controls".into()).or_default().insert(key.into(), TomlValue::Str((*v).into()));
+                    true
+                }
+                (_, Some(v)) => {
+                    self.graphics.game.insert(key.into(), (*v).into());
+                    true
+                }
+                _ => false,
+            };
+            if taken {
+                self.overrides.remove(var);
+            }
+        }
+    }
+
+    /// Whether the text still has a row in `[overrides]` that [`Self::parse`] moves to its own key.
+    pub fn has_row_overrides(text: &str) -> bool {
+        text.lines().any(|line| {
+            let key = line.split('=').next().unwrap_or("").trim();
+            ROW_OVERRIDES.iter().any(|(var, ..)| key.eq_ignore_ascii_case(var))
+        })
     }
 
     fn adopt_legacy_pad_chord(&mut self, pad_chord_written: bool) {
@@ -1592,6 +1671,7 @@ impl LmbConfig {
                 }
                 "ui_theme" => self.ui.ui_theme = as_string(&val),
                 "skip_splash" => if let Some(b) = as_bool(&val) { self.ui.skip_splash = b; },
+                "native_renderer" => if let Some(b) = as_bool(&val) { self.ui.native_renderer = b; },
                 "intro_sound" => {
                     let mode = as_string(&val).trim().to_ascii_lowercase();
                     if matches!(mode.as_str(), "music" | "sfx" | "off") {
@@ -2208,6 +2288,9 @@ my_list = [\"a\", \"b\"]\n";
                 "ps5-pro" => quality(PS5_PRO_QUALITY),
                 _ => Map::new(),
             };
+            if name == "low-end" {
+                want.overrides = quality("LARP_PLANT_DISTANCE=1.5 LARP_PLANT_MODELS=0 LARP_GRASS_DISTANCE=0 LARP_OBJECT_ALONE=1.5 LARP_CSM_REACH=0");
+            }
             let mut cfg = LmbConfig::default();
             cfg.apply_profile(name).unwrap();
             assert_eq!(cfg, want, "{name}");
@@ -2533,6 +2616,9 @@ fn density_text(val: &TomlValue) -> String {
 fn ui_preferences_round_trip() {
     let mut cfg = LmbConfig::parse("").unwrap();
     assert_eq!(cfg.ui.ui_theme, "graphite");
+    assert!(!cfg.ui.native_renderer);
+    cfg.ui.native_renderer = true;
+    assert!(LmbConfig::parse(&cfg.serialize()).unwrap().ui.native_renderer);
     assert!(!cfg.ui.skip_splash && !cfg.ui.test_builds);
     cfg.ui.skip_splash = true;
     assert_eq!(cfg.ui.intro_sound, "music");

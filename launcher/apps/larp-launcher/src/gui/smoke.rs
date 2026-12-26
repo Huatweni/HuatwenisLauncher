@@ -158,6 +158,28 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     a.input(Input::Pad(4096))?;
     ensure!(a.page == Page::Setup(2));
     draw(&mut a, "")?;
+    // As full as it gets, without this PC's own folders in the picture.
+    let crowd = |a: &mut AppState| {
+        a.save_sources = ["VODKA", "Sibling install (LarpMoreBetter-0.8.1)", "funk-larp", "AppData (larp)"]
+            .map(|label| larp_launcher::saves::SaveSource {
+                path: Default::default(),
+                label: label.into(),
+                slot_count: 12,
+                total_bytes: 9_400_000,
+                modified_unix: 0,
+                is_zip: false,
+            })
+            .into();
+        a.backups = (1..5).map(|i| format!("20261225-12000{i}").into()).collect();
+    };
+    crowd(&mut a);
+    a.save_note = "Copied 12 save files · 0 kept".into();
+    draw(&mut a, "07_setup_saves")?;
+    a.save_sources.clear();
+    a.save_note.clear();
+    draw(&mut a, "07b_setup_saves_none")?;
+    click(&mut a, SETUP_SKIP)?;
+    draw(&mut a, "07c_setup_preset")?;
     click(&mut a, PRESET + 3)?;
     draw(&mut a, "")?;
     click(&mut a, NEXT)?;
@@ -181,11 +203,7 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     click(&mut a, VERSION_BTN)?;
     draw(&mut a, "")?;
     click(&mut a, NAV + 1)?;
-    draw(&mut a, "03_graphics")?;
-    a.reveal = true;
-    a.focus = ADV_TOGGLE;
-    draw(&mut a, "")?;
-    click(&mut a, ADV_TOGGLE)?;
+    draw(&mut a, "03_upscaling")?;
     a.edit("Frame generation · 2x", |c| c.graphics.frame_generation = "2x".into())?;
     draw(&mut a, "")?;
     a.reveal = true;
@@ -197,15 +215,18 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     draw(&mut a, "")?;
     a.reveal = true;
     a.focus = WARP_FG_OFF;
-    draw(&mut a, "04_graphics_warp")?;
+    draw(&mut a, "04_upscaling_warp")?;
     click(&mut a, WARP_FG_OFF)?;
     ensure!(
         !a.warp_conflict()
             && store::load_lmb(root)?.graphics.frame_generation == "off"
             && a.undo.is_some()
     );
-    draw(&mut a, "05_graphics_advanced")?;
     click(&mut a, SUB_NAV + 1)?;
+    draw(&mut a, "05_graphics")?;
+    click(&mut a, SUB_NAV + 6)?;
+    draw(&mut a, "05b_expert")?;
+    click(&mut a, SUB_NAV + 2)?;
     draw(&mut a, "06_display")?;
     let rate = rows::index("frame_rate");
     a.typing = Some((rate, "165".into()));
@@ -217,14 +238,16 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     ensure!(store::load_lmb(root)?.display.frame_rate == 165);
     draw(&mut a, "")?;
     click(&mut a, SUB_NAV + 2)?;
+    a.focus = ROW + rows::index("hdr_brightness") as u32;
+    a.reveal = true;
     draw(&mut a, "06b_hdr")?;
     click(&mut a, SUB_NAV + 3)?;
     draw(&mut a, "06c_controls")?;
     a.goto(Page::Controls);
     draw(&mut a, "06d_controller")?;
-    click(&mut a, SUB_NAV + 4)?;
+    click(&mut a, SUB_NAV + 5)?;
     draw(&mut a, "06e_audio")?;
-    click(&mut a, SUB_NAV + 6)?;
+    click(&mut a, SUB_NAV + 4)?;
     a.until = 0.;
     draw(&mut a, "06f_ui_themes")?;
     a.search = Some("frame".into());
@@ -236,6 +259,8 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     draw(&mut a, "11_mods")?;
     click(&mut a, NAV + 3)?;
     ensure!(a.page == Page::Saves);
+    draw(&mut a, "")?;
+    crowd(&mut a);
     draw(&mut a, "11b_saves")?;
     click(&mut a, NAV + 4)?;
     draw(&mut a, "12_system")?;
@@ -246,7 +271,7 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     }
     click(&mut a, NAV + 1)?;
     draw(&mut a, "")?;
-    click(&mut a, SUB_NAV + 5)?;
+    click(&mut a, SUB_NAV + 7)?;
     a.until = 0.;
     draw(&mut a, "07_tools")?;
     click(&mut a, STEAM)?;
@@ -420,7 +445,15 @@ fn smoke_exercises_all_destinations() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let out = dir.path().join("frames");
     run(dir.path(), &out)?;
-    ensure!(fs::read_dir(&out)?.count() == 29);
+    ensure!(fs::read_dir(&out)?.count() == 33);
+    // `LARP_SMOKE_FRAMES`: a folder that gets the pictures, to look at them.
+    if let Some(to) = std::env::var_os("LARP_SMOKE_FRAMES") {
+        fs::create_dir_all(&to)?;
+        for file in fs::read_dir(&out)? {
+            let file = file?;
+            fs::copy(file.path(), Path::new(&to).join(file.file_name()))?;
+        }
+    }
     Ok(())
 }
 #[test]
