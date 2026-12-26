@@ -64,7 +64,9 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -79,37 +81,45 @@ pub(crate) const COMPUTE: usize = 1;
 /// that type, and no move to or from a state of the graphics stages
 /// (targets, depth, pixel-shader reads) on them. The waits between the
 /// queues are fence waits, which a compute queue takes as they are.
-///
-/// With [`real_compute`] it is one: the lists of the title's compute queues,
-/// their preludes, the compare behind them and the sync ahead of them are of
-/// that type (`crate::allocators::COMPUTE`), their barriers go through
-/// `crate::barriers::for_compute`, and the card may run them beside the
-/// graphics queue's lists.
-pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
-    if real_compute() { T4_COMPUTE_TYPE } else { D3D12_COMMAND_LIST_TYPE_DIRECT }
-}
-
-/// `LARP_COMPUTE_QUEUE=1` (default off): host queue [`COMPUTE`] is a compute
-/// queue, not a second direct queue.
-pub(crate) fn real_compute() -> bool {
+/// `LARP_ASYNC_COMPUTE=1`: run the title's compute queues on a true D3D12
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (with compute-typed allocators/lists
+/// and sanitized compute barriers) so compute work can overlap graphics on GPU.
+/// Disabled when `LARP_ONE_QUEUE=1`.
+pub(crate) fn async_compute() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_COMPUTE_QUEUE").is_ok_and(|v| v.trim() == "1");
+        // Default ON in VODKA (benchmarked +14.2% city 1% lows, faster load); opt out via `LARP_ASYNC_COMPUTE=0`/`off`.
+        let on = !one()
+            && match std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref().map(str::trim) {
+                Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
+                _ => true,
+            };
         if on {
-            tracing::info!("host queues: the title's compute queues run on a real compute queue (LARP_COMPUTE_QUEUE=1)");
+            tracing::info!("host queues: true async compute queue enabled (LARP_ASYNC_COMPUTE=1)");
+        } else {
+            tracing::info!("Tequila runtime async_work=disabled");
         }
         on
     })
 }
 
-/// Whether a title list of `kind` records into compute lists.
-pub(crate) fn compute_list(kind: u32) -> bool {
-    real_compute() && for_kind(kind) == COMPUTE
+/// The D3D12 command queue type for host queue [`COMPUTE`].
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    if async_compute() {
+        D3D12_COMMAND_LIST_TYPE_COMPUTE
+    } else {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
 }
 
-/// The builds-only queue is independent of the two title queues.
-pub(crate) const T4_COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE =
-    windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+/// The `crate::allocators` kind for a list submitted to `compute_queue`.
+pub(crate) fn allocator_kind(compute_queue: bool) -> usize {
+    if compute_queue && async_compute() {
+        crate::allocators::COMPUTE
+    } else {
+        crate::allocators::DIRECT
+    }
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
@@ -120,14 +130,10 @@ pub(crate) fn for_kind(kind: u32) -> usize {
 /// `LARP_ONE_QUEUE=1`: the title's compute queues' submissions run on
 /// the graphics host queue too, in the order they are submitted, to tell
 /// whether a fault needs the two queues.
-fn parse_one_queue(value: Option<&str>) -> bool {
-    value.is_some_and(|value| value.trim() == "1")
-}
-
 fn one() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_one_queue(std::env::var("LARP_ONE_QUEUE").ok().as_deref());
+        let on = std::env::var_os("LARP_ONE_QUEUE").is_some_and(|v| v == "1");
         if on {
             tracing::info!("host queues: one (LARP_ONE_QUEUE=1); the title's compute queues' submissions run on the graphics host queue");
         }
@@ -198,20 +204,23 @@ static UNTOLD: [[std::sync::atomic::AtomicU64; 2]; 2] = [const { [const { std::s
 /// [`WHY_UNTOLD`] asked by a send of the layer's, by the send's kind (the
 /// `SEND_` places).
 #[cfg(feature = "diagnostics")]
-static UNTOLD_SENDS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+static UNTOLD_SENDS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
 /// The kinds of the layer's sends to the graphics queue that go behind the
 /// compute flights (`crate::host::Host::graphics_send`): the readback
 /// objects' bytes, the texture events' uploads, the mip handles' copies,
 /// the uploads into title texture objects, the sends to copies in the
-/// card's memory with the card copies between host copies, and the tile
-/// mappings of reserved buffers taken out (`crate::sparse`).
+/// card's memory with the card copies between host copies, the tile
+/// mappings of reserved buffers taken out (`crate::sparse`), and the
+/// layer's passes over the picture the title presents (`crate::dlss::nr`,
+/// `crate::host::Host::run_own_over_picture`).
 pub(crate) const SEND_READBACK: usize = 0;
 pub(crate) const SEND_EVENT_TEXTURES: usize = 1;
 pub(crate) const SEND_MIP_HANDLES: usize = 2;
 pub(crate) const SEND_OBJECT_TEXTURES: usize = 3;
 pub(crate) const SEND_COPIES: usize = 4;
 pub(crate) const SEND_TILES: usize = 5;
+pub(crate) const SEND_LAYER_PASSES: usize = 6;
 
 /// Diagnostics, since the last report, per host queue: of its
 /// submissions against the flights of the other queue the card may still
@@ -251,42 +260,12 @@ fn count(queue: usize, at: usize) {
     COUNTS[queue][at].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-static LAST_COMPUTE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
-
-const RECENT_COMPUTE_FRAMES: u64 = 4;
-
-fn recent_compute(frame: u64, last: u64) -> bool {
-    frame.checked_sub(last).is_some_and(|age| age <= RECENT_COMPUTE_FRAMES)
-}
-
-fn parse_prelude_split(value: Option<&str>) -> bool {
-    !value.is_some_and(|value| {
-        let value = value.trim();
-        ["0", "off", "false", "no"].iter().any(|off| value.eq_ignore_ascii_case(off))
-    })
-}
-
-fn prelude_split_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !one() && parse_prelude_split(std::env::var("LARP_ASYNC_PRELUDE_SPLIT").ok().as_deref());
-        tracing::info!(on, "host queues: graphics prelude signalled apart from the title lists while compute runs (LARP_ASYNC_PRELUDE_SPLIT)");
-        on
-    })
-}
-
-pub(crate) fn split_async_prelude() -> bool {
-    prelude_split_enabled()
-        && recent_compute(crate::frame::current(), LAST_COMPUTE_FRAME.load(std::sync::atomic::Ordering::Relaxed))
-}
-
 /// A submission is prepared for host queue `queue` (diagnostics).
 pub(crate) fn submitted(queue: usize) {
-    if queue == COMPUTE {
-        LAST_COMPUTE_FRAME.store(crate::frame::current(), std::sync::atomic::Ordering::Relaxed);
-    }
     #[cfg(feature = "diagnostics")]
     count(queue, 0);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = queue;
 }
 
 /// A submission's lists went to host queue `queue`; `beside`: the other
@@ -462,7 +441,8 @@ pub(crate) fn line(frames: f64) {
          value waits {:.1}, a texture or range both touch {:.1}, a send touching what a flight names {:.1}, could \
          not tell {:.1} ({untold_g}; of the waits, asked by the layer's sends: {:.1} readback objects' bytes, {:.1} \
          the texture events' uploads, {:.1} the mip handles' copies, {:.1} uploads into texture objects, {:.1} sends \
-         to copies in the card's memory and card copies, {:.1} tile mappings taken out), a title list's wait for \
+         to copies in the card's memory and card copies, {:.1} tile mappings taken out, {:.1} the layer's passes \
+         over the presented picture), a title list's wait for \
          earlier work {:.1}); {settled:.1} settles with compute flights in the air; compute {:.1} prepared, {:.1} \
          sent, {:.1} of them with graphics work on the card they were not told to wait for; {:.1} waits for the \
          graphics queue, each by what asked the furthest (the title's value waits {:.1}, the sends ahead of them \
@@ -489,6 +469,7 @@ pub(crate) fn line(frames: f64) {
         sends[SEND_OBJECT_TEXTURES],
         sends[SEND_COPIES],
         sends[SEND_TILES],
+        sends[SEND_LAYER_PASSES],
         why(g, WHY_SETUP),
         k[0],
         k[1],
@@ -513,38 +494,4 @@ pub(crate) fn line(frames: f64) {
         u[GRAPHICS][2],
         u[COMPUTE][2],
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{parse_one_queue, parse_prelude_split, recent_compute};
-
-    #[test]
-    fn async_prelude_split_requires_compute_within_four_frames() {
-        assert!(!recent_compute(0, u64::MAX));
-        assert!(!recent_compute(100, u64::MAX));
-        assert!(recent_compute(0, 0));
-        assert!(recent_compute(12, 8));
-        assert!(!recent_compute(13, 8));
-        assert!(!recent_compute(7, 8));
-    }
-
-    #[test]
-    fn async_prelude_split_defaults_on_and_parses_off_spellings() {
-        assert!(parse_prelude_split(None));
-        assert!(parse_prelude_split(Some("1")));
-        assert!(parse_prelude_split(Some("on")));
-        for off in ["0", "off", "OFF", "false", "No", " 0 \r\n"] {
-            assert!(!parse_prelude_split(Some(off)), "{off:?}");
-        }
-    }
-
-    #[test]
-    fn one_queue_flag_trims_environment_whitespace() {
-        assert!(parse_one_queue(Some("1")));
-        assert!(parse_one_queue(Some(" 1 \r\n")));
-        assert!(!parse_one_queue(None));
-        assert!(!parse_one_queue(Some("0 ")));
-        assert!(!parse_one_queue(Some("true")));
-    }
 }

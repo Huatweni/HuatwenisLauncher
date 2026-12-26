@@ -1,3 +1,4 @@
+// Ported from larp-more-better v0.8.1, GPL-3.0-or-later
 //! What the actuators get: the DualSense runs them from 3 kHz samples and
 //! takes every 16th sample of a 48 kHz USB stream without filtering it
 //! first, so tones above 1.5 kHz fold back into a buzz. The PS5 sends 3 kHz

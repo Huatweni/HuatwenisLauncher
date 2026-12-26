@@ -1,3 +1,5 @@
+//! Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
+//!
 //! RT Ultra: native tuning and correctness guards for the title's ray-traced reflections,
 //! global illumination, and local shadows (RT Ultra quality preset overrides, GPL-3.0-or-later,
 //! verified against retail build b99f876b).
@@ -9,16 +11,25 @@
 //!   aliased tile-list pointers before `SR_DESTROY` (`+0x358D170`) to prevent double-free crashes.
 //! - **Experimental RT (`LARP_RT_EXPERIMENTAL=default|on|off`):** strictly opt-in; off when unset
 //!   or `default`/`auto` (always-on Q3/NaN/SR_DESTROY guards remain active); only `on`/`1`/`true`
-//!   enables Q2+/Q3 experimental RT.
+//!   enables Q2+/Q3 experimental RT. Both tiers keep a 16-wide probe atlas unless
+//!   `LARP_RT_PROBE_ATLAS_32=1` explicitly opts into the risk of blown-out mirrors.
 //! - **Live denoiser preset (`LARP_RT_ULTRA=auto|crisp|max|raw|rr|off`):** off when unset (always-on
-//!   Q3/SR_DESTROY crash guards remain active); `auto`/`crisp`/`max`/`raw`/`rr` opt into tuning.
+//!   Q3/SR_DESTROY crash guards remain active). `LARP_RR_DENOISER=light|raw` applies only
+//!   during Ray Reconstruction. An explicit preset or `stock`/`keep` takes precedence.
+//!
+//! Tequila: `apps/larp/src/gi_ultra.rs` already rewrites the three Q3 remap ranges in the
+//! loader's prepared image (Medium's finite `[0.75, 1, ..]`) before this runs. The guard here
+//! only rewrites a vector that is still degenerate ([`degenerate`]), so the two compose: the
+//! remap rows keep `gi_ultra`'s values, and the two Q3 roughness rows plus the six live
+//! roughness/remap vectors the title copies at every SR reset are covered here.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 // Retail build ray-tracing quality table (stride 0x100): High (Q2) and Ultra (Q3) rows.
 const Q2: usize = 0x06B4_D960;
 const Q3: usize = 0x06B4_DA60;
+const PROBE_ATLAS: usize = 0xF0;
 const Q3_PROBE_SPACING: usize = Q3;
 const Q3_PROBE_MULT: usize = Q3 + 0x04;
 const Q3_PROBE_SCALE: usize = Q3 + 0x0C;
@@ -30,6 +41,20 @@ const LIVE_REMAP: [usize; 3] = [0x0876_E160, 0x0876_E170, 0x0876_E180];
 const GI_TIER: usize = 0x06B4_DEF4;
 const SR_UPSCALE: usize = 0x06B4_DF58;
 const PROBE_CLAMP: usize = 0x06B4_DC88;
+// The four GI quality rows (Low, Medium, High, Ultra = Q3; stride 0x100, the table
+// `apps/larp/src/gi_ultra.rs` repairs). Each row's +0x00 is its Screen Probes spacing.
+const GI_ROWS: usize = Q3 - 3 * 0x100;
+const GI_ROW: usize = 0x100;
+// 250 ms worker ticks a spacing mismatch must last before it is reported (2 s), so a
+// renderer reset caught between the tier write and the Screen Probes reset never counts.
+const SPACING_STRIKES: u32 = 8;
+// Adapted from NEAT v0.2.0, GPL-3.0-or-later. Screen Probes reset uses
+// cmp r15d, esi / cmovae r15d, esi to keep min(previous spacing, row[0]).
+// After Ultra -> High that can leave PROBE_CLAMP at 8 instead of 32.
+// Keep the flags and take the selected row unconditionally (mov r15d, esi / nop).
+const PROBE_LATCH: usize = 0x01EE_805E;
+const PROBE_LATCH_OLD: [u8; 7] = [0x41, 0x39, 0xF7, 0x44, 0x0F, 0x43, 0xFE];
+const PROBE_LATCH_NEW: [u8; 7] = [0x41, 0x39, 0xF7, 0x41, 0x89, 0xF7, 0x90];
 const TILE_BUF_A: usize = 0x0876_E640;
 const TILE_VIEW_A: usize = 0x0876_E660;
 const TILE_BUF_B: usize = 0x0876_E680;
@@ -172,7 +197,7 @@ pub(crate) fn parse_mode(value: Option<&str>) -> u32 {
     }
 }
 
-pub(crate) fn explicit_env_set(value: Option<&str>) -> bool {
+fn explicit_env_set(value: Option<&str>) -> bool {
     value
         .map(|v| v.trim().to_ascii_lowercase())
         .is_some_and(|v| !v.is_empty() && !matches!(v.as_str(), "off" | "0" | "false"))
@@ -236,18 +261,7 @@ pub(crate) fn experimental_for(env: Option<&str>, _adapter: Option<(u32, u64)>) 
 }
 
 fn experimental_asked() -> bool {
-    let env = std::env::var("LARP_RT_EXPERIMENTAL").ok();
-    let adapter = larp_gpu::adapter_info();
-    let on = experimental_for(env.as_deref(), adapter);
-    if let Some((vendor, vram)) = adapter {
-        tracing::info!(
-            vendor_id = format_args!("{vendor:#06x}"),
-            vram_mb = vram >> 20,
-            experimental_rt = on,
-            "RT Ultra: native GPU adapter detection for LARP_RT_EXPERIMENTAL"
-        );
-    }
-    on
+    experimental_for(std::env::var("LARP_RT_EXPERIMENTAL").ok().as_deref(), None)
 }
 
 static EXPERIMENTAL: AtomicBool = AtomicBool::new(false);
@@ -265,7 +279,7 @@ pub fn q3_ready() -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct StockGlobals {
+struct DenoiserGlobals {
     denoise: u8,
     spatial: i32,
     cap1: i32,
@@ -282,13 +296,14 @@ struct StockGlobals {
     ls: [f32; 3],
 }
 
-static STOCK_GLOBALS: OnceLock<StockGlobals> = OnceLock::new();
-static STOCK_OK: AtomicBool = AtomicBool::new(false);
+static STOCK_GLOBALS: OnceLock<DenoiserGlobals> = OnceLock::new();
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static TUNING: AtomicBool = AtomicBool::new(false);
 static WROTE: AtomicU32 = AtomicU32::new(0);
 static LIVE_FIXES: AtomicU32 = AtomicU32::new(0);
 static DOUBLE_FREES: AtomicU32 = AtomicU32::new(0);
+static SPACING_DRIFT: AtomicU32 = AtomicU32::new(0);
+static SPACING_SAID: AtomicBool = AtomicBool::new(false);
 
 fn at<T: Copy>(base: usize, rva: usize) -> *mut T {
     (base + rva) as *mut T
@@ -320,7 +335,7 @@ unsafe fn stock_mismatches(base: usize) -> Vec<&'static str> {
     let i = |rva| unsafe { read::<i32>(base, rva) };
     let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
     if i(Q2 + 0x40) != 24 { bad.push("Q2 SSR steps") }
-    if i(Q2 + 0xF0) != 16 { bad.push("Q2 probe atlas") }
+    if i(Q2 + PROBE_ATLAS) != 16 { bad.push("Q2 probe atlas") }
     if !near(f(Q2 + 0x70), 0.5) || !near(f(Q2 + 0x74), 0.75) { bad.push("Q2 roughness") }
     if !near(f(SR_RAMP), 8.0) { bad.push("SR ramp") }
     if !near(f(SR_MIN_BLEND), 0.05) { bad.push("SR min blend") }
@@ -344,6 +359,9 @@ unsafe fn q3_mismatches(base: usize) -> Vec<&'static str> {
     }
     if Q3_CAPS.iter().any(|&c| i(c) != 16) {
         bad.push("Q3 reflection passes");
+    }
+    if i(Q3 + PROBE_ATLAS) != 32 {
+        bad.push("Q3 probe atlas");
     }
     if i(PROBE_CLAMP) != 32 {
         bad.push("probe spacing clamp");
@@ -371,12 +389,44 @@ unsafe fn guard_q3(base: usize) -> u32 {
     n
 }
 
+/// Whether the live Screen Probes spacing differs from the running GI tier's row.
+/// With the latch patched the reset copies the row unconditionally, so a lasting
+/// difference means probe state the tier did not allocate (the moving-light symptom).
+fn spacing_drifted(row: i32, live: i32) -> bool {
+    row > 0 && live > 0 && live != row
+}
+
+/// The running tier, its row spacing and the live spacing, where they differ.
+unsafe fn probe_spacing_drift(base: usize) -> Option<(i32, i32, i32)> {
+    unsafe {
+        let tier: i32 = read(base, GI_TIER);
+        let index = usize::try_from(tier).ok().filter(|&t| t <= 3)?;
+        let row: i32 = read(base, GI_ROWS + index * GI_ROW);
+        let live: i32 = read(base, PROBE_CLAMP);
+        spacing_drifted(row, live).then_some((tier, row, live))
+    }
+}
+
+/// Counts consecutive drifting ticks; true once, when the drift has lasted
+/// [`SPACING_STRIKES`] ticks. A matching tick clears the count.
+fn spacing_strike(drifting: bool, strikes: &AtomicU32, said: &AtomicBool) -> bool {
+    if !drifting {
+        strikes.store(0, Relaxed);
+        return false;
+    }
+    strikes.fetch_add(1, Relaxed) + 1 >= SPACING_STRIKES && !said.swap(true, Relaxed)
+}
+
 unsafe fn sync_upscale(base: usize) {
+    // Beer RR: the title's upscale store is patched off; its reflections stay full resolution.
+    if crate::rrtitle::armed() {
+        larp_gpu::set_full_res_reflections(true);
+        return;
+    }
     if UPSCALE_OK.load(Relaxed) {
         unsafe {
             let tier: i32 = read(base, GI_TIER);
             write(base, SR_UPSCALE, u8::from(tier != 3));
-            larp_gpu::rrhit::set_full_res_reflections(tier == 3);
         }
     }
 }
@@ -394,54 +444,49 @@ fn probe_atlas_32_enabled() -> bool {
     *ON.get_or_init(|| parse_probe_atlas_32(std::env::var("LARP_RT_PROBE_ATLAS_32").ok().as_deref()))
 }
 
-unsafe fn write_q3_row(base: usize, reset_clamp: bool) {
-    let (spacing, mult, scale) = q3_probes();
+unsafe fn write_q2_row(base: usize, atlas_32: bool) {
+    unsafe {
+        write(base, Q2 + 0x40, 32i32);
+        if atlas_32 {
+            write(base, Q2 + PROBE_ATLAS, 32i32);
+        }
+    }
+}
+
+// The fallback thread can change reflection passes as RR comes and goes.
+// Only the title's Screen Probes reset should commit live probe spacing.
+unsafe fn write_q3_caps(base: usize) {
     let (cap, passes) = if denoise_active_now() { (2, 2) } else { (1, 0) };
     unsafe {
-        write(base, Q3_PROBE_SPACING, spacing);
-        write(base, Q3_PROBE_MULT, mult);
-        write(base, Q3_PROBE_SCALE, scale);
         write(base, Q3_CAPS[0], cap);
         write(base, Q3_CAPS[1], cap);
         write(base, Q3_CAPS[2], passes);
-        // Clamp Q3 probe atlas (Q3 + 0xF0, natively 32) to stock 16 unless
-        // explicitly opted in so LARP_RT_GI_ULTRA=1 does not break mirrors.
-        if !probe_atlas_32_enabled() {
-            write(base, Q3 + 0xF0, 16i32);
-        }
-        if reset_clamp {
-            write(base, PROBE_CLAMP, spacing.max(8));
-        }
     }
 }
 
-/// Whether another hook of ours stands at the reset's entry and calls [`before_reset`].
-static RESET_CALLED: AtomicBool = AtomicBool::new(false);
-
-/// Leaves the reset's entry to a hook of ours that calls [`before_reset`] each time: an entry takes
-/// one hook. Call before [`install`].
-pub fn leave_reset_hook() {
-    RESET_CALLED.store(true, Relaxed);
-}
-
-/// What the title's reflection setup (`SR_RESET`) needs done before it runs.
-pub fn before_reset() {
-    let base = BASE.load(Relaxed);
-    if base == 0 {
-        return;
-    }
-    // SAFETY: the title's globals in its mapped image, as [`install`] was given it.
+unsafe fn write_q3_row(base: usize) {
+    let (spacing, mult, scale) = q3_probes();
     unsafe {
-        guard_q3(base);
-        if Q3_READY.load(Relaxed) {
-            write_q3_row(base, true);
+        write_q3_caps(base);
+        write(base, Q3_PROBE_SPACING, spacing);
+        write(base, Q3_PROBE_MULT, mult);
+        write(base, Q3_PROBE_SCALE, scale);
+        // Retail Q3 starts at 32. Restore the mirror-safe width on every SR reset.
+        if !probe_atlas_32_enabled() {
+            write(base, Q3 + PROBE_ATLAS, 16i32);
         }
-        sync_upscale(base);
     }
 }
 
 unsafe extern "C" fn on_sr_reset(_regs: *mut larp_loader::callhook::Regs) {
-    before_reset();
+    let base = BASE.load(Relaxed);
+    unsafe {
+        guard_q3(base);
+        if Q3_READY.load(Relaxed) {
+            write_q3_row(base);
+        }
+        sync_upscale(base);
+    }
 }
 
 unsafe extern "C" fn on_sr_destroy(_regs: *mut larp_loader::callhook::Regs) {
@@ -466,6 +511,14 @@ unsafe extern "C" fn on_sr_destroy(_regs: *mut larp_loader::callhook::Regs) {
     }
 }
 
+// SAFETY: site is mapped code, seven bytes long, with no title threads running.
+unsafe fn patch_probe_latch(site: usize) {
+    // patch_bytes verifies both instructions and restores page protection.
+    if let Err(e) = unsafe { larp_loader::callhook::patch_bytes(site, &PROBE_LATCH_OLD, &PROBE_LATCH_NEW) } {
+        tracing::warn!("RT Ultra: Screen Probes spacing patch skipped ({e})");
+    }
+}
+
 /// Installs always-on Q3 guards, SR_RESET/SR_DESTROY hooks, and optional Experimental RT / live preset.
 pub fn install(base: usize) {
     BASE.store(base, Relaxed);
@@ -475,11 +528,9 @@ pub fn install(base: usize) {
     if upscale != 1 {
         tracing::warn!(upscale, "RT Ultra: SR_UPSCALE is not retail 1; leaving upscale switch alone");
     }
-    let reset = if RESET_CALLED.load(Relaxed) {
-        Ok(())
-    } else {
-        unsafe { larp_loader::callhook::hook_entry(base + SR_RESET, &SR_RESET_ENTRY, on_sr_reset) }
-    };
+    // SAFETY: run.rs selects the retail image before starting any title thread.
+    unsafe { patch_probe_latch(base + PROBE_LATCH) };
+    let reset = unsafe { larp_loader::callhook::hook_entry(base + SR_RESET, &SR_RESET_ENTRY, on_sr_reset) };
     let destroy = unsafe { larp_loader::callhook::hook_entry(base + SR_DESTROY, &SR_DESTROY_ENTRY, on_sr_destroy) };
     if let Err(e) = &reset {
         tracing::warn!("RT Ultra: SR_RESET hook not placed ({e}); guards apply per-frame only");
@@ -488,9 +539,9 @@ pub fn install(base: usize) {
         tracing::warn!("RT Ultra: SR_DESTROY hook not placed ({e}); GI Ultra stays held at High");
     }
     let m = mode();
-    let explicit_set = explicit_mode_configured();
+    let rr_override = m == 0 && !explicit_mode_configured() && rr_denoiser() != RrDenoiser::Stock;
     let q2plus = experimental_asked();
-    if m == 0 && (explicit_set || rr_denoiser() == RrDenoiser::Stock) && !q2plus {
+    if m == 0 && !rr_override && !q2plus {
         tracing::info!(guarded, "RT Ultra: always-on Q3 guards active; experimental RT and live denoiser preset off");
         return;
     }
@@ -499,8 +550,10 @@ pub fn install(base: usize) {
         tracing::warn!("RT Ultra: stock globals mismatch ({}); leaving tuning off", bad.join(", "));
         return;
     }
-    let _ = STOCK_GLOBALS.set(unsafe { read_stock_globals(base) });
-    STOCK_OK.store(true, Relaxed);
+    if rr_override {
+        // An RR override can hand back to the title mid-session.
+        let _ = STOCK_GLOBALS.set(unsafe { read_stock_globals(base) });
+    }
     if m == 0 && !q2plus {
         tracing::info!(
             guarded,
@@ -511,18 +564,18 @@ pub fn install(base: usize) {
     }
     if q2plus {
         let atlas_32 = probe_atlas_32_enabled();
-        unsafe {
-            write(base, Q2 + 0x40, 32i32);
-            if atlas_32 {
-                write(base, Q2 + 0xF0, 32i32);
-            }
+        if atlas_32 {
+            tracing::warn!(
+                "RT Ultra: 32-wide probe atlas can blow out interior mirrors pink or blue. Set LARP_RT_PROBE_ATLAS_32=0 to keep the stock 16."
+            );
         }
+        unsafe { write_q2_row(base, atlas_32) };
         EXPERIMENTAL.store(true, Relaxed);
         let q3_bad = unsafe { q3_mismatches(base) };
         if !q3_bad.is_empty() {
             tracing::warn!("RT Ultra: full-res Q3 mismatch ({}); Q2+ active only", q3_bad.join(", "));
         } else if reset.is_ok() && destroy.is_ok() && UPSCALE_OK.load(Relaxed) {
-            unsafe { write_q3_row(base, true) };
+            unsafe { write_q3_row(base) };
             Q3_READY.store(true, Relaxed);
         }
         let (spacing, ..) = q3_probes();
@@ -531,8 +584,7 @@ pub fn install(base: usize) {
             full_res_q3 = q3_ready(),
             q3_probes = spacing,
             probe_atlas = if atlas_32 { 32 } else { 16 },
-            "RT Ultra: experimental RT enabled (Q2+ 32 SSR steps, probe atlas at {} + full-res Q3)",
-            if atlas_32 { "32 (opt-in)" } else { "stock 16" }
+            "RT Ultra: experimental RT enabled (Q2+ 32 SSR steps)"
         );
     }
     if m != 0 {
@@ -549,8 +601,7 @@ fn tune_for_mode(m: u32) -> (u32, Tune) {
     }
 }
 
-/// Resolves the active per-frame denoiser preset:
-/// - Explicit `LARP_RT_ULTRA` (`crisp`/`max`/`raw`/`rr`/`auto`, or explicit `stock`/`keep`) always wins.
+/// A fixed preset or explicit stock/keep always takes precedence over the RR override.
 fn effective_tune(
     explicit_mode: u32,
     explicit_set: bool,
@@ -565,19 +616,71 @@ fn effective_tune(
     }
     match rr {
         RrDenoiser::Stock => None,
-        RrDenoiser::Light => Some((4, RR_LIGHT)),
+        RrDenoiser::Light => Some((5, RR_LIGHT)),
         RrDenoiser::Raw => Some((3, RAW)),
     }
 }
 
 fn denoise_active_now() -> bool {
-    effective_tune(mode(), explicit_mode_configured(), rr_denoiser(), larp_gpu::dlss::rr_denoising())
-        .is_none_or(|(_, t)| t.denoise)
+    if crate::rrtitle::armed() {
+        return true;
+    }
+    // A reset must use the preset applied to the globals, even during SR fallback.
+    mode() != 3 && WROTE.load(Relaxed) != 3
 }
 
-unsafe fn read_stock_globals(base: usize) -> StockGlobals {
+// Tequila exposes the two cumulative evaluation counters through rr::status().
+// Treat an unavailable runtime, a refusal, or an unrecognized status as stock.
+// Read this only for the explicitly requested RR override.
+fn rr_counts(status: &str) -> Option<(u64, u64)> {
+    let counts = status.strip_prefix("Active (")?.strip_suffix(" SR fallbacks).")?;
+    let (used, fell) = counts.split_once(" upscalings, ")?;
+    Some((used.parse().ok()?, fell.parse().ok()?))
+}
+
+/// Ignore repeated polls. After four tolerated SR fallbacks, restore stock on
+/// the fifth. Rearm after observing sixteen new upscalings without a fallback.
+#[derive(Default)]
+struct RrRuns {
+    last: Option<(u64, u64)>,
+    streak: u64,
+    denoising: bool,
+}
+
+impl RrRuns {
+    fn update(&mut self, counts: Option<(u64, u64)>) -> bool {
+        let Some((used, fell)) = counts else {
+            *self = Self::default();
+            return false;
+        };
+        let Some((prev_used, prev_fell)) = self.last.replace((used, fell)) else {
+            return false;
+        };
+        if self.denoising {
+            if used != prev_used {
+                self.streak = 0;
+            }
+            self.streak = self.streak.saturating_add(fell.saturating_sub(prev_fell));
+            if self.streak > 4 {
+                self.denoising = false;
+                self.streak = 0;
+            }
+        } else if fell != prev_fell {
+            self.streak = 0;
+        } else {
+            self.streak = self.streak.saturating_add(used.saturating_sub(prev_used));
+            if self.streak >= 16 {
+                self.denoising = true;
+                self.streak = 0;
+            }
+        }
+        self.denoising
+    }
+}
+
+unsafe fn read_stock_globals(base: usize) -> DenoiserGlobals {
     unsafe {
-        StockGlobals {
+        DenoiserGlobals {
             denoise: read(base, SR_DENOISE),
             spatial: read(base, SR_SPATIAL),
             cap1: read(base, SR_CAP1),
@@ -597,33 +700,33 @@ unsafe fn read_stock_globals(base: usize) -> StockGlobals {
 }
 
 unsafe fn apply_tune(base: usize, t: Tune) {
-    unsafe {
-        write(base, SR_DENOISE, u8::from(t.denoise));
-        write(base, SR_SPATIAL, if t.denoise { t.spatial } else { 0 });
-        write(base, SR_CAP1, t.cap);
-        write(base, SR_CAP2, t.cap);
-        write(base, SR_RAMP, t.ramp);
-        write(base, SR_MIN_BLEND, t.min_blend);
-        let alpha = STOCK_MIN_ALPHA2.map(|a| (a * t.min_alpha_scale).clamp(0.005, 0.5));
-        write(base, SR_MIN_ALPHA2, alpha);
-        write(base, SR_TRACE4, STOCK_TRACE4.map(|d| (d * t.trace_scale).clamp(50.0, 600.0)));
-        write(base, GI_SCREEN_HYST, t.screen_hyst);
-        write(base, GI_SCREEN_WEIGHT, t.screen_weight);
-        write(base, GI_HYST1, t.hyst[0]);
-        write(base, GI_HYST2, t.hyst[1]);
-        write(base, GI_HYST3, t.hyst[2]);
-        write(base, GI_ITERS, t.iters);
-        write(base, GI_BATCH, t.batch);
-        write(base, LS_BLEND, t.ls[0]);
-        write(base, LS_BASE1, t.ls[1]);
-        write(base, LS_BASE2, t.ls[2]);
-    }
+    let globals = DenoiserGlobals {
+        denoise: u8::from(t.denoise),
+        spatial: if t.denoise { t.spatial } else { 0 },
+        cap1: t.cap,
+        cap2: t.cap,
+        ramp: t.ramp,
+        min_blend: t.min_blend,
+        min_alpha2: STOCK_MIN_ALPHA2.map(|a| (a * t.min_alpha_scale).clamp(0.005, 0.5)),
+        trace4: STOCK_TRACE4.map(|d| (d * t.trace_scale).clamp(50.0, 600.0)),
+        screen_hyst: t.screen_hyst,
+        screen_weight: t.screen_weight,
+        hyst: t.hyst,
+        iters: t.iters,
+        batch: t.batch,
+        ls: t.ls,
+    };
+    unsafe { write_globals(base, &globals) };
 }
 
-unsafe fn restore_stock_globals(base: usize, s: &StockGlobals) {
+// Applying a preset and restoring the snapshot must cover exactly the same addresses.
+unsafe fn write_globals(base: usize, s: &DenoiserGlobals) {
     unsafe {
         write(base, SR_DENOISE, s.denoise);
-        write(base, SR_SPATIAL, s.spatial);
+        // Beer RR holds the spatial filter off (its store is patched out at boot).
+        if !crate::rrtitle::armed() {
+            write(base, SR_SPATIAL, s.spatial);
+        }
         write(base, SR_CAP1, s.cap1);
         write(base, SR_CAP2, s.cap2);
         write(base, SR_RAMP, s.ramp);
@@ -643,7 +746,7 @@ unsafe fn restore_stock_globals(base: usize, s: &StockGlobals) {
     }
 }
 
-/// Per-frame RT guard and live denoiser update (invoked from `settings::asking` or fallback thread).
+/// RT guard and live denoiser update, run every 250 ms by the RT Ultra thread.
 pub fn frame() {
     let base = BASE.load(Relaxed);
     if base == 0 {
@@ -655,25 +758,44 @@ pub fn frame() {
             tracing::info!(n, "RT Ultra: patched degenerate ultra reflection vector to finite range");
         }
         sync_upscale(base);
+        let drift = probe_spacing_drift(base);
+        if spacing_strike(drift.is_some(), &SPACING_DRIFT, &SPACING_SAID)
+            && let Some((tier, row, live)) = drift
+        {
+            tracing::warn!(
+                tier,
+                row,
+                live,
+                "RT Ultra: Screen Probes spacing differs from the GI tier's row; GI probes can crawl as moving light on foliage at night until the next start"
+            );
+        }
     }
-    if !TUNING.load(Relaxed) && !STOCK_OK.load(Relaxed) {
+    // Only an opt-in RR override needs to poll the counters and serialize transitions.
+    static RUNS: Mutex<RrRuns> = Mutex::new(RrRuns { last: None, streak: 0, denoising: false });
+    let mut runs;
+    let rr_active = if STOCK_GLOBALS.get().is_some() {
+        let Ok(guard) = RUNS.try_lock() else { return };
+        runs = guard;
+        let counts = if larp_gpu::dlss::rr_at_start() && larp_gpu::rr::asked() {
+            rr_counts(&larp_gpu::rr::status())
+        } else {
+            None
+        };
+        runs.update(counts)
+    } else if TUNING.load(Relaxed) {
+        false
+    } else {
         return;
-    }
-    match effective_tune(mode(), explicit_mode_configured(), rr_denoiser(), larp_gpu::dlss::rr_denoising()) {
+    };
+    match effective_tune(mode(), explicit_mode_configured(), rr_denoiser(), rr_active) {
         Some((which, t)) => {
             unsafe { apply_tune(base, t) };
             if WROTE.swap(which, Relaxed) != which {
                 if Q3_READY.load(Relaxed) {
-                    unsafe { write_q3_row(base, false) };
+                    unsafe { write_q3_caps(base) };
                 }
                 tracing::info!(
-                    preset = [
-                        "",
-                        "crisp",
-                        "max",
-                        "raw (reflection denoisers off)",
-                        "rr light (stock GI, short reflection history)",
-                    ][which as usize],
+                    preset = preset_log_name(which),
                     auto_rr = (mode() == 0),
                     "RT Ultra: live denoiser preset applied"
                 );
@@ -682,10 +804,10 @@ pub fn frame() {
         None => {
             if WROTE.swap(0, Relaxed) != 0 {
                 if let Some(stock) = STOCK_GLOBALS.get() {
-                    unsafe { restore_stock_globals(base, stock) };
+                    unsafe { write_globals(base, stock) };
                 }
                 if Q3_READY.load(Relaxed) {
-                    unsafe { write_q3_row(base, false) };
+                    unsafe { write_q3_caps(base) };
                 }
                 tracing::info!("RT Ultra: restored stock reflection denoiser while DLSS Ray Reconstruction is not denoising");
             }
@@ -693,13 +815,31 @@ pub fn frame() {
     }
 }
 
+fn preset_log_name(which: u32) -> &'static str {
+    ["off", "crisp", "max", "raw (reflection denoisers off)", "auto (crisp)", "rr light"]
+        .get(which as usize)
+        .copied()
+        .unwrap_or("unknown")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn preset_log_name_covers_all_parsed_modes() {
+        for raw in ["off", "crisp", "max", "raw", "rr", "auto"] {
+            let mode = parse_mode(Some(raw));
+            assert_ne!(preset_log_name(mode), "unknown", "mode {mode} for {raw} missing name");
+        }
+        assert_eq!(preset_log_name(parse_mode(Some("auto"))), "auto (crisp)");
+        let (light, _) = effective_tune(0, false, RrDenoiser::Light, true).unwrap();
+        assert_eq!(preset_log_name(light), "rr light");
+    }
+
+    #[test]
     fn the_presets_keep_the_values_in_range() {
-        for t in [CRISP, MAX, RAW] {
+        for t in [CRISP, MAX, RAW, RR_LIGHT] {
             assert!(t.ramp >= 1.0 && t.min_blend <= 0.5 && t.trace_scale <= 3.0);
             assert!(t.hyst.iter().all(|h| (0.5..1.0).contains(h)));
         }
@@ -716,6 +856,35 @@ mod tests {
             assert!(!degenerate(v));
             assert!((1.0 / (v[1] - v[0])).is_finite());
         }
+    }
+
+    #[test]
+    fn gi_ultra_repaired_ranges_are_left_alone() {
+        // `apps/larp/src/gi_ultra.rs` copies Medium's finite ranges over the Q3 remap rows
+        // in the prepared image; the always-on guard must not rewrite them a second time.
+        let medium = [0.75f32, 1.0, 0.75, 0.75];
+        assert!(!degenerate(medium));
+        assert_eq!((medium[1] - medium[0]).recip(), 4.0);
+        // Shipped rows 0 and 2 are finite too.
+        for row in [[0.5f32, 1.0, 0.5, 0.5], [0.0, 0.25, 0.0, 0.0]] {
+            assert!(!degenerate(row));
+        }
+    }
+
+    #[test]
+    fn the_guard_rewrites_only_degenerate_vectors() {
+        // Layout: one degenerate and one finite vector; the guard's rule on each.
+        let mut mem = [[1.0f32; 4], [0.75, 1.0, 0.75, 0.75]];
+        let base = mem.as_mut_ptr() as usize;
+        unsafe {
+            for (rva, safe) in [(0usize, SAFE_ROUGH), (16, SAFE_ROUGH)] {
+                if degenerate(read(base, rva)) {
+                    write(base, rva, safe);
+                }
+            }
+        }
+        assert_eq!(mem[0], SAFE_ROUGH);
+        assert_eq!(mem[1], [0.75, 1.0, 0.75, 0.75]);
     }
 
     #[test]
@@ -776,6 +945,113 @@ mod tests {
     }
 
     #[test]
+    fn gi_rows_are_the_gi_ultra_table() {
+        assert_eq!(GI_ROWS, 0x06B4_D760);
+        assert_eq!(GI_ROWS + 2 * GI_ROW, Q2);
+        assert_eq!(GI_ROWS + 3 * GI_ROW, Q3_PROBE_SPACING);
+    }
+
+    #[test]
+    fn spacing_drift_needs_a_lasting_mismatch_and_reports_once() {
+        // NEAT's case: High asks for 32 while the latch kept Ultra's 8.
+        assert!(spacing_drifted(32, 8));
+        assert!(!spacing_drifted(32, 32));
+        assert!(!spacing_drifted(0, 8));
+        assert!(!spacing_drifted(32, 0));
+        assert!(!spacing_drifted(-1, 8));
+
+        let strikes = AtomicU32::new(0);
+        let said = AtomicBool::new(false);
+        // A reset caught mid-way (shorter than the strike window) never reports.
+        for _ in 1..SPACING_STRIKES {
+            assert!(!spacing_strike(true, &strikes, &said));
+        }
+        assert!(!spacing_strike(false, &strikes, &said));
+        for _ in 1..SPACING_STRIKES {
+            assert!(!spacing_strike(true, &strikes, &said));
+        }
+        assert!(spacing_strike(true, &strikes, &said));
+        for _ in 0..3 * SPACING_STRIKES {
+            assert!(!spacing_strike(true, &strikes, &said));
+        }
+    }
+
+    #[test]
+    fn probe_latch_requires_the_exact_retail_instructions() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // SAFETY: isolated page, never executed. Exercise the same checked
+        // patch and page-protection path used at install.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!page.is_null());
+            let site = page.cast::<[u8; 7]>();
+            let mut wrong = PROBE_LATCH_OLD;
+            wrong[6] ^= 1;
+            site.write(wrong);
+            patch_probe_latch(site as usize);
+            assert_eq!(site.read(), wrong);
+            site.write(PROBE_LATCH_OLD);
+            patch_probe_latch(site as usize);
+            assert_eq!(site.read(), [0x41, 0x39, 0xF7, 0x41, 0x89, 0xF7, 0x90]);
+            patch_probe_latch(site as usize);
+            assert_eq!(site.read(), PROBE_LATCH_NEW);
+            VirtualFree(page, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn experimental_rows_keep_ssr_steps_independent_of_the_mirror_guard() {
+        // Aligned backing for both quality rows through the spacing clamp.
+        let mut rows = vec![0u32; (PROBE_CLAMP - Q2) / 4 + 1];
+        let base = rows.as_mut_ptr() as usize - Q2;
+        unsafe {
+            write(base, Q2 + PROBE_ATLAS, 16i32);
+            write_q2_row(base, false);
+            assert_eq!(read::<i32>(base, Q2 + 0x40), 32);
+            assert_eq!(read::<i32>(base, Q2 + PROBE_ATLAS), 16);
+            write_q2_row(base, true);
+            assert_eq!(read::<i32>(base, Q2 + PROBE_ATLAS), 32);
+            write(base, Q3 + PROBE_ATLAS, 32i32);
+            write(base, PROBE_CLAMP, 16i32);
+            write_q3_row(base);
+            let width = if probe_atlas_32_enabled() { 32 } else { 16 };
+            assert_eq!(read::<i32>(base, Q3 + PROBE_ATLAS), width);
+            assert_eq!(read::<i32>(base, Q3_PROBE_SPACING), q3_probes().0);
+            assert_eq!(read::<i32>(base, PROBE_CLAMP), 16);
+
+            // A denoiser transition must leave both the table layout and the
+            // live spacing alone, including when another tier is active.
+            write(base, Q3_PROBE_SPACING, 8i32);
+            write(base, Q3 + PROBE_ATLAS, 32i32);
+            write(base, Q3_CAPS[0], 16i32);
+            write_q3_caps(base);
+            assert_ne!(read::<i32>(base, Q3_CAPS[0]), 16);
+            assert_eq!(read::<i32>(base, Q3_PROBE_SPACING), 8);
+            assert_eq!(read::<i32>(base, Q3 + PROBE_ATLAS), 32);
+            assert_eq!(read::<i32>(base, PROBE_CLAMP), 16);
+        }
+    }
+
+    #[test]
+    fn returning_from_rr_restores_both_caps_and_all_stock_globals() {
+        let mut mem = vec![0u32; (LS_BASE2 - GI_SCREEN_WEIGHT) / 4 + 1];
+        let base = mem.as_mut_ptr() as usize - GI_SCREEN_WEIGHT;
+        unsafe {
+            apply_tune(base, CRISP);
+            write(base, SR_CAP2, 17i32);
+            let stock = read_stock_globals(base);
+            for preset in [RAW, RR_LIGHT] {
+                apply_tune(base, preset);
+                assert_ne!(read_stock_globals(base), stock);
+                write_globals(base, &stock);
+                assert_eq!(read_stock_globals(base), stock);
+            }
+        }
+    }
+
+    #[test]
     fn rr_keeps_the_stock_reflection_denoiser_unless_an_rr_denoiser_or_preset_is_asked() {
         for unset_or_off in [None, Some(""), Some("   "), Some("off"), Some("OFF"), Some("0"), Some("false")] {
             let (m, set) = (parse_mode(unset_or_off), explicit_env_set(unset_or_off));
@@ -783,7 +1059,7 @@ mod tests {
             assert_eq!(effective_tune(m, set, RrDenoiser::Stock, false), None);
             assert_eq!(effective_tune(m, set, RrDenoiser::Stock, true), None);
             assert_eq!(effective_tune(m, set, RrDenoiser::Light, false), None);
-            assert_eq!(effective_tune(m, set, RrDenoiser::Light, true), Some((4, RR_LIGHT)));
+            assert_eq!(effective_tune(m, set, RrDenoiser::Light, true), Some((5, RR_LIGHT)));
             assert_eq!(effective_tune(m, set, RrDenoiser::Raw, false), None);
             assert_eq!(effective_tune(m, set, RrDenoiser::Raw, true), Some((3, RAW)));
         }
@@ -804,6 +1080,30 @@ mod tests {
         assert_eq!(effective_tune(crisp, crisp_set, RrDenoiser::Raw, true), Some((1, CRISP)));
         assert_eq!(effective_tune(max, max_set, RrDenoiser::Stock, false), Some((2, MAX)));
         assert_eq!(effective_tune(raw, raw_set, RrDenoiser::Stock, false), Some((3, RAW)));
+    }
+
+    #[test]
+    fn sr_fallback_restores_stock_and_only_new_reconstructions_rearm_rr() {
+        let mut runs = RrRuns::default();
+        let active = rr_counts("Active (42 upscalings, 3 SR fallbacks).");
+        assert_eq!(active, Some((42, 3)));
+        assert!(!runs.update(active));
+        for _ in 0..20 {
+            assert!(!runs.update(active));
+        }
+        assert!(!runs.update(Some((57, 3))));
+        assert!(runs.update(Some((58, 3))));
+        assert!(runs.update(Some((58, 7))));
+        assert!(runs.update(Some((59, 7))));
+        assert!(runs.update(Some((59, 11))));
+        assert!(!runs.update(Some((59, 12))));
+        assert!(!runs.update(Some((74, 12))));
+        assert!(runs.update(Some((75, 12))));
+        assert!(!runs.update(rr_counts("Deferred: VRAM budget under 9.5 GiB.")));
+        assert!(!runs.update(Some((100, 12))));
+        assert!(runs.update(Some((116, 12))));
+        assert!(!runs.update(rr_counts("Fell back to DLSS SR after driver refusals.")));
+        assert_eq!(rr_counts("Active (bad upscalings, 1 SR fallbacks)."), None);
     }
 
     #[test]

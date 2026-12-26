@@ -1,3 +1,7 @@
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
+// Ported to Tequila in Wave 13B: `configure` runs from `patch_clzero_loops`
+// (image load, before title code) rather than from crash.rs.
+//
 //! `insertq` done natively: where it first faults, the instruction becomes a
 //! call to a thunk of SSE2 code that does its work, so it no longer raises
 //! an exception at every execution.
@@ -254,11 +258,15 @@ mod host {
                     slot.bytes.len(),
                 );
                 std::ptr::copy_nonoverlapping(table.as_ptr(), functions, 2);
-                if VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut was) == 0 && fresh_page {
-                    VirtualFree(page as _, 0, MEM_RELEASE);
-                    return Err("its thunk page cannot be made executable");
+                if VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut was) == 0
+                    || FlushInstructionCache(GetCurrentProcess(), thunk as _, SLOT) == 0
+                {
+                    // Older slots on a reused page may already be running.
+                    if fresh_page {
+                        VirtualFree(page as _, 0, MEM_RELEASE);
+                    }
+                    return Err("its thunk cannot be published");
                 }
-                FlushInstructionCache(GetCurrentProcess(), thunk as _, SLOT);
             }
             if fresh_page {
                 self.page.store(page, Relaxed);
@@ -288,8 +296,11 @@ mod host {
 
     /// Reads [`SWITCH`] once: on unless it says off.
     pub(in super::super) fn configure() {
-        let on = std::env::var_os(SWITCH).is_none() || larp_core::switch::on(SWITCH);
-        ON.store(on, Relaxed);
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            let on = std::env::var_os(SWITCH).is_none() || larp_core::switch::on(SWITCH);
+            ON.store(on, Relaxed);
+        });
     }
 
     pub(super) fn tried_in(table: &[AtomicU64], at: u64) -> Option<bool> {
@@ -417,14 +428,22 @@ mod host {
         if !has_free_slot_in(state.tried) {
             return Err("no slot left to remember it");
         }
+        // Recheck the instruction under the writer lock. A modified site
+        // must not be overwritten using a stale exception's operands.
+        let mut old = [0u8; 8];
+        // SAFETY: the whole aligned span lies on the executable image page.
+        unsafe { std::ptr::copy_nonoverlapping(at as *const u8, old.as_mut_ptr(), n) };
+        let decoded = super::super::classify(&old[..n], at);
+        let field = super::super::Field::Immediate { len, index };
+        if decoded.next != next || decoded.op != Some(super::super::Op::Insertq { dst, src, field })
+        {
+            return Err("the instruction changed");
+        }
         // SAFETY: this thread holds `REPLACING`.
         let thunk = unsafe { state.pool.place(at, &slot) }?;
         let rel =
             i32::try_from(thunk as i64 - (at as i64 + 5)).map_err(|_| "its thunk out of reach")?;
         let new = site_bytes(rel, n).ok_or("not 6 or 7 bytes")?;
-        let mut old = [0u8; 8];
-        // SAFETY: the instruction's bytes, which the processor fetched.
-        unsafe { std::ptr::copy_nonoverlapping(at as *const u8, old.as_mut_ptr(), n) };
         // Remembered before the bytes change, so that a thread reading them
         // after resumes ([`resumes`]).
         if !remember_in(state.tried, at, true) {
@@ -745,6 +764,13 @@ mod tests {
         assert_eq!(pool.page.load(Relaxed), 0);
         assert_eq!(pool.used.load(Relaxed), 0);
 
+        // The original instruction must still match the faulting operands.
+        // SAFETY: the aligned anchor is readable image code, not an INSERTQ.
+        let err = unsafe { replace_with(&state, at, at + 6, 1, 2, 8, 0) }.unwrap_err();
+        assert_eq!(err, "the instruction changed");
+        assert_eq!(pool.page.load(Relaxed), 0);
+        assert_eq!(pool.used.load(Relaxed), 0);
+
         // A full `tried` table must also bail BEFORE calling `place`, preventing
         // unbounded page and `RtlAddFunctionTable` leaks on sites past `SITES`.
         let full = [const { AtomicU64::new(0) }; 2];
@@ -792,8 +818,8 @@ mod tests {
             info.Protect
         };
 
-        let anchor = placing_more_thunks_keeps_existing_thunks_executable_concurrently
-            as *const () as usize as u64;
+        let anchor = placing_more_thunks_keeps_existing_thunks_executable_concurrently as *const ()
+            as usize as u64;
         let pool = Pool::new();
         let slot0 = layout(1, 2, 8, 0x18).expect("slot0");
         // SAFETY: serialized access to `pool`.
@@ -802,7 +828,8 @@ mod tests {
         assert_eq!(thunk0, page0);
         assert_eq!(protect_of(page0), PAGE_EXECUTE_READ);
 
-        let mut registered = vec![(thunk0 + slot0.functions as u64) as *mut IMAGE_RUNTIME_FUNCTION_ENTRY];
+        let mut registered =
+            vec![(thunk0 + slot0.functions as u64) as *mut IMAGE_RUNTIME_FUNCTION_ENTRY];
 
         let stop = Arc::new(AtomicBool::new(false));
         let calls = Arc::new(AtomicU64::new(0));
@@ -863,7 +890,8 @@ mod tests {
         assert_eq!(thunk_next, page1);
         assert_eq!(pool.used.load(Ordering::Relaxed), SLOT as u64);
         assert_eq!(protect_of(page1), PAGE_EXECUTE_READ);
-        registered.push((thunk_next + slot_next.functions as u64) as *mut IMAGE_RUNTIME_FUNCTION_ENTRY);
+        registered
+            .push((thunk_next + slot_next.functions as u64) as *mut IMAGE_RUNTIME_FUNCTION_ENTRY);
 
         stop.store(true, Ordering::Release);
         worker.join().expect("worker executed thunk0 without fault");
@@ -876,6 +904,86 @@ mod tests {
             }
             VirtualFree(page0 as _, 0, MEM_RELEASE);
             VirtualFree(page1 as _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// Feed simultaneous stale faults through the real exception path, even
+    /// on an SSE4a host. Rerun with LARP_PATCH_INSERTQ=0 to check the opt-out.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn concurrent_faults_honor_the_switch_and_resume_at_registered_calls() {
+        use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, RtlLookupFunctionEntry};
+
+        // Private image code for an 8-byte and a 16-byte patch span. Never
+        // call the fixture: each thread supplies its own synthetic context.
+        #[unsafe(naked)]
+        extern "system" fn fixture() {
+            core::arch::naked_asm!(
+                "int3",
+                ".p2align 4",
+                ".byte 0xf2,0x0f,0x78,0xca,8,24",
+                "ret",
+                ".p2align 4",
+                "nop",
+                "nop",
+                "nop",
+                ".byte 0xf2,0x0f,0x78,0xca,8,24",
+                "ret",
+            )
+        }
+
+        super::configure();
+        let enabled =
+            std::env::var_os(super::SWITCH).is_none() || larp_core::switch::on(super::SWITCH);
+        let first = (fixture as *const () as u64 + 1).next_multiple_of(16);
+        for at in [first, first + 19] {
+            let expected_patch =
+                enabled && (at == first || std::arch::is_x86_feature_detected!("cmpxchg16b"));
+            let fault = || {
+                let mut ctx = CONTEXT {
+                    Rip: at,
+                    ..Default::default()
+                };
+                // SAFETY: initialized synthetic context with a readable image site.
+                unsafe {
+                    ctx.Anonymous.FltSave.XmmRegisters[2].Low = 0xAB;
+                    assert_eq!(super::super::emulate(&mut ctx), -1);
+                    let low = ctx.Anonymous.FltSave.XmmRegisters[1].Low;
+                    if ctx.Rip == at {
+                        assert!(expected_patch);
+                        assert_eq!(low, 0);
+                    } else {
+                        assert_eq!((ctx.Rip, low), (at + 6, 0xAB00_0000));
+                    }
+                }
+                ctx.Rip
+            };
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        start.wait();
+                        fault();
+                    });
+                }
+            });
+            // A late fault must resume at the call, or keep emulating when off.
+            assert_eq!(fault(), if expected_patch { at } else { at + 6 });
+            assert_eq!(super::resumes(at), expected_patch);
+            // SAFETY: all writers have finished. Both sites end with ret.
+            let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, 7) };
+            if expected_patch {
+                assert_eq!((bytes[0], bytes[5], bytes[6]), (0xE8, 0x90, 0xC3));
+                let rel = i32::from_le_bytes(bytes[1..5].try_into().unwrap());
+                let target = (at + 5).wrapping_add_signed(i64::from(rel));
+                let mut image = 0;
+                // SAFETY: query the live thunk's registered unwind entry.
+                let entry =
+                    unsafe { RtlLookupFunctionEntry(target, &mut image, std::ptr::null_mut()) };
+                assert!(!entry.is_null());
+            } else {
+                assert_eq!(bytes, [0xF2, 0x0F, 0x78, 0xCA, 8, 24, 0xC3]);
+            }
         }
     }
 
@@ -910,8 +1018,14 @@ mod tests {
             return;
         }
         // SAFETY: one RWX test page.
-        let page = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) }
-            as *mut u8;
+        let page = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            )
+        } as *mut u8;
         assert!(!page.is_null());
         // The title's `insertq xmm1, xmm2, 8, 0x18` (as at +0x55B1811, there xmm1, xmm1), then `ret`.
         let site: [u8; 7] = [0xF2, 0x0F, 0x78, 0xCA, 0x08, 0x18, 0xC3];
@@ -940,7 +1054,10 @@ mod tests {
         for round in 1..=5 {
             let e = run(emulated, 20_000);
             let t = run(thunk, 2_000_000);
-            eprintln!("insertq cost round {round}: emulated {e:.0} ns, thunk {t:.2} ns, {:.0}x", e / t);
+            eprintln!(
+                "insertq cost round {round}: emulated {e:.0} ns, thunk {t:.2} ns, {:.0}x",
+                e / t
+            );
         }
         // SAFETY: the handler added above; the test page.
         unsafe {

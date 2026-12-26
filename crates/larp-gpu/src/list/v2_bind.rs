@@ -1,107 +1,36 @@
+//! Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later).
 #![deny(unsafe_code)]
 
-use std::sync::{
-    OnceLock,
-    atomic::{AtomicU8, Ordering::Relaxed},
-};
+use std::sync::OnceLock;
 
-static ENV_STATE: AtomicU8 = AtomicU8::new(0);
-
-#[inline(always)]
 pub(crate) fn enabled() -> bool {
-    #[cfg(test)]
-    match TEST_BIND_DEDUP_OVERRIDE.load(Relaxed) {
-        1 => return false,
-        2 => return true,
-        _ => {}
-    }
-    env_enabled()
-}
-
-#[inline(always)]
-pub(crate) fn env_enabled() -> bool {
-    match ENV_STATE.load(Relaxed) {
-        1 => false,
-        2 => true,
-        _ => init_env_enabled(),
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn init_env_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    let enabled = *ENABLED.get_or_init(|| {
+    *ENABLED.get_or_init(|| {
         let enabled = !std::env::var("LARP_V2_BIND_DEDUP").is_ok_and(|value| {
             let value = value.trim();
-            ["0", "false", "off", "no"].iter().any(|off| value.eq_ignore_ascii_case(off))
+            ["0", "false", "off", "no"]
+                .iter()
+                .any(|off| value.eq_ignore_ascii_case(off))
         });
-        tracing::info!(enabled, "command lists: v2 redundant bind dedup (LARP_V2_BIND_DEDUP)");
+        tracing::info!(
+            enabled,
+            "command lists: v2 redundant bind dedup (LARP_V2_BIND_DEDUP)"
+        );
         enabled
-    });
-    ENV_STATE.store(if enabled { 2 } else { 1 }, Relaxed);
-    enabled
-}
-
-#[cfg(test)]
-pub(crate) static TEST_BIND_DEDUP_OVERRIDE: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(0);
-
-#[cfg(test)]
-pub(crate) struct BindDedupOverride {
-    previous: u8,
-    _guard: std::sync::MutexGuard<'static, ()>,
-}
-
-#[cfg(test)]
-impl BindDedupOverride {
-    pub(crate) fn new(enabled: bool) -> Self {
-        Self::set(if enabled { 2 } else { 1 })
-    }
-
-    pub(crate) fn use_env() -> Self {
-        Self::set(0)
-    }
-
-    fn set(mode: u8) -> Self {
-        use std::sync::{Mutex, atomic::Ordering::Relaxed};
-        static LOCK: Mutex<()> = Mutex::new(());
-        let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let previous = TEST_BIND_DEDUP_OVERRIDE.swap(mode, Relaxed);
-        Self { previous, _guard: guard }
-    }
-}
-
-#[cfg(test)]
-impl Drop for BindDedupOverride {
-    fn drop(&mut self) {
-        TEST_BIND_DEDUP_OVERRIDE.store(self.previous, std::sync::atomic::Ordering::Relaxed);
-    }
+    })
 }
 
 pub(crate) const MAX_ROOT_PARAMS: usize = 64;
 pub(crate) const MAX_ROOT_DWORDS: usize = 64;
 pub(crate) const MAX_RTVS: usize = 8;
-pub(crate) const CBV_MOST_BYTES: u64 = 65536;
-pub(crate) const ALL_ROOT_VIEWS: (u64, u64) = (0, u64::MAX);
-
-fn range_mask(base: usize, len: usize) -> u64 {
-    match len {
-        0 => 0,
-        64 => u64::MAX,
-        _ => ((1 << len) - 1) << base,
-    }
-}
 
 #[derive(Clone, Copy)]
 pub(crate) struct SentPoint {
     param_valid: u64,
-    slot_set: u64,
     const_alloc: u64,
     slot_kinds: [u8; MAX_ROOT_PARAMS],
     slot_values: [u64; MAX_ROOT_PARAMS],
     const_values: [u32; MAX_ROOT_DWORDS],
-    const_valid: u64,
     const_base: [u8; MAX_ROOT_PARAMS],
     const_len: [u8; MAX_ROOT_PARAMS],
     const_cursor: u8,
@@ -110,12 +39,10 @@ pub(crate) struct SentPoint {
 impl SentPoint {
     pub(crate) const EMPTY: Self = Self {
         param_valid: 0,
-        slot_set: 0,
         const_alloc: 0,
         slot_kinds: [0; MAX_ROOT_PARAMS],
         slot_values: [0; MAX_ROOT_PARAMS],
         const_values: [0; MAX_ROOT_DWORDS],
-        const_valid: 0,
         const_base: [0; MAX_ROOT_PARAMS],
         const_len: [0; MAX_ROOT_PARAMS],
         const_cursor: 0,
@@ -123,55 +50,33 @@ impl SentPoint {
 
     pub(crate) fn clear(&mut self) {
         self.param_valid = 0;
-        self.slot_set = 0;
         self.const_alloc = 0;
-        self.const_valid = 0;
         self.const_cursor = 0;
     }
 
+    fn slot(&self, param: u32) -> Option<(u8, u64)> {
+        let i = param as usize;
+        (i < MAX_ROOT_PARAMS && self.param_valid & (1 << i) != 0)
+            .then(|| (self.slot_kinds[i], self.slot_values[i]))
+    }
+
+    #[cfg(test)]
     pub(crate) fn current_cbv(&self, param: u32, cbv_kind: u8) -> Option<u64> {
         let p = param as usize;
-        if p < MAX_ROOT_PARAMS && self.param_valid & (1 << p) != 0 && self.slot_kinds[p] == cbv_kind {
+        if p < MAX_ROOT_PARAMS && self.param_valid & (1 << p) != 0 && self.slot_kinds[p] == cbv_kind
+        {
             Some(self.slot_values[p])
         } else {
             None
         }
     }
 
-    pub(crate) fn forget(&mut self, param: u32, const_kind: u8) {
+    pub(crate) fn forget(&mut self, param: u32) {
         let p = param as usize;
-        if p < MAX_ROOT_PARAMS && self.param_valid & (1 << p) != 0 {
+        if p < MAX_ROOT_PARAMS {
+            // Keep the slice for reuse. Only whole blocks are accepted,
+            // so validity belongs to the parameter, never individual words.
             self.param_valid &= !(1 << p);
-            if self.slot_kinds[p] == const_kind && self.const_alloc & (1 << p) != 0 {
-                // Keep const_base/const_len allocated so repeated forget + re-set
-                // reuses the same slice instead of advancing const_cursor.
-                self.const_valid &= !range_mask(self.const_base[p] as usize, self.const_len[p] as usize);
-            }
-        }
-    }
-
-    pub(crate) fn forget_root_views(&mut self) {
-        self.param_valid &= !self.slot_set;
-        self.slot_set = 0;
-    }
-
-    pub(crate) fn forget_cbvs_in(&mut self, from: u64, len: u64, cbv_kind: u8) {
-        let end = from.saturating_add(len);
-        let mut set = self.slot_set;
-        while set != 0 {
-            let p = set.trailing_zeros() as usize;
-            set &= set - 1;
-            let view = self.slot_values[p];
-            if self.slot_kinds[p] == cbv_kind && view < end && from < view.saturating_add(CBV_MOST_BYTES) {
-                self.param_valid &= !(1 << p);
-                self.slot_set &= !(1 << p);
-            }
-        }
-    }
-
-    fn clear_constants(&mut self, p: usize) {
-        if self.const_alloc & (1 << p) != 0 {
-            self.const_valid &= !range_mask(self.const_base[p] as usize, self.const_len[p] as usize);
         }
     }
 
@@ -181,14 +86,10 @@ impl SentPoint {
             return true;
         }
         let bit = 1 << p;
-        if self.param_valid & bit != 0 {
-            if self.slot_kinds[p] == kind && self.slot_values[p] == value {
-                return false;
-            }
-            self.clear_constants(p);
+        if self.param_valid & bit != 0 && self.slot_kinds[p] == kind && self.slot_values[p] == value {
+            return false;
         }
         self.param_valid |= bit;
-        self.slot_set |= bit;
         self.slot_kinds[p] = kind;
         self.slot_values[p] = value;
         true
@@ -209,57 +110,34 @@ impl SentPoint {
             return Some((0, len));
         }
         let bit = 1u64 << p;
-        self.slot_set &= !bit;
-        let valid = self.param_valid & bit != 0;
-        let allocated = self.const_alloc & bit != 0;
-        if valid && allocated && self.slot_kinds[p] == const_kind && self.const_len[p] as usize == len {
+        if self.const_alloc & bit != 0 && self.const_len[p] as usize == len {
             let base = self.const_base[p] as usize;
-            let known = self.const_valid >> base;
-            let mut diff = 0u64;
-            for (i, (&old, &value)) in self.const_values[base..base + len].iter().zip(values).enumerate() {
-                if known & (1 << i) == 0 || old != value {
-                    diff |= 1 << i;
-                }
+            if self.param_valid & bit != 0 && self.slot_kinds[p] == const_kind {
+                let old = &mut self.const_values[base..base + len];
+                // Scan only the equal edges. The middle is sent as one
+                // span regardless of how many of its words changed.
+                let mut changes = old.iter().zip(values).enumerate().filter(|(_, (a, b))| a != b);
+                let first = changes.next()?.0;
+                let last = changes.next_back().map_or(first, |(i, _)| i);
+                old[first..=last].copy_from_slice(&values[first..=last]);
+                return Some((first, last - first + 1));
             }
-            if diff == 0 {
-                return None;
+        } else {
+            let base = self.const_cursor as usize;
+            if len > MAX_ROOT_DWORDS - base {
+                self.param_valid &= !bit;
+                return Some((0, len));
             }
-            let first = diff.trailing_zeros() as usize;
-            let last = 63 - diff.leading_zeros() as usize;
-            let count = last - first + 1;
-            self.const_values[base + first..=base + last].copy_from_slice(&values[first..=last]);
-            self.const_valid |= range_mask(base + first, count);
-            return Some((first, count));
+            self.const_cursor = (base + len) as u8;
+            self.const_base[p] = base as u8;
+            self.const_len[p] = len as u8;
+            self.const_alloc |= bit;
         }
-
-        if allocated && self.const_len[p] as usize == len {
-            let base = self.const_base[p] as usize;
-            self.param_valid |= bit;
-            self.slot_kinds[p] = const_kind;
-            self.slot_values[p] = 0;
-            self.const_values[base..base + len].copy_from_slice(values);
-            self.const_valid |= range_mask(base, len);
-            return Some((0, len));
-        }
-
-        if allocated {
-            self.clear_constants(p);
-            self.const_alloc &= !bit;
-        }
-        let base = self.const_cursor as usize;
-        if len > MAX_ROOT_DWORDS - base {
-            self.param_valid &= !bit;
-            return Some((0, len));
-        }
-        self.const_cursor = (base + len) as u8;
-        self.const_base[p] = base as u8;
-        self.const_len[p] = len as u8;
-        self.const_alloc |= bit;
+        let base = self.const_base[p] as usize;
         self.param_valid |= bit;
         self.slot_kinds[p] = const_kind;
         self.slot_values[p] = 0;
         self.const_values[base..base + len].copy_from_slice(values);
-        self.const_valid |= range_mask(base, len);
         Some((0, len))
     }
 }
@@ -302,12 +180,20 @@ impl HostOmState {
         self.dsv = None;
     }
 
-    pub(crate) fn check_and_update(&mut self, rtvs: &[OmTargetKey], dsv: Option<OmDepthKey>) -> bool {
+    pub(crate) fn check_and_update(
+        &mut self,
+        rtvs: &[OmTargetKey],
+        dsv: Option<OmDepthKey>,
+    ) -> bool {
         if rtvs.len() > MAX_RTVS {
             self.clear();
             return true;
         }
-        if self.valid && self.rtv_count as usize == rtvs.len() && self.dsv == dsv && &self.rtvs[..rtvs.len()] == rtvs {
+        if self.valid
+            && self.rtv_count as usize == rtvs.len()
+            && self.dsv == dsv
+            && &self.rtvs[..rtvs.len()] == rtvs
+        {
             return false;
         }
         self.valid = true;
@@ -323,7 +209,6 @@ pub(crate) struct FastSent {
     points: [SentPoint; 2],
     om: HostOmState,
     topology: Option<i32>,
-    gpu_write_epoch: (u64, u64),
     #[cfg(test)]
     pub(crate) elisions: Elisions,
 }
@@ -343,7 +228,6 @@ impl FastSent {
             points: [SentPoint::EMPTY; 2],
             om: HostOmState::default(),
             topology: None,
-            gpu_write_epoch: (0, 0),
             #[cfg(test)]
             elisions: Elisions::default(),
         }
@@ -368,40 +252,11 @@ impl FastSent {
         self.points[1].clear();
     }
 
-    pub(crate) fn invalidate_root_views(&mut self) {
-        for point in &mut self.points {
-            point.forget_root_views();
-        }
-    }
-
-    pub(crate) fn gpu_writes_seen(&self, epoch: (u64, u64)) -> bool {
-        self.gpu_write_epoch == epoch
-    }
-
-    pub(crate) fn sync_gpu_writes(&mut self, log: u64, writes: &[(u64, u64)], cbv_kind: u8) {
-        let epoch = (log, writes.len() as u64);
-        if self.gpu_write_epoch == epoch {
-            return;
-        }
-        let (seen_log, seen) = self.gpu_write_epoch;
-        match writes.get(seen as usize..) {
-            Some(new) if seen_log == log => {
-                for &(from, len) in new {
-                    if (from, len) == ALL_ROOT_VIEWS {
-                        self.invalidate_root_views();
-                    } else {
-                        for point in &mut self.points {
-                            point.forget_cbvs_in(from, len, cbv_kind);
-                        }
-                    }
-                }
-            }
-            _ => self.invalidate_root_views(),
-        }
-        self.gpu_write_epoch = epoch;
-    }
-
-    pub(crate) fn check_and_update_om(&mut self, rtvs: &[OmTargetKey], dsv: Option<OmDepthKey>) -> bool {
+    pub(crate) fn check_and_update_om(
+        &mut self,
+        rtvs: &[OmTargetKey],
+        dsv: Option<OmDepthKey>,
+    ) -> bool {
         let emit = self.om.check_and_update(rtvs, dsv);
         #[cfg(test)]
         if !emit {
@@ -428,18 +283,42 @@ impl FastSent {
         emit
     }
 
-    pub(crate) fn current_cbv(&self, compute: bool, param: u32, cbv_kind: u8, epoch: (u64, u64)) -> Option<u64> {
-        if !self.gpu_writes_seen(epoch) {
+    pub(crate) fn slot(&self, compute: bool, param: u32) -> Option<(u8, u64)> {
+        self.points[usize::from(compute)].slot(param)
+    }
+
+    /// A single-word host write may patch only a known, complete block.
+    /// An old allocation alone does not make the other words valid.
+    pub(crate) fn compute_constant_mut(&mut self, param: u32, kind: u8, word: u32) -> Option<&mut u32> {
+        let point = &mut self.points[1];
+        let p = param as usize;
+        if point.slot(param)?.0 != kind || point.const_alloc & (1 << p) == 0 || word >= u32::from(point.const_len[p]) {
             return None;
         }
+        Some(&mut point.const_values[point.const_base[p] as usize + word as usize])
+    }
+
+    #[cfg(test)]
+    fn compute_constant(&mut self, param: u32, kind: u8, word: u32) -> Option<u32> {
+        self.compute_constant_mut(param, kind, word).copied()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_cbv(&self, compute: bool, param: u32, cbv_kind: u8) -> Option<u64> {
         self.points[usize::from(compute)].current_cbv(param, cbv_kind)
     }
 
-    pub(crate) fn forget(&mut self, compute: bool, param: u32, const_kind: u8) {
-        self.points[usize::from(compute)].forget(param, const_kind);
+    pub(crate) fn forget(&mut self, compute: bool, param: u32) {
+        self.points[usize::from(compute)].forget(param);
     }
 
-    pub(crate) fn check_and_update_slot(&mut self, compute: bool, param: u32, kind: u8, value: u64) -> bool {
+    pub(crate) fn check_and_update_slot(
+        &mut self,
+        compute: bool,
+        param: u32,
+        kind: u8,
+        value: u64,
+    ) -> bool {
         let emit = self.points[usize::from(compute)].check_and_update_slot(param, kind, value);
         #[cfg(test)]
         if !emit {
@@ -455,7 +334,8 @@ impl FastSent {
         const_kind: u8,
         values: &[u32],
     ) -> Option<(usize, usize)> {
-        let span = self.points[usize::from(compute)].check_and_update_constants(param, const_kind, values);
+        let span =
+            self.points[usize::from(compute)].check_and_update_constants(param, const_kind, values);
         #[cfg(test)]
         if span.is_none() && !values.is_empty() {
             self.elisions.constants += 1;
@@ -469,6 +349,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn constant_spans_match_every_pair_of_changed_edges() {
+        let mut point = SentPoint::EMPTY;
+        let mut words = [0; MAX_ROOT_DWORDS];
+        for len in [1, 2, 3, 7, 16, 31, 32, 63, 64] {
+            point.clear();
+            assert_eq!(point.check_and_update_constants(63, 5, &words[..len]), Some((0, len)));
+            for first in 0..len {
+                for last in first..len {
+                    words[first] ^= u32::MAX;
+                    words[last] ^= 1;
+                    assert_eq!(
+                        point.check_and_update_constants(63, 5, &words[..len]),
+                        Some((first, last - first + 1))
+                    );
+                    assert_eq!(point.check_and_update_constants(63, 5, &words[..len]), None);
+                    assert_eq!(&point.const_values[..len], &words[..len]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn split_base_write_is_restored_by_the_next_minimal_constant_span() {
+        let mut sent = FastSent::new();
+        let words = [9, 1, 0, 2, 8];
+        for compute in [false, true] {
+            assert_eq!(sent.check_and_update_constants(compute, 3, 5, &words), Some((0, 5)));
+        }
+        *sent.compute_constant_mut(3, 5, 2).unwrap() = 65535;
+        assert_eq!(sent.check_and_update_constants(false, 3, 5, &words), None);
+        assert_eq!(sent.check_and_update_constants(true, 3, 5, &words), Some((2, 1)));
+        assert_eq!(sent.check_and_update_constants(true, 3, 5, &words), None);
+        *sent.compute_constant_mut(3, 5, 2).unwrap() = 131070;
+        assert_eq!(sent.check_and_update_constants(true, 3, 5, &[9, 4, 0, 6, 8]), Some((1, 3)));
+        sent.invalidate_all();
+        assert!(sent.compute_constant_mut(3, 5, 2).is_none());
+        assert_eq!(sent.check_and_update_constants(true, 3, 5, &words), Some((0, 5)));
+    }
+
+    #[test]
+    fn constant_storage_survives_forget_but_never_claims_stale_words() {
+        let mut sent = FastSent::new();
+        let (constants, table) = (5, 4);
+        assert_eq!(sent.check_and_update_constants(true, 0, constants, &[9; 60]), Some((0, 60)));
+        let words = [3, 0, 5, 6];
+        for _ in 0..4 {
+            assert_eq!(sent.check_and_update_constants(true, 63, constants, &words), Some((0, 4)));
+            assert_eq!(sent.compute_constant(63, constants, 1), Some(0));
+            assert_eq!(sent.compute_constant(63, constants, 3), Some(6));
+            assert_eq!(sent.compute_constant(63, constants, 4), None);
+            assert_eq!(sent.compute_constant(64, constants, 0), None);
+            assert!(sent.check_and_update_slot(true, 63, table, 0));
+            assert_eq!(sent.compute_constant(63, constants, 1), None);
+            assert_eq!(sent.check_and_update_constants(true, 63, constants, &words), Some((0, 4)));
+            sent.forget(true, 63);
+            assert_eq!(sent.compute_constant(63, constants, 1), None);
+            assert_eq!(sent.check_and_update_constants(true, 0, constants, &[9; 60]), None);
+        }
+        // No space for a different length. The old value cannot be a hit
+        // when the original size returns, even though the storage fits.
+        assert_eq!(sent.check_and_update_constants(true, 63, constants, &words), Some((0, 4)));
+        assert_eq!(sent.check_and_update_constants(true, 63, constants, &[0; 5]), Some((0, 5)));
+        assert_eq!(sent.compute_constant(63, constants, 1), None);
+        assert_eq!(sent.check_and_update_constants(true, 63, constants, &words), Some((0, 4)));
+        sent.begin(false);
+        assert_eq!(sent.compute_constant(63, constants, 1), Some(0));
+        sent.begin(true);
+        assert_eq!(sent.compute_constant(63, constants, 1), None);
+    }
+
+    #[test]
     fn fast_sent_dedups_slots_and_partial_constants_zero_alloc() {
         const { assert!(!std::mem::needs_drop::<FastSent>()) };
         let mut sent = FastSent::new();
@@ -478,36 +429,78 @@ mod tests {
             assert!(sent.check_and_update_slot(false, param, kind, 256));
             assert!(!sent.check_and_update_slot(false, param, kind, 256));
         }
-        assert_eq!(sent.current_cbv(false, 1, cbv, (0, 0)), Some(256));
-        assert_eq!(sent.current_cbv(true, 1, cbv, (0, 0)), None);
+        assert_eq!(sent.current_cbv(false, 1, cbv), Some(256));
+        assert_eq!(sent.current_cbv(true, 1, cbv), None);
         assert!(sent.check_and_update_slot(true, 1, cbv, 512));
         assert!(sent.check_and_update_slot(false, 1, srv, 256));
-        assert_eq!(sent.current_cbv(false, 1, cbv, (0, 0)), None);
+        assert_eq!(sent.current_cbv(false, 1, cbv), None);
         assert!(sent.check_and_update_slot(false, 1, cbv, 256));
 
         let mut words = [1, 2, 3, 4, 5, 6];
-        assert_eq!(sent.check_and_update_constants(false, 4, constants, &words), Some((0, 6)));
-        assert_eq!(sent.check_and_update_constants(false, 4, constants, &words), None);
+        assert_eq!(
+            sent.check_and_update_constants(false, 4, constants, &words),
+            Some((0, 6))
+        );
+        assert_eq!(
+            sent.check_and_update_constants(false, 4, constants, &words),
+            None
+        );
         words[2] = 42;
         words[4] = 99;
-        assert_eq!(sent.check_and_update_constants(false, 4, constants, &words), Some((2, 3)));
-        assert_eq!(sent.check_and_update_constants(false, 4, constants, &words), None);
-        assert_eq!(sent.check_and_update_constants(false, 4, constants, &[]), None);
+        assert_eq!(
+            sent.check_and_update_constants(false, 4, constants, &words),
+            Some((2, 3))
+        );
+        assert_eq!(
+            sent.check_and_update_constants(false, 4, constants, &words),
+            None
+        );
+        assert_eq!(
+            sent.check_and_update_constants(false, 4, constants, &[]),
+            None
+        );
         // Repeated forget + re-set reuses the allocated constant slice without exhausting const_cursor.
         for _ in 0..32 {
-            sent.forget(false, 4, constants);
-            assert_eq!(sent.check_and_update_constants(false, 4, constants, &words), Some((0, 6)));
-            assert_eq!(sent.check_and_update_constants(false, 4, constants, &words), None);
+            sent.forget(false, 4);
+            assert_eq!(
+                sent.check_and_update_constants(false, 4, constants, &words),
+                Some((0, 6))
+            );
+            assert_eq!(
+                sent.check_and_update_constants(false, 4, constants, &words),
+                None
+            );
         }
-        sent.forget(false, 1, constants);
+        sent.forget(false, 1);
         assert!(sent.check_and_update_slot(false, 1, cbv, 256));
 
-        let rt_a = OmTargetKey { host_resource: 0x1000, bounds: (1920, 1080), described: 1, desc: [28, 4, 0, 0, 0, 0] };
-        let rt_a_mip1 = OmTargetKey { desc: [28, 4, 1, 0, 0, 0], ..rt_a };
-        let rt_b = OmTargetKey { host_resource: 0x2000, ..rt_a };
-        let dsv_a = OmDepthKey { host_resource: 0x3000, described: 1, desc: [40, 3, 0, 0, 0, 0] };
-        let dsv_a_ro = OmDepthKey { desc: [40, 3, 1, 0, 0, 0], ..dsv_a };
-        let dsv_b = OmDepthKey { host_resource: 0x4000, ..dsv_a };
+        let rt_a = OmTargetKey {
+            host_resource: 0x1000,
+            bounds: (1920, 1080),
+            described: 1,
+            desc: [28, 4, 0, 0, 0, 0],
+        };
+        let rt_a_mip1 = OmTargetKey {
+            desc: [28, 4, 1, 0, 0, 0],
+            ..rt_a
+        };
+        let rt_b = OmTargetKey {
+            host_resource: 0x2000,
+            ..rt_a
+        };
+        let dsv_a = OmDepthKey {
+            host_resource: 0x3000,
+            described: 1,
+            desc: [40, 3, 0, 0, 0, 0],
+        };
+        let dsv_a_ro = OmDepthKey {
+            desc: [40, 3, 1, 0, 0, 0],
+            ..dsv_a
+        };
+        let dsv_b = OmDepthKey {
+            host_resource: 0x4000,
+            ..dsv_a
+        };
         assert!(sent.check_and_update_om(&[rt_a, rt_b], Some(dsv_a)));
         assert!(!sent.check_and_update_om(&[rt_a, rt_b], Some(dsv_a)));
         // Changing mip, depth target, or read-only flag must never elide even when scratch handles match.
@@ -524,13 +517,19 @@ mod tests {
         assert!(!sent.check_and_update_topology(4));
 
         sent.begin(false);
-        assert_eq!(sent.check_and_update_constants(false, 4, constants, &words), Some((0, 6)));
+        assert_eq!(
+            sent.check_and_update_constants(false, 4, constants, &words),
+            Some((0, 6))
+        );
         assert!(!sent.check_and_update_slot(true, 1, cbv, 512));
         sent.begin(true);
         assert!(sent.check_and_update_slot(true, 1, cbv, 512));
         sent.invalidate_compute();
         assert!(sent.check_and_update_slot(true, 1, cbv, 512));
-        assert_eq!(sent.check_and_update_constants(false, 4, constants, &words), None);
+        assert_eq!(
+            sent.check_and_update_constants(false, 4, constants, &words),
+            None
+        );
         assert!(!sent.check_and_update_om(&[], None));
         assert!(!sent.check_and_update_topology(4));
         sent.invalidate_all();
@@ -540,129 +539,35 @@ mod tests {
 
         assert!(sent.check_and_update_slot(false, 64, srv, 256));
         assert!(sent.check_and_update_slot(false, 64, srv, 256));
-        assert_eq!(sent.check_and_update_constants(false, 64, constants, &words), Some((0, 6)));
+        assert_eq!(
+            sent.check_and_update_constants(false, 64, constants, &words),
+            Some((0, 6))
+        );
         let mut full = [9; 64];
-        assert_eq!(sent.check_and_update_constants(false, 63, constants, &full), Some((0, 64)));
+        assert_eq!(
+            sent.check_and_update_constants(false, 63, constants, &full),
+            Some((0, 64))
+        );
         full[63] = 8;
-        assert_eq!(sent.check_and_update_constants(false, 63, constants, &full), Some((63, 1)));
-        assert_eq!(sent.check_and_update_constants(false, 2, constants, &words), Some((0, 6)));
-        assert_eq!(sent.check_and_update_constants(false, 63, constants, &full), None);
-        assert_eq!(sent.check_and_update_constants(false, 63, constants, &[9; 65]), Some((0, 65)));
-        assert_eq!(sent.check_and_update_constants(false, 63, constants, &full), Some((0, 64)));
-    }
-
-    const LOG: u64 = 1;
-
-    #[test]
-    fn in_list_rtas_write_reemits_same_va_root_views_but_keeps_constants() {
-        let mut sent = FastSent::new();
-        let (srv, cbv, uav, table, constants) = (1, 2, 3, 4, 5);
-        let words = [1, 2, 3, 4];
-        let mut writes = Vec::new();
-        sent.sync_gpu_writes(LOG, &writes, cbv);
-        for compute in [false, true] {
-            assert!(sent.check_and_update_slot(compute, 0, srv, 0x1000));
-            assert!(sent.check_and_update_slot(compute, 1, cbv, 0x2000));
-            assert!(sent.check_and_update_slot(compute, 2, uav, 0x3000));
-            assert!(sent.check_and_update_slot(compute, 3, table, 0x4000));
-            assert_eq!(sent.check_and_update_constants(compute, 4, constants, &words), Some((0, 4)));
-        }
-        sent.sync_gpu_writes(LOG, &writes, cbv);
-        for compute in [false, true] {
-            assert!(!sent.check_and_update_slot(compute, 0, srv, 0x1000));
-            assert!(!sent.check_and_update_slot(compute, 1, cbv, 0x2000));
-        }
-        writes.push(ALL_ROOT_VIEWS);
-        assert!(!sent.gpu_writes_seen((LOG, 1)));
-        sent.sync_gpu_writes(LOG, &writes, cbv);
-        assert!(sent.gpu_writes_seen((LOG, 1)));
-        for compute in [false, true] {
-            assert!(sent.check_and_update_slot(compute, 0, srv, 0x1000), "RTAS root SRV at the same VA must be set again");
-            assert!(sent.check_and_update_slot(compute, 1, cbv, 0x2000));
-            assert!(sent.check_and_update_slot(compute, 2, uav, 0x3000));
-            assert!(sent.check_and_update_slot(compute, 3, table, 0x4000));
-            assert_eq!(sent.check_and_update_constants(compute, 4, constants, &words), None);
-            assert!(!sent.check_and_update_slot(compute, 0, srv, 0x1000));
-        }
-        sent.sync_gpu_writes(LOG, &writes, cbv);
-        assert!(!sent.check_and_update_slot(true, 1, cbv, 0x2000));
-    }
-
-    #[test]
-    fn in_list_buffer_write_reemits_only_overlapping_root_cbvs() {
-        let mut sent = FastSent::new();
-        let (srv, cbv) = (1, 2);
-        let mut writes = Vec::new();
-        sent.sync_gpu_writes(LOG, &writes, cbv);
-        for compute in [false, true] {
-            assert!(sent.check_and_update_slot(compute, 0, cbv, 0x10_0000));
-            assert!(sent.check_and_update_slot(compute, 1, cbv, 0x20_0000));
-            assert!(sent.check_and_update_slot(compute, 2, srv, 0x10_0000));
-        }
-        writes.push((0x10_0000 + CBV_MOST_BYTES - 4, 4));
-        sent.sync_gpu_writes(LOG, &writes, cbv);
-        for compute in [false, true] {
-            assert!(sent.check_and_update_slot(compute, 0, cbv, 0x10_0000), "canonical root CBV written in place must be set again");
-            assert!(!sent.check_and_update_slot(compute, 1, cbv, 0x20_0000));
-            assert!(!sent.check_and_update_slot(compute, 2, srv, 0x10_0000));
-        }
-        writes.push((0x10_0000 + CBV_MOST_BYTES, 0x1000));
-        writes.push((0x1F_0000, 0x1_0000));
-        writes.push((0x0F_0000, 0x1_0000));
-        sent.sync_gpu_writes(LOG, &writes, cbv);
-        for compute in [false, true] {
-            assert!(!sent.check_and_update_slot(compute, 0, cbv, 0x10_0000));
-            assert!(!sent.check_and_update_slot(compute, 1, cbv, 0x20_0000));
-        }
-        writes.push((0x1F_FFFF, 2));
-        sent.sync_gpu_writes(LOG, &writes, cbv);
-        assert!(!sent.check_and_update_slot(false, 0, cbv, 0x10_0000));
-        assert!(sent.check_and_update_slot(false, 1, cbv, 0x20_0000));
-        assert!(sent.check_and_update_slot(true, 1, cbv, 0x20_0000));
-    }
-
-    #[test]
-    fn a_new_write_log_invalidates_every_root_view_even_at_the_same_length() {
-        let mut sent = FastSent::new();
-        let cbv = 2;
-        sent.sync_gpu_writes(LOG, &[(0x9000_0000, 4)], cbv);
-        assert!(sent.check_and_update_slot(true, 1, cbv, 0x2000));
-        assert!(!sent.check_and_update_slot(true, 1, cbv, 0x2000));
-        assert!(!sent.gpu_writes_seen((LOG + 1, 1)));
-        sent.sync_gpu_writes(LOG + 1, &[(0x9000_1000, 4)], cbv);
-        assert!(sent.gpu_writes_seen((LOG + 1, 1)));
-        assert!(sent.check_and_update_slot(true, 1, cbv, 0x2000));
-        sent.sync_gpu_writes(LOG + 2, &[], cbv);
-        assert!(sent.check_and_update_slot(true, 1, cbv, 0x2000));
-    }
-
-    #[test]
-    fn current_cbv_ignores_an_address_cached_before_an_unsynced_gpu_write() {
-        let mut sent = FastSent::new();
-        let cbv = 2;
-        let mut writes = vec![(0x9000_0000, 4)];
-        sent.sync_gpu_writes(LOG, &writes, cbv);
-        assert!(sent.check_and_update_slot(true, 1, cbv, 0x2000));
-        assert_eq!(sent.current_cbv(true, 1, cbv, (LOG, 1)), Some(0x2000));
-        assert_eq!(sent.current_cbv(true, 1, cbv, (LOG + 1, 1)), None);
-        writes.push((0x2000, 4));
-        assert_eq!(sent.current_cbv(true, 1, cbv, (LOG, 2)), None);
-        sent.sync_gpu_writes(LOG, &writes, cbv);
-        assert_eq!(sent.current_cbv(true, 1, cbv, (LOG, 2)), None);
-        assert!(sent.check_and_update_slot(true, 1, cbv, 0x2000));
-        assert_eq!(sent.current_cbv(true, 1, cbv, (LOG, 2)), Some(0x2000));
-    }
-
-    #[test]
-    fn constants_taking_over_a_view_slot_survive_root_view_invalidation() {
-        let mut sent = FastSent::new();
-        let (srv, constants) = (1, 5);
-        assert!(sent.check_and_update_slot(false, 0, srv, 0x1000));
-        assert_eq!(sent.check_and_update_constants(false, 0, constants, &[7, 8]), Some((0, 2)));
-        sent.invalidate_root_views();
-        assert_eq!(sent.check_and_update_constants(false, 0, constants, &[7, 8]), None);
-        assert!(sent.check_and_update_slot(false, 0, srv, 0x1000));
-        sent.invalidate_root_views();
-        assert!(sent.check_and_update_slot(false, 0, srv, 0x1000));
+        assert_eq!(
+            sent.check_and_update_constants(false, 63, constants, &full),
+            Some((63, 1))
+        );
+        assert_eq!(
+            sent.check_and_update_constants(false, 2, constants, &words),
+            Some((0, 6))
+        );
+        assert_eq!(
+            sent.check_and_update_constants(false, 63, constants, &full),
+            None
+        );
+        assert_eq!(
+            sent.check_and_update_constants(false, 63, constants, &[9; 65]),
+            Some((0, 65))
+        );
+        assert_eq!(
+            sent.check_and_update_constants(false, 63, constants, &full),
+            Some((0, 64))
+        );
     }
 }

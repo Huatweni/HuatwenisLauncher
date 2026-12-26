@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.3 (crates/larp-recomp/src/sync.rs), GPL-3.0-or-later.
 //! Clean-room Rust surgical recompilation of the guest engine's hottest core concurrency
 //! and lock-free primitives (target title 1.0.2.1):
 //!
@@ -41,33 +42,6 @@ pub const RWLOCK_REL_READ_RVA: usize = 0x02c_59f0;
 pub const RWLOCK_REL_WRITE_RVA: usize = 0x046_5670;
 pub const RWLOCK_REL_SHARED_DIRECT_RVA: usize = 0x032_3580;
 pub const WAIT_GFX_FLUSH_RVA: usize = 0x003_7a50;
-
-/// Title code each sync detour overwrites, as `(name, start_rva, end_rva_exclusive)`.
-pub const TARGET_RANGES: &[(&str, usize, usize)] = &[
-    detour_range("vic_CriticalSectionLock", CRIT_SECTION_LOCK_RVA),
-    detour_range("CriticalSectionLockFast", CRIT_SECTION_LOCK_FAST_RVA),
-    detour_range("NodeSpinLock", NODE_SPIN_LOCK_RVA),
-    detour_range("NodeSpinTryLock", NODE_SPIN_TRY_LOCK_RVA),
-    detour_range("SYNC_UnlockCriticalSection", CRIT_SECTION_UNLOCK_RVA),
-    detour_range("vic_MpmcPriorityPop", MPMC_PRIORITY_POP_RVA),
-    detour_range("SYNC_PushMpmcPriorityQueue", MPMC_PRIORITY_PUSH_RVA),
-    detour_range("vic_MpmcDrainQueue", MPMC_DRAIN_QUEUE_RVA),
-    detour_range("vic_MarkStreamingBit", MARK_STREAMING_BIT_RVA),
-    detour_range("vic_MarkStreamingBitRaw", MARK_STREAMING_RAW_RVA),
-    detour_range("SYNC_AcquireRwLockRead", RWLOCK_ACQ_READ_RVA),
-    detour_range("SYNC_AcquireRwLockWrite", RWLOCK_ACQ_WRITE_RVA),
-    detour_range("SYNC_UnlockRwLockRead", RWLOCK_REL_READ_RVA),
-    detour_range("SYNC_UnlockRwLockWrite", RWLOCK_REL_WRITE_RVA),
-    detour_range(
-        "SYNC_ReleaseSharedRwLockDirect",
-        RWLOCK_REL_SHARED_DIRECT_RVA,
-    ),
-    detour_range("D3D12_WaitGfxFlushSyncSignal", WAIT_GFX_FLUSH_RVA),
-];
-
-const fn detour_range(name: &'static str, rva: usize) -> (&'static str, usize, usize) {
-    (name, rva, rva + 5)
-}
 
 const INIT_TLS_TID_RVA: usize = 0x10d_65a0;
 const CRIT_SECTION_WAIT_RVA: usize = 0x0a7_c330;
@@ -194,7 +168,7 @@ pub(crate) unsafe fn current_title_tls_block() -> *mut u8 {
 #[inline(always)]
 pub(crate) unsafe fn current_title_tls_block() -> *mut u8 {
     // install_detour refuses every TLS user until the loader publishes this slot.
-    let tls_idx = larp_loader::title_tls_index().expect("title TLS required for this detour") as usize;
+    let tls_idx = super::title_tls_index().expect("title TLS required for this detour") as usize;
     let tls_array: *const *mut u8;
     // SAFETY: Windows x64 TEB `gs:[0x58]` always holds `ThreadLocalStoragePointer`.
     unsafe {
@@ -1181,17 +1155,6 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn target_ranges_cover_every_sync_detour_once() {
-        assert_eq!(TARGET_RANGES.len(), 16);
-        let mut starts: Vec<usize> = TARGET_RANGES.iter().map(|r| r.1).collect();
-        starts.sort_unstable();
-        starts.dedup();
-        assert_eq!(starts.len(), 16);
-        assert!(TARGET_RANGES.iter().all(|r| r.2 == r.1 + 5));
-        assert!(TARGET_RANGES.contains(&("vic_MarkStreamingBitRaw", 0x4d9_edf0, 0x4d9_edf5)));
-    }
 
     #[test]
     fn indirect_lock_follows_the_title_entry() {

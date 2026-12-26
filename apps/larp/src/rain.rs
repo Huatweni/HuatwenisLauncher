@@ -7,7 +7,7 @@
 //! Only the two records being blended can affect this update. Re-read both
 //! after every dynamic update, including the first one after a save load.
 //! This avoids keeping a table of stale pointers or hooking save loading.
-//! LARP_RAIN_FIX is read at startup. Only the weather thread touches title memory.
+//! F10 publishes a choice. Only the weather thread touches title memory.
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -838,7 +838,7 @@ impl Site {
 /// `STATE` serializes only Rust-side bookkeeping, not foreign game writers.
 pub(crate) unsafe fn tick() {
     let Some(site) = SITE.get() else { return };
-    let enabled = site.default_on;
+    let enabled = larp_hle::settings::rain_fix().unwrap_or(site.default_on);
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: SITE was validated at install and the caller keeps the records live.
     unsafe { tick_at(site, &mut state, enabled) }
@@ -870,7 +870,7 @@ unsafe fn tick_at(site: &Site, state: &mut State, enabled: bool) {
         let blend = (enabled && !mission).then(|| site.active_blend());
         let fx = AtomicU32::from_ptr((base + RAIN_FX_OVERRIDE) as *mut u32);
         state.update(types, blend, fx);
-        // Inspect only contributing records, after restoring any live patches.
+        // Inspect only contributing records, after restoring any live F10 patches.
         if check_disabled_rain
             && !mission
             && let Some(types) = types
@@ -944,18 +944,15 @@ extern "system" fn hook_update_dynamic() {
     unsafe { tick() };
 }
 
-/// Enabled by default; `0`, `off`, `false`, or `no` disables it.
-fn parse_enabled(value: Option<&str>) -> bool {
-    match value.map(str::trim) {
-        None | Some("") => true,
-        Some(v) => !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
-    }
+fn rain_fix_default(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| {
+        v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
+    })
 }
 
-/// Share the built-in weather hook when available, before the title starts.
+/// Install before the title starts, even when initially off, so F10 works
+/// without restarting. Share the built-in weather hook if it was installed.
 pub(crate) fn install(hash: &str, base: usize, size: usize, weather_hooked: bool) {
-    let default_on = parse_enabled(std::env::var("LARP_RAIN_FIX").ok().as_deref());
-    if !default_on { return; }
     let Some(w) = supported(hash) else { return };
     if !valid_image(base, size, &w) {
         tracing::warn!("rain fix: invalid weather image ranges");
@@ -978,14 +975,16 @@ pub(crate) fn install(hash: &str, base: usize, size: usize, weather_hooked: bool
             return;
         }
     }
+    let default_on = rain_fix_default(std::env::var("LARP_RAIN_FIX").ok().as_deref());
     let _ = SITE.set(Site {
         base,
         globals: w.globals,
         default_on,
     });
+    larp_hle::settings::set_rain_hook_available();
     tracing::info!(
-        enabled = default_on,
-        "rain fix installed"
+        enabled = larp_hle::settings::rain_fix().unwrap_or(default_on),
+        "rain fix: live toggle available"
     );
 }
 
@@ -994,20 +993,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rain_fix_defaults_on_and_allows_opt_out() {
-        assert!(parse_enabled(None));
-        assert!(parse_enabled(Some("")));
-        assert!(parse_enabled(Some("1")));
-        assert!(parse_enabled(Some(" 1 ")));
-        assert!(parse_enabled(Some("on")));
-        assert!(parse_enabled(Some("true")));
-        assert!(parse_enabled(Some("yes")));
-        assert!(!parse_enabled(Some("0")));
-        assert!(!parse_enabled(Some(" 0 ")));
-        assert!(!parse_enabled(Some("off")));
-        assert!(!parse_enabled(Some("OFF")));
-        assert!(!parse_enabled(Some("false")));
-        assert!(!parse_enabled(Some("no")));
+    fn rain_fix_defaults_on_unless_explicitly_disabled() {
+        assert!(rain_fix_default(None));
+        for value in ["", "1", "on", "true", " On ", "unknown"] {
+            assert!(rain_fix_default(Some(value)), "{value:?}");
+        }
+        for value in ["0", "off", "false", " 0 ", " OFF ", " FaLsE "] {
+            assert!(!rain_fix_default(Some(value)), "{value:?}");
+        }
     }
 
     #[test]
@@ -1645,10 +1638,6 @@ mod tests {
         (image, site)
     }
 
-    // Both tests reach the disabled-rain callsite. Its interest cache is
-    // process-wide even though the counting subscriber is thread-local.
-    static DISABLED_RAIN_TRACE: Mutex<()> = Mutex::new(());
-
     #[test]
     fn disabled_wet_weather_logs_once_only_for_missing_free_roam_rain() {
         use std::sync::Arc;
@@ -1679,8 +1668,10 @@ mod tests {
             fn exit(&self, _: &span::Id) {}
         }
 
-        let _trace = DISABLED_RAIN_TRACE.lock().unwrap_or_else(|e| e.into_inner());
         let count = Arc::new(AtomicUsize::new(0));
+        // While only one subscriber exists, an event first reached by another
+        // test's thread, which has none, is switched off for every thread.
+        let _second = tracing::Dispatch::new(CountInfo(Arc::default()));
         let _guard = tracing::subscriber::set_default(CountInfo(count.clone()));
         let (_image, site) = weather_site();
         let world = World::new();
@@ -1718,7 +1709,6 @@ mod tests {
 
     #[test]
     fn weather_ticks_probe_only_on_warmup_and_root_changes() {
-        let _trace = DISABLED_RAIN_TRACE.lock().unwrap_or_else(|e| e.into_inner());
         let world = World::new();
         let replacement = World::new();
         let table = world.init().table;

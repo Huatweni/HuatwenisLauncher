@@ -1,108 +1,125 @@
-<p align="center"><img src="launcher/apps/larp-launcher/assets/huatweni.png" alt="Huatweni's Launcher" width="256"></p>
+> **This is a changed version of [Tequila](https://github.com/recompdev/tequila) 0.7.1** (by recompdev, Xmarc and contributors, GPL-3.0-or-later),
+> the source of `huatweni-native.exe` in [Huatweni's Launcher](https://github.com/Huatweni/HuatwenisLauncher). Changed since 26 December 2026; what we changed
+> is in [HUATWENI-CHANGES.md](HUATWENI-CHANGES.md). Tequila's own launcher is left out here. Please report faults of this build to us, not to Tequila.
+> Everything below is Tequila's own text. Credits: [ATTRIBUTION.md](ATTRIBUTION.md).
 
-Huatweni's Launcher combines **LMB (larp-more-better)** and **VODKA** in one Windows port. Pick a quality preset, check your system and launch from one window. The installer includes the launcher, engines and runtime support files, plus Huatweni's Menu. Bring your own legally obtained Xbox Series GDK game files.
+# Tequila
 
-[Download the Windows installer](https://github.com/Huatweni/HuatwenisLauncher/releases/tag/v2.2.1) | [Release history](https://github.com/Huatweni/HuatwenisLauncher/releases) | [Credits](CREDITS.md)
+**[💬 Join Tequila on Fluxer](https://fluxer.gg/bRXXJq3X)** · **[☕ Support on Buy Me a Coffee](https://buymeacoffee.com/recompdev)**
 
-## Updating from 2.2.0 or older
+**Tequila v0.7.1** is a Windows D3D12 compatibility runtime with its own desktop launcher, focused on clean visuals, smooth frame pacing, and stability on NVIDIA RTX GPUs (8 GB to 16 GB+) and modern multi-core CPUs.
 
-Close the game, open the version menu at the bottom left and choose **Check for updates**. If your update feed is disabled, run the installer over your existing folder. Back up your settings and mods first.
+> **GPU support: NVIDIA RTX only.** AMD Radeon and Intel Arc GPUs are **not supported**.
 
-Version 2.2.1 keeps trees, grass and small objects visible from farther away, removes short pauses while playing, makes night roads and lamp shadows cleaner and keeps saves in your Windows user folder.
+> **Free and open-source, GPL-3.0-or-later** ([LICENSE](LICENSE)). Tequila builds on earlier open-source projects: where the code comes from and who made what is in [ATTRIBUTION.md](ATTRIBUTION.md).  
+> **No game files, copyrighted assets, or proprietary NVIDIA/AMD/Intel runtime DLLs are distributed in this repository or its releases.**
 
-## Install and play
+## Community & Support
 
-1. On 64-bit Windows with a DirectX 12 GPU, download **Huatweni-Launcher-Setup-2.2.1.exe** and **SHA256SUMS**. Run the command below in PowerShell in your download folder. Check that the hash matches the installer entry before opening it.
-2. Run setup. Choose a writable folder separate from your game files. If setup misses your game, browse to the folder containing `MicrosoftGame.config`.
-3. Open **Huatweni's Launcher** and click **Play**. To compile shaders first, use the arrow beside Play. Two cats mark progress on the centered bar. The first run can take longer while caches fill.
+- **Chat, updates & support:** [Tequila on Fluxer](https://fluxer.gg/bRXXJq3X)
+- **Support development:** [Buy Me a Coffee](https://buymeacoffee.com/recompdev)
 
-~~~powershell
-Get-FileHash .\Huatweni-Launcher-Setup-2.2.1.exe -Algorithm SHA256
-~~~
+---
 
-For an upgrade, close the game and launcher, back up your installation and select the existing launcher folder in setup. Setup keeps your configuration and creates a backup under **settings-backup**. Click the version at the bottom left for updates, release notes and older versions. Keep your backup if you plan to downgrade.
+## What's New in v0.7
 
-## Home
+No shader rebuild: your shader cache is kept.
 
-Start with the preset recommended for your hardware. If busy scenes stutter, try one level lower before changing individual settings.
+- **Native PC version (experimental, off by default):** made on your PC from your own copy of the game. See [The Native Version](#the-native-version-optional).
+- **Textures arrive faster,** with a limit per frame so that they do not cause hitches.
+- **FPS caps above 60 without Frame Generation:** 80, 100, 120, 144 and 240.
+- **New launcher:** redesigned in its four themes, with a 3D chrome intro and nothing running behind the game.
+- **Smoother Frame Generation 3× and 4×** on RTX 40.
+- **Mods load once the game is ready,** and the icons on the ultrawide pause map are no longer stretched.
+- **Shader progress** shows its speed and the time left.
 
-| Preset | Starting point |
-| --- | --- |
-| Low End PC | Lower memory use on 6-8 GB graphics cards |
-| Xbox Series S | A conservative 30 fps target |
-| Xbox Series X | More detail at a 30 fps target |
-| PS5 Pro | Highest detail with DLSS ray reconstruction on supported hardware |
+## What's New in v0.6.0
 
-Save settings under your own name, switch between profiles or delete old ones. Export writes a TOML file to **presets\exported**. To transfer a preset, put the file in **presets\import** on the other PC and use **Import**. Hardware recommendations and frame rates are estimates.
+Shaders are rebuilt once. If you use a preset, press it again once.
 
-## Settings
+- **Max Ray Tracing:** sharper ray traced reflections with DLSS Ray Reconstruction (Beer RR by larp-more-better). The **PS5 Pro** preset turns it on for cards with 12 GB or more.
+- **Smoother:** fewer stutters, none after the pause menu and black screens, less input lag with Frame Generation 2x, less work for the graphics card, less video memory, faster loading.
+- **Intel P+E processors:** better performance in busy scenes with the "Intel P+E cores" profile.
+- **Picture:** draw distance now moves objects too, steadier shadows from the sun and from lamps, and a cleaner interface with Frame Generation.
+- **DualSense:** PS5 haptics and the controller's speaker over USB and Bluetooth; lights of GameSir and other RGB controllers.
+- **Photo Mode pictures** saved to your Pictures folder, and **Discord Rich Presence** (can be turned off).
+- **F9 alerts** only when something is really wrong, and F11 dismisses them.
 
-Use **Graphics**, **Display** and **HDR** for image quality and output. **Controls** covers key bindings and controllers. **Audio** and **Tools** group sound options and utilities. Open **UI** for theme previews and overlay settings.
+## What's New in v0.5.2
 
-## Frame generation
+Hotfix, no shader rebuild: your shader cache is kept.
 
-Start with frame generation off and choose a preset that keeps normal gameplay smooth. Generated frames can make motion look smoother, but input still depends on the real frame rate.
+- **Less grain on shadows** on and around characters (street lamps, car lights and other local lights).
+- **Less lighting, car and texture flicker** with Frame Generation or when VRAM is full (notably on 8 GB cards).
+- **Phone selfie preview** no longer stays black.
+- **Fewer streaming freezes** and less RAM growth in long sessions.
+- **No more missing ground** when VRAM runs out.
+- **Correct VRAM figures** in the F9 overlay.
 
-- **RTX 20 and 30 series** select the optional MFG Unlocker download during setup for DLSS frame generation. Setup checks the download against a pinned SHA-256 hash. The ZIPs omit this component.
-- **RTX 40 and 50 series** use the built-in DLSS frame generation path. No separate unlocker download is needed.
-- **Other GPUs** can try FSR frame generation where supported.
+## What's New in v0.5.0
 
-Check **System > Runtimes** and **Overview**, then restart the game after changing the upscaler or frame generation. If motion looks unstable, compare the same scene with frame generation off.
+- **Smoother:** fewer frame hitches (deferred list translation off by default), distant building lights and road textures stream in on time, and the driver shader cache is trimmed while RAM is tight.
+- **Cleaner launcher:** new launcher and in-game overlay design, Unbounded display type, no outlines, new F9 frame-time graph, new background art. F10 now works with the mouse.
+- **Launcher in 14 languages:** pick one in Appearance → Language, or leave it on Auto.
+- **Share settings:** export your graphics and launch options to a file and import a friend's; PS5 Pro preset beside Series S / X.
+- **Visual fixes:** black squares in the sky and with DLSS below Native, flickering textures on RTX 50, moving light on foliage at night, weather stuck on one cycle.
+- **Stability & frame generation:** gym crash/hang fixed, scope/binocular FPS drop fixed, XeSS Frame Generation with proper pacing, DLSS 5 no longer paused by the phone, overlay windows no longer taken for the game window.
+- **Lighter on the CPU:** Intel CPUs no longer take thousands of exceptions a second on a console instruction, per-block global table lock, Reflex pacing that follows CPU load, faster audio, V-Cache CCD pinning on dual-CCD Ryzen.
+- **Memory:** less VRAM used on 8 and 12 GB cards, smaller RT slabs under 10 GB, idle DLSS/RR/FG buffers released, about thirty shaders tuned.
 
-## Huatweni's Menu
+Full release history: [CHANGELOG.md](CHANGELOG.md).
 
-Huatweni's Menu ships with the launcher: Setup, the full ZIP and the update ZIP all include it, and it is on by default. In the game, press **F4**, or hold **RB** and press **D-pad left** on a controller. It is built on [Kerosene](CREDITS.md) and follows your launcher theme.
+---
 
-To turn it off, close the game, open **MODS** and switch off **Huatweni's Menu**. Your choice is kept through updates. If you prefer VISE's menu, install VISE from **Catalog** and switch on **VISE menu**. Both use F4, so only one is on at a time: switching one on switches the other off.
+## Recommended Hardware
 
-| Category | What you can do |
-| --- | --- |
-| Player | God mode, invisibility, noclip, health and armour, wanted level, training stats and cash |
-| Character | Model changer, wardrobe, saved outfits and looks, face and body appearance |
-| Weapons | Give and customize weapons, loadouts, infinite ammo, no reload or recoil, special gun modes |
-| Vehicles | Spawn and save vehicles, paint, parts and upgrades, repair, handling and auto drive |
-| Teleport | Waypoint and place lists, saved positions and undo |
-| World | Weather, time, game speed, gravity, traffic and pedestrians, effects such as meteor showers |
-| Peds | Spawn people and animals, bodyguards, animations and scenarios |
-| Objects | Object browser and spawner, placing and attaching objects |
-| Camera and overlays | Freecam, first person, ped and vehicle markers, radar |
-| Settings | Hotkeys and controller combos, favorites, themes, size and position, language |
+| Component | Entry (8–10 GB VRAM) | Recommended (12 GB VRAM) | High-End (16 GB+ VRAM) |
+|---|---|---|---|
+| **GPU** (NVIDIA RTX only) | RTX 20/30/40/50 with 8–10 GB | RTX 4070 / 4070 SUPER / 5070 | RTX 4080 / 4090 / 5070 Ti+ |
+| **CPU** | 6C/12T with AVX2 (`x86-64-v3`) | 8C/16T (Ryzen X3D or Intel Hybrid) | 8C–16C X3D / Intel 13th–14th Gen |
+| **RAM** | 16 GB *(disable pipeline RAM retention if tight)* | 32 GB | 32 GB+ |
+| **Storage** | SSD / NVMe SSD | NVMe SSD | PCIe 4.0 NVMe SSD |
+| **OS** | Windows 10/11 64-bit | Windows 11 64-bit, HAGS + VRR | Windows 11 64-bit, HAGS + VRR |
 
-The menu is available in English, German, Spanish (Mexico), French, Polish, Portuguese (Brazil), Russian, Turkish and Simplified Chinese. Some options depend on your game build. Mods change how the game behaves, so back up your save before experimenting.
+---
 
-## Mods
+## Quick Start & Updating
 
-**Catalog** offers VISE and two Luau scripts, No Filter and Sorry Officer. Install VISE before the scripts. VISE's own menu is optional and defaults to off for new installations. Install only software you trust. Mods run with your account's permissions when you play.
+- **Updating from an earlier Tequila release:** open **`tequila-launcher.exe`** and click the version button at the top right for a 1-click update, or extract **`tequila-win64.zip`** into a fresh folder. Your saves and `settings.ini` are preserved.
+- **Fresh install:** download **`tequila-win64.zip`** from **Releases**, extract it, run **`tequila-launcher.exe`**, select your game folder, and install the official runtimes from the **Runtimes** tab.
+- **First launch:** shaders are compiled once on a fresh install; later launches are fast. Updating from 0.6.0 keeps them.
+- **Mods & advanced tuning:** see [docs/mods.md](docs/mods.md), [docs/frame-warp.md](docs/frame-warp.md), and [docs/RECOMMENDED_CONFIG.md](docs/RECOMMENDED_CONFIG.md).
 
-Downloads use HTTPS and a pinned SHA-256 digest. The launcher stages each file in quarantine and checks it before installation. This verifies the release bytes. It cannot guarantee that third-party code is safe or compatible with your build.
+---
 
-**Installed** lists managed mods and local files. Use the switch to disable a managed mod or select **Uninstall** and confirm. Disable scripts before removing VISE. Close the game before changing mods. The launcher keeps verified packages in **mods\.managed** and installs VISE beside the engine in **bin**. Hand-installed plugins remain under your control. Back up any existing loader before switching.
+## The Native Version (optional)
 
-## System
+Tequila can also run the game as a Windows program of its own, made on your PC from your own copy of the game. The classic version stays the default, and it starts by itself whenever the native one cannot.
 
-- **Overview** shows hardware, driver and Windows details alongside readiness checks.
-- **Runtimes** checks required components and offers downloads for missing items.
-- **Benchmarking** downloads VIrage on first use. Choose a track and compare runs with the same route, time of day and resolution. Results go to **logs\benchmarks**.
-- **Logs** exports up to 200 recent session summaries as text. Review paths and personal details before sharing a report.
+- **Turn it on:** launcher → **Play** → **Experimental: Native PC renderer** (off by default). Saves, `settings.ini`, key bindings and mods are the same for both.
+- **The first start prepares the game once.** The **Play** tab shows both steps and the time left:
+  1. *Converting the game's shaders*, about 10 minutes on a fast processor.
+  2. *Building pipelines*, a few minutes up to half an hour. **Play now** starts the game and leaves the rest for after you close it.
+- **You can stop at any time** with **Cancel**. What is made is kept, and the next start goes on from there. Later starts have nothing to prepare.
+- **After an update** the shaders are converted again only if the new Tequila makes them differently. **Play now** uses the old ones for that session.
+- **Space:** 7.5 GB free on the drive with Tequila for the first start, of which about 1.5 GB stay in use, and up to 3 GB for pipelines in the cache folder.
+- **Where it is:** everything lies in the `native` folder beside `tequila.exe`. Nothing is written to the game's folder. `native\render.pack` and `native\tequila.exe` are made from your game: do not share them.
+- **Options without effect there:** Kept mips, Texture streaming policy, LOD fade variants, Rain streak barrier fix, Shader Preparation and Lazy Pipeline Compilation belong to parts only the classic version has. The launcher says so at each of them.
+- **If it does not start,** the reason is in the launcher's **Console**; its log is `tequila-native.log` behind **Open Logs Folder** there.
 
-## Known bugs
+The native version comes from Hustler, Darner and LarpSandwich Native; see [ATTRIBUTION.md](ATTRIBUTION.md).
 
-2.1.2 (2.1.0 Hotfix 2) changed several of these, but none of those engine changes has been confirmed in gameplay yet.
+---
 
-- Changing graphics options during play can cause a large, lasting frame rate drop. Quick changes are now applied one reset at a time. If it still happens, restart the game. Upscaler changes apply at the next start.
-- Frame generation can show artifacts or briefly stop after a long hitch. Repeated history resets during a slow stretch are fixed in the standard engines.
-- Dense areas can stutter when video memory runs low. Reusable texture space is now counted, which should reduce repeated reloading. The cause of texture pop-in is still unknown.
-- Some 8 GB cards have reported GPU timeouts. The cause is not confirmed.
-- A mod menu may not open. Check under **MODS** that the one you want is switched on. A different VISE version copied in by hand can still block another loader, so back up hand-installed plugins before changing them.
+## Building from Source (Windows x64)
 
-## Troubleshooting
+Requirements: Rust toolchain (`x86_64-pc-windows-msvc`), LLVM/Clang, Windows SDK, `dxc.exe`, and Node.js 22+ (for the launcher frontend).
 
-If the launcher opens read-only, run `.\huatweni-launcher.exe --inventory` from its folder in PowerShell. Look for **Verified**. If verification fails, rerun the installer. For missing VCRUNTIME140 or MSVCP140 files, repair the [Visual C++ x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+```powershell
+$env:TEQUILA_BUILD_ID = "0.7.1"
+$env:RUSTFLAGS = "-C target-cpu=x86-64-v3 -C lto=fat -C codegen-units=1"
+cargo build --release --locked -p larp --bin tequila
+```
+portwatch-verify-rdcogir2tawp
 
-The launcher can show its own Discord status. Turn it off in **Settings > Tools > Discord status**.
-
-## License and credits
-
-Built on [larp-more-better](https://github.com/larp-more-better/larp-more-better) and VODKA. VODKA has been discontinued: thank you to skuza and everyone who worked on it. Read [our tribute](CREDITS.md#in-memory-of-vodka). See the [license](LICENSE), [credits and third-party notices](CREDITS.md) and corresponding release tag for source. Third-party components have their own terms.
-
-This unofficial project is independent of the game developer, publisher, Microsoft and Xbox. All trademarks belong to their owners.
+The compiled engine binary is output to `target\release\tequila.exe`. It has the classic version alone; `scripts\build-release.ps1` builds the whole package with the native version (`native/`, a workspace of its own).

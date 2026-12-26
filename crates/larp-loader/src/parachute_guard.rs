@@ -1,8 +1,6 @@
 //! Recovery for the Series X 1.0.2.1 parachute stage (`LARP_PARACHUTE_GUARD=0` turns it off).
 //! The stage can clear its optional object before one unchecked virtual call.
 //! Other exceptions continue through the ordinary crash diagnostics.
-//!
-//! Taken from Tequila v0.6.0 (GPL-3.0-or-later).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;

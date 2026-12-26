@@ -1,4 +1,19 @@
-use std::collections::{BTreeSet, HashMap};
+//! SLRU/2Q kept-mip protection for cards under 10 GiB (`LARP_KEPT_AGAIN`),
+//! ported from larp-more-better v0.6.3 (GPL-3.0-or-later).
+//!
+//! The kept store of streamed mips (`crate::mips`) drops its oldest first.
+//! On a small card a drive loop larger than the store (a 6-7 hour night
+//! session circling the same districts) misses every ask of the cycle: each
+//! texture is dropped just before it comes round again. A texture asked for
+//! again within [`AGAIN_MS`] of its drop is protected (a second, "protected"
+//! segment as in SLRU/2Q) while it is used at least every [`PROTECT_MS`], at
+//! most [`PROTECTED_SHARE`] of the store: when it comes up to be dropped it
+//! is kept as if new and the next one goes.
+//!
+//! Only cards with less than 10 GiB of dedicated memory need it; on larger
+//! cards (a 16 GB RTX 4080) [`on`] is false and the guard costs nothing.
+//! `LARP_KEPT_AGAIN=0` turns it off.
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 pub(crate) type Key = (u32, u32, u32);
@@ -8,16 +23,30 @@ const PROTECT_MS: u64 = 300_000;
 pub(crate) const PROTECTED_SHARE: (usize, usize) = (3, 4);
 const MOST_NAMES: usize = 65_536;
 
+/// Cards with less dedicated memory than this compact their textures and
+/// may thrash the kept store.
+const PROTECT_UNDER: u64 = 10 << 30;
+
+/// The card's dedicated memory, once the host device exists.
+fn card_vram() -> Option<u64> {
+    crate::host::host().map(|h| h.adapter_memory()).filter(|&m| m != 0)
+}
+
+/// Whether a card of `dedicated` bytes is small enough to need the guard.
+fn small_card(dedicated: u64) -> bool {
+    dedicated != 0 && dedicated < PROTECT_UNDER
+}
+
+/// Whether the guard is on: a card under 10 GiB and `LARP_KEPT_AGAIN` not
+/// `0`. Decided once the card is known (false before).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if let Some(&on) = ON.get() {
         return on;
     }
-    let Some(dedicated) = crate::texheap::card_vram() else { return false };
+    let Some(dedicated) = card_vram() else { return false };
     *ON.get_or_init(|| {
-        let var = std::env::var("LARP_KEPT_AGAIN").ok();
-        let on = wanted(var.as_deref(), dedicated)
-            || (crate::cardmem::vram_fg() && extended(var.as_deref(), dedicated));
+        let on = wanted(std::env::var("LARP_KEPT_AGAIN").ok().as_deref(), dedicated);
         if on {
             tracing::info!(
                 "LARP_KEPT_AGAIN=1: a kept texture asked for again within {} s of its drop is protected while it is used \
@@ -28,33 +57,15 @@ pub(crate) fn on() -> bool {
                 PROTECTED_SHARE.0,
                 PROTECTED_SHARE.1
             );
-        } else if crate::texheap::compacting_card(dedicated) {
+        } else if small_card(dedicated) {
             tracing::info!("LARP_KEPT_AGAIN=0: SLRU/2Q kept-mip protection disabled (FIFO/LRU)");
         }
         on
     })
 }
 
-fn extended(var: Option<&str>, dedicated: u64) -> bool {
-    dedicated > 0 && dedicated <= 12 << 30 && !var.is_some_and(|v| v.trim() == "0")
-}
-
-pub(crate) fn small_recent(bytes: u64, age_frames: u64) -> bool {
-    bytes <= 256 << 10 && age_frames < 30
-}
-
-#[test]
-fn extended_guard_obeys_opt_out_and_small_copy_age() {
-    assert!(extended(None, 12 << 30));
-    assert!(!extended(Some("0"), 10 << 30));
-    assert!(!extended(None, 16 << 30));
-    assert!(small_recent(256 << 10, 29));
-    assert!(!small_recent(256 << 10, 30));
-    assert!(!small_recent((256 << 10) + 1, 0));
-}
-
 fn wanted(var: Option<&str>, dedicated: u64) -> bool {
-    crate::texheap::compacting_card(dedicated) && !var.is_some_and(|v| v.trim() == "0")
+    small_card(dedicated) && !var.is_some_and(|v| matches!(v.trim(), "0" | "off" | "OFF" | "false"))
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -66,9 +77,6 @@ pub(crate) fn now_ms() -> u64 {
 pub(crate) struct Guard {
     dropped: HashMap<Key, u64>,
     protected: HashMap<Key, u64>,
-    // Same order as sorting (last use, name), maintained incrementally. A burst
-    // of N drops can lower the protection limit O(N) times under the mip lock.
-    by_use: BTreeSet<(u64, Key)>,
     forced: Option<bool>,
 }
 
@@ -83,21 +91,20 @@ impl Guard {
     }
 
     pub(crate) fn hold_to(&mut self, limit: usize) {
-        while self.protected.len() > limit {
-            let (_, name) = self.by_use.pop_first().expect("protected name indexed");
-            self.protected.remove(&name);
+        if self.protected.len() <= limit {
+            return;
         }
-    }
-
-    fn forget(&mut self, name: Key) {
-        if let Some(at) = self.protected.remove(&name) {
-            self.by_use.remove(&(at, name));
+        let mut by_use: Vec<(u64, Key)> = self.protected.iter().map(|(&name, &last)| (last, name)).collect();
+        by_use.sort_unstable();
+        let over = by_use.len() - limit;
+        for (_, name) in by_use.into_iter().take(over) {
+            self.protected.remove(&name);
         }
     }
 
     pub(crate) fn dropped(&mut self, name: Key, now: u64) {
         add(DROPS, 1);
-        self.forget(name);
+        self.protected.remove(&name);
         if self.dropped.len() >= MOST_NAMES {
             prune(&mut self.dropped, |&at| at);
         }
@@ -112,26 +119,15 @@ impl Guard {
         }
         add(AGAIN_SOON, 1);
         if self.protected.len() >= limit {
-            while let Some(&(last, key)) = self.by_use.first() {
-                if now.saturating_sub(last) <= PROTECT_MS {
-                    break;
-                }
-                self.forget(key);
-            }
+            self.protected.retain(|_, &mut last| now.saturating_sub(last) <= PROTECT_MS);
         }
         if self.protected.len() < limit.min(MOST_NAMES) {
-            self.forget(name);
             self.protected.insert(name, now);
-            self.by_use.insert((now, name));
         }
     }
 
     pub(crate) fn found(&mut self, name: Key, now: u64) {
-        if let Some(last) = self.protected.get_mut(&name)
-            && *last != now
-        {
-            self.by_use.remove(&(*last, name));
-            self.by_use.insert((now, name));
+        if let Some(last) = self.protected.get_mut(&name) {
             *last = now;
         }
     }
@@ -139,7 +135,7 @@ impl Guard {
     pub(crate) fn pass_over(&mut self, name: Key, bytes: u64, now: u64) -> bool {
         let Some(&last) = self.protected.get(&name) else { return false };
         if now.saturating_sub(last) > PROTECT_MS {
-            self.forget(name);
+            self.protected.remove(&name);
             return false;
         }
         add(CHANCES, 1);
@@ -321,6 +317,9 @@ mod tests {
         assert!(wanted(Some("1"), 6 << 30));
         assert!(!wanted(Some("0"), 6 << 30));
         assert!(!wanted(Some(" 0 "), 8 << 30));
+        assert!(!wanted(Some("off"), 8 << 30));
+        assert!(wanted(None, 8 << 30), "an 8 GB card protects by default");
+        assert!(!wanted(None, 16 << 30), "zero cost on a 16 GB card");
     }
 
     #[test]
@@ -342,38 +341,6 @@ mod tests {
         assert_eq!(g.holding(), 0);
         assert!(Guard::forced(true).active());
         assert!(!Guard::forced(false).active());
-    }
-
-    #[test]
-    fn protection_index_matches_sort_order_through_bursts_refresh_expiry_and_reuse() {
-        let mut g = Guard::forced(true);
-        for i in 0..256 {
-            let key = (i, 0, 0);
-            g.dropped(key, 0);
-            g.asked(key, u64::from(i % 5), 256);
-            if i % 3 == 0 {
-                g.found(key, 10);
-            }
-        }
-        let mut reference: Vec<_> = g.protected.iter().map(|(&key, &at)| (at, key)).collect();
-        reference.sort_unstable();
-        for n in (1..256).rev() {
-            g.hold_to(n);
-            assert!(g.by_use.iter().copied().eq(reference[256 - n..].iter().copied()));
-            assert_eq!(g.protected.len(), n);
-        }
-        let key = reference.last().unwrap().1;
-        assert!(g.pass_over(key, 1, 10 + PROTECT_MS));
-        assert!(!g.pass_over(key, 1, 11 + PROTECT_MS));
-        assert!(g.by_use.is_empty());
-        g.dropped(key, 20);
-        g.asked(key, 21, 1);
-        let other = (300, 0, 0);
-        g.dropped(other, 22 + PROTECT_MS);
-        g.asked(other, 23 + PROTECT_MS, 1);
-        assert_eq!(g.by_use.first(), Some(&(23 + PROTECT_MS, other)));
-        g.dropped(other, 24 + PROTECT_MS);
-        assert!(g.by_use.is_empty() && g.protected.is_empty());
     }
 
     #[test]

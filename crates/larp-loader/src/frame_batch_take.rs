@@ -11,7 +11,7 @@
 //! The interrupted thread can hold any lock, the allocator's and the log's
 //! too, so the handler only sleeps and reads the pool through the kernel. How
 //! often it waited is for others to say ([`frame_batch_waits`]).
-// Taken from Tequila v0.6.0, which adapted it from VODKA v0.9.0 (d0f2baa81, by @switchboy and @BigBungus1234), GPL-3.0-or-later.
+// Adapted from VODKA v0.9.0 (d0f2baa81, by @switchboy and @BigBungus1234), GPL-3.0-or-later.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};

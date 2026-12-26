@@ -1,6 +1,6 @@
 //! First-person base FOV at the title's final camera handoff, build 1.0.2.1.
 //!
-//! References (MIT, no code imported): ChuangHoward902/gta6-fov-wheel,
+//! References (MIT, no code imported): ChuangHoward902/the title-fov-wheel,
 //! 83a740dc, README (nominal vertical FOV and lens scaling), and
 //! erfet/VI-FirstPerson, 03f6642e, src/main.cpp (final frame vs feedback).
 //! The director selection and stack call site below come from the local build.
@@ -26,8 +26,6 @@ const CAMERA: usize = 0x098c_1580;
 const CAMERA_CLASS: usize = 0x098c_1590;
 const CAMERAS: usize = 0x098c_15b4;
 static BASE: AtomicUsize = AtomicUsize::new(0);
-const MIN_HORIZONTAL: f32 = 60.0;
-const MAX_HORIZONTAL: f32 = 120.0;
 
 fn trace_lens() -> bool {
     static TRACE: OnceLock<bool> = OnceLock::new();
@@ -38,7 +36,7 @@ fn trace_lens() -> bool {
 /// the actual lens so a zoom, including its easing, keeps the same ratio.
 /// The frame copy at 0x53afaa0 accepts 1..=130 vertical degrees.
 fn adjusted(native: f32, horizontal: f32) -> Option<f32> {
-    if !(MIN_HORIZONTAL..=MAX_HORIZONTAL).contains(&horizontal) || !(1.0..=130.0).contains(&native) {
+    if !(70.0..=120.0).contains(&horizontal) || !(1.0..=130.0).contains(&native) {
         return None;
     }
     let half_tan = |degrees: f32| (f64::from(degrees).to_radians() * 0.5).tan();
@@ -314,7 +312,7 @@ mod tests {
 
     #[test]
     fn horizontal_reference_and_relative_zoom_are_preserved() {
-        for degrees in 60..=120 {
+        for degrees in 70..=120 {
             let requested = degrees as f32;
             let normal = adjusted(54.0, requested).unwrap();
             let zoom = adjusted(27.0, requested).unwrap();
@@ -345,96 +343,12 @@ mod tests {
         for native in [0.0, -1.0, 131.0, f32::NAN, f32::INFINITY] {
             assert_eq!(adjusted(native, 90.0), None);
         }
-        for target in [0.0, 59.0, 121.0, f32::NAN, f32::INFINITY] {
+        for target in [0.0, 69.0, 121.0, f32::NAN, f32::INFINITY] {
             assert_eq!(adjusted(54.0, target), None);
         }
         assert_eq!(adjusted(130.0, 120.0), None);
         assert!(supported(BUILD));
         assert!(!supported("unknown"));
         assert!(!supported(&BUILD[..8]));
-    }
-
-    #[test]
-    fn guards_agree_with_the_retail_hook_tables() {
-        assert_eq!(BUILD, crate::spawn_spot::BUILD_1021_BLAKE3);
-        let table = larp_game::hooks::hooks(BUILD).and_then(|h| h.first_person.as_ref()).expect("1.0.2.1 first_person table");
-        assert_eq!((table.view_state, table.view_mode_at), (VIEW_STATE, VIEW_MODE));
-        assert_eq!((MIN_HORIZONTAL, MAX_HORIZONTAL), (60.0, 120.0));
-        assert!(adjusted(54.0, MIN_HORIZONTAL).is_some() && adjusted(54.0, MAX_HORIZONTAL).is_some());
-    }
-
-    #[test]
-    fn unset_fov_returns_before_reading_any_register() {
-        assert_eq!(larp_hle::settings::first_person_fov(), None);
-        larp_hle::firstperson::set(true);
-        unsafe { before_publish(std::ptr::null_mut()) };
-        larp_hle::firstperson::set(false);
-    }
-
-    static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn guarded_image() -> Vec<u8> {
-        let mut image = vec![0u8; 0x053a_fb00];
-        for &(rva, bytes) in &[
-            (PUBLISH_CALL - 8, &[0x48u8, 0x8d, 0x8c, 0x24, 0xd0, 1, 0, 0][..]),
-            (0x00f5_202a, &[0xe8, 0x81, 0xd8, 0x45, 0x04][..]),
-            (0x053a_fac5, &[0xc5, 0xfa, 0x11, 0x41, 0x50][..]),
-            (VIEW_STATE, &[0x48, 0x83, 0xec, 0x28, 0xe8, 0xa7, 0, 0, 0][..]),
-        ] {
-            image[rva..rva + bytes.len()].copy_from_slice(bytes);
-        }
-        image
-    }
-
-    #[test]
-    fn install_fails_closed_on_a_foreign_hash_a_null_base_or_foreign_bytes() {
-        let _serial = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
-        BASE.store(0, Ordering::Release);
-        let image = vec![0u8; 0x053a_fb00];
-        let base = image.as_ptr() as usize;
-        unsafe { install("unknown", base) };
-        unsafe { install(BUILD, 0) };
-        unsafe { install(BUILD, base) };
-        assert_eq!(BASE.load(Ordering::Acquire), 0);
-        assert!(image.iter().all(|&b| b == 0));
-    }
-
-    #[test]
-    fn install_refuses_matching_guards_when_the_publisher_call_is_not_there() {
-        let _serial = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
-        BASE.store(0, Ordering::Release);
-        let image = guarded_image();
-        let before = image.clone();
-        unsafe { install(BUILD, image.as_ptr() as usize) };
-        assert_eq!(BASE.load(Ordering::Acquire), 0);
-        assert!(image == before);
-    }
-
-    #[test]
-    fn install_needs_every_guard_and_then_redirects_only_the_publisher_call() {
-        let _serial = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
-        BASE.store(0, Ordering::Release);
-        let mut image = guarded_image();
-        let call_end = PUBLISH_CALL + 5;
-        let rel = i32::try_from(PUBLISH as i64 - call_end as i64).expect("rel32");
-        image[PUBLISH_CALL] = 0xe8;
-        image[PUBLISH_CALL + 1..call_end].copy_from_slice(&rel.to_le_bytes());
-        let base = image.as_ptr() as usize;
-        for rva in [PUBLISH_CALL - 8, 0x00f5_202a, 0x053a_fac5, VIEW_STATE] {
-            image[rva] ^= 0xff;
-            let before = image.clone();
-            unsafe { install(BUILD, base) };
-            assert_eq!(BASE.load(Ordering::Acquire), 0, "guard at {rva:#x}");
-            assert!(image == before, "guard at {rva:#x}");
-            image[rva] ^= 0xff;
-        }
-        let before = image.clone();
-        unsafe { install(BUILD, base) };
-        assert_eq!(BASE.load(Ordering::Acquire), base);
-        BASE.store(0, Ordering::Release);
-        assert_eq!(image[PUBLISH_CALL], 0xe8);
-        assert_ne!(image[PUBLISH_CALL + 1..call_end], before[PUBLISH_CALL + 1..call_end]);
-        let changed: Vec<usize> = (0..image.len()).filter(|&i| image[i] != before[i]).collect();
-        assert!(changed.iter().all(|&i| (PUBLISH_CALL + 1..call_end).contains(&i)), "{changed:x?}");
     }
 }

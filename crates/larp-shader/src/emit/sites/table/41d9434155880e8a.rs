@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.1 (1ba3715), GPL-3.0-or-later.
 // One entry of `sites::TABLE` (see `table.rs`): data only, read by the code in `emit/sites.rs`.
 // 41d9434155880e8a (wave32, 64-bit node test), the
 // ray-traced reflections' V-buffer without the far structure: the walks of
@@ -31,7 +32,7 @@
 Entry {
     hash: 0x41d9_4341_5588_0e8a,
     unread: &[],
-    own_lanes: &[0x1620, 0x1838, 0x186c, 0x1870, 0x188c, 0x18a8, 0x18ac, 0x2b50, 0x2c0c, 0x2d70, 0x2da0, 0x2da4, 0x2de0, 0x2de4],
+    own_lanes: &[],
     unrolled: &[],
     sites: &[
         // s6 2: view at table +0x80 (s[12:15], loaded at 0x600); the root pointer loaded at

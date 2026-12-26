@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.1 (1ba3715), GPL-3.0-or-later.
 // One entry of `sites::TABLE` (see `table.rs`): data only, read by the code in `emit/sites.rs`.
 // 381ef16494cc782d (wave32, 32-bit node tests: the top level walked by
 // the whole wave together, the bottom level per lane): 0fa0a1fcb90a8d21's queries with a second
@@ -24,7 +25,7 @@
 Entry {
     hash: 0x381e_f164_94cc_782d,
     unread: &[47],
-    own_lanes: &[0x19a0, 0x2f98, 0x4fa8, 0x6600, 0x82e8, 0x9948],
+    own_lanes: &[],
     unrolled: &[],
     sites: &[
         // s6 2, past the radius: view at table +0x40 (s[24:27], loaded at 0x6d4); the root

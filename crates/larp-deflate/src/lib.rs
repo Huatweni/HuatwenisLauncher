@@ -1,3 +1,4 @@
+// Performance changes adapted from VODKA v0.7.7 (2475487), GPL-3.0-or-later.
 //! libdeflate's whole-buffer zlib decompression (libdeflate 1.27, Eric Biggers, MIT), built from its source folder
 //! by `build.rs`, behind a small safe type: one decompressor per thread.
 
@@ -36,19 +37,19 @@ impl Decompressor {
     /// Decompresses the zlib stream at the start of `input` into `out`: the bytes written (the stream may be
     /// shorter than `out`; bytes after the stream in `input` are left alone). Its Adler-32 is checked.
     pub fn zlib(&mut self, input: &[u8], out: &mut [u8]) -> Result<usize, Error> {
-        let len = out.len();
-        let out = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), len) };
+        // SAFETY: MaybeUninit<u8> has the same layout as u8. The decoder
+        // only writes bytes, so initialized output stays initialized.
+        let out = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), out.len()) };
         self.zlib_uninit(input, out)
     }
 
-    /// Like [`Self::zlib`] over uninitialized storage: only `Ok(n)` guarantees the first `n` bytes are written.
-    pub fn zlib_uninit(
-        &mut self,
-        input: &[u8],
-        out: &mut [MaybeUninit<u8>],
-    ) -> Result<usize, Error> {
+    /// Like [`Self::zlib`], but accepts uninitialized storage. Only an
+    /// `Ok(n)` guarantees that the first `n` bytes are initialized and
+    /// verified. A failed decode may have partially written the output.
+    pub fn zlib_uninit(&mut self, input: &[u8], out: &mut [MaybeUninit<u8>]) -> Result<usize, Error> {
         let (mut used, mut written) = (0usize, 0usize);
-        // SAFETY: a live decompressor; the input and output hold what is passed.
+        // SAFETY: a live decompressor, readable input and exclusive writable
+        // output. libdeflate needs no initial contents in the output buffer.
         let r = unsafe {
             libdeflate_zlib_decompress_ex(
                 self.0,
@@ -75,78 +76,68 @@ impl Drop for Decompressor {
 mod tests {
     use super::*;
 
-    const TEXT: &[u8] = b"hello hello hello hello";
-    const HELLO: [u8; 20] = [
-        0x78, 0xda, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0xc8, 0x40, 0x27, 0x01, 0x68, 0x03, 0x08,
-        0xb1, 0x00, 0x00, 0x00, 0x00,
+    /// Python's `zlib.compress(b"hello hello hello hello")`, then three bytes that are not the stream's.
+    const HELLO: [u8; 19] = [
+        0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0xc8, 0x40, 0x27, 0x01, 0x68, 0x03, 0x08,
+        0xb1, 0x00, 0x00, 0x00,
     ];
 
     #[test]
-    fn zlib_uninit_matches_zlib_and_rejects_corrupt_or_short_streams() {
+    fn zlib_uninit_matches_zlib_and_leaves_len_zero_on_error() {
         let mut d = Decompressor::new().unwrap();
-        let mut bad_adler = HELLO;
-        bad_adler[15] ^= 1;
-        let mut bad_header = HELLO;
-        bad_header[1] ^= 1;
-        let len = TEXT.len();
+        let mut bad = HELLO;
+        bad[15] ^= 1;
+        let len = b"hello hello hello hello".len();
         for (input, size, expected) in [
             (&HELLO[..], len, Ok(len)),
-            (&HELLO[..16], 64, Ok(len)),
-            (&HELLO[..15], 64, Err(Error(1))),
+            (&HELLO[..16], 32, Ok(len)),
+            (&HELLO[..15], 32, Err(Error(1))),
             (&HELLO[..], len - 1, Err(Error(3))),
-            (&bad_adler[..], 64, Err(Error(1))),
-            (&bad_header[..], 64, Err(Error(1))),
-            (&[][..], 64, Err(Error(1))),
+            (&bad[..], 32, Err(Error(1))),
         ] {
-            let mut initialized = vec![0xa5; size];
+            let mut initialized = vec![0; size];
             assert_eq!(d.zlib(input, &mut initialized), expected);
             let mut data = Vec::<u8>::with_capacity(size);
             let result = d.zlib_uninit(input, &mut data.spare_capacity_mut()[..size]);
             assert_eq!(result, expected);
             if let Ok(n) = result {
-                assert_eq!(&initialized[..n], TEXT);
-                assert!(initialized[n..].iter().all(|&b| b == 0xa5));
+                assert!(n <= size);
+                // SAFETY: zlib_uninit initialized this prefix on success.
                 unsafe { data.set_len(n) };
-                assert_eq!(data, TEXT);
+                assert_eq!(data, initialized[..n]);
+            } else {
+                assert!(data.is_empty());
             }
         }
     }
 
     #[test]
-    fn zlib_uninit_round_trips_a_large_stream_into_spare_capacity() {
+    fn zlib_stream_and_its_errors() {
+        let text = b"hello hello hello hello";
+        let stream = &HELLO[..16];
         let mut d = Decompressor::new().unwrap();
-        let text: Vec<u8> = (0..300_000u32)
-            .map(|i| (i.wrapping_mul(2_654_435_761) >> 27) as u8)
-            .collect();
-        let mut out = Vec::<u8>::with_capacity(text.len());
-        let mut reference = vec![0u8; text.len()];
-        let compressed = store_only_zlib(&text);
-        let n = d
-            .zlib_uninit(&compressed, out.spare_capacity_mut())
-            .unwrap();
-        unsafe { out.set_len(n) };
-        assert_eq!(d.zlib(&compressed, &mut reference), Ok(text.len()));
-        assert_eq!(out, text);
-        assert_eq!(reference, text);
-    }
+        let mut out = [0xaau8; 32];
+        assert_eq!(d.zlib(stream, &mut out), Ok(text.len()));
+        assert_eq!(&out[..text.len()], text);
+        // Trailing input is ignored. With an exact fit, guard the end of the output slice.
+        out.fill(0xaa);
+        assert_eq!(d.zlib(&HELLO, &mut out[..text.len()]), Ok(text.len()));
+        assert_eq!(&out[..text.len()], text);
+        assert!(out[text.len()..].iter().all(|&b| b == 0xaa));
 
-    fn store_only_zlib(data: &[u8]) -> Vec<u8> {
-        let mut out = vec![0x78, 0x01];
-        let blocks = data.chunks(65_535);
-        let count = blocks.len();
-        for (i, block) in data.chunks(65_535).enumerate() {
-            out.push(u8::from(i + 1 == count));
-            let len = block.len() as u16;
-            out.extend_from_slice(&len.to_le_bytes());
-            out.extend_from_slice(&(!len).to_le_bytes());
-            out.extend_from_slice(block);
-        }
-        let (mut a, mut b) = (1u32, 0u32);
-        for &byte in data {
-            a = (a + u32::from(byte)) % 65_521;
-            b = (b + a) % 65_521;
-        }
-        out.extend_from_slice(&((b << 16) | a).to_be_bytes());
-        out
+        // Insufficient space, then bad data: cut short, a wrong checksum, no stream.
+        assert_eq!(d.zlib(stream, &mut out[..text.len() - 1]), Err(Error(3)));
+        assert_eq!(d.zlib(stream, &mut []), Err(Error(3)));
+        assert_eq!(d.zlib(&stream[..15], &mut out), Err(Error(1)));
+        assert_eq!(d.zlib(&stream[..5], &mut out), Err(Error(1)));
+        let mut wrong = HELLO;
+        wrong[15] ^= 1;
+        assert_eq!(d.zlib(&wrong, &mut out), Err(Error(1)));
+        assert_eq!(d.zlib(&[], &mut out), Err(Error(1)));
+        assert_eq!(d.zlib(&[0; 16], &mut out), Err(Error(1)));
+        // The decompressor is good for the next stream after an error.
+        out.fill(0xaa);
+        assert_eq!(d.zlib(stream, &mut out), Ok(text.len()));
+        assert_eq!(&out[..text.len()], text);
     }
 }

@@ -1,15 +1,38 @@
-/target
-**/*.rs.bk
+/target/
+/native/target/
+/dist/
+/Run-Bench.ps1
+node_modules/
+/apps/launcher/src-tauri/target/
+/apps/launcher/dist/
+/launcher/src-tauri/target/
+/launcher/dist/
 
+*.log
+*.part
+*.zip
+*.dll
+*.exe
+*.pdb
+*.dmp
+*.mdmp
+*.rpf
+*.xvd
+*.xs
 
-# Huatweni build output
-/target-alderlake/
-/presence/out/
-/presence/lib/*.lib
-/presence/lib/*.exp
-# Superseded by git history on the huatweni branch
-/huatweni-rebrand.patch
+# Local runtime downloads and game-derived data.
+/D3D12/
+/dlss/
+/fsr/
+/streamline/
+/sdl3-license.txt
+/.cache/
+/cache/
+/data/
+/dumps/
+/game/
+/logs/
+/saves/
+/storage/
 
-# Startup and loading screen music: local files, never in the source
-/sfx/
-*.mp3
+/launcher/.xwin-cache/

@@ -1,34 +1,58 @@
-//! The colour of a presented frame without the title's interface, for
+﻿//! The colour of a presented frame without the title's interface, for
 //! frame generation's UI exclusion (DLSS-G's `DLSSG.HUDLess`, FSR's
-//! `hudless`): where the interface is drawn into the texture the title
-//! presents by one triangle of the interface composite, the texture as it
-//! is before that draw is copied into one of our textures in front of it,
-//! and the present after the list's submission tags the frame with the
-//! copy. Mirrors Streamline hudless capture.
+//! `hudless`, Reflex 2 Frame Warp's `Latewarp.HudlessColor`): where the
+//! interface is drawn into the texture the title presents by one triangle
+//! of the interface composite, the texture as it is before that draw is
+//! copied into one of our textures in front of it, and the present after
+//! the list's submission tags the frame with the copy. Mirrors Streamline
+//! hudless capture. Without it the crosshair, minimap and HUD are warped
+//! and ghosted by the generated frames.
+//!
+//! Ported from `larp-more-better v0.6.3` (GPL-3.0-or-later), adapted to
+//! this tree: the copy a list recorded is kept here by the list's recording
+//! ([`recorded`]) instead of on `crate::host::HostList`.
 //!
 //! A copy is recorded by [`before_target_draw`], called from
 //! `crate::draw` before a draw into a single colour target with no
-//! depth, while frame generation is on ([`wanted`]): the target is one
-//! the title presents ([`SHOWN`]) and the draw is the title's interface
-//! composite ([`INTERFACE_COMPOSITE`]; `triangle`: one triangle, one
-//! instance). One copy a list ([`crate::host::HostList::hudless`]); a
-//! list that recorded one has it taken at its submission
-//! ([`submitted`], from `crate::host`), and the present of its target
-//! ([`presented`], from `crate::dlssfg`) takes the first copy submitted
-//! for it since the target's last present.
+//! depth, while frame generation is on ([`wanted`]): the
+//! target is one the title presents ([`SHOWN`]) and the draw is the title's
+//! interface composite ([`INTERFACE_COMPOSITE`]; `triangle`: one triangle,
+//! one instance). One copy a list. A list that recorded one has it taken at
+//! its submission ([`list_submitted`] / [`submitted`], from `crate::host`),
+//! and the present of its target ([`take_for_frame`] / [`presented`], from
+//! `crate::dlssfg`, `crate::fsrfg`, `crate::framewarp`) takes the first copy
+//! submitted for it since the target's last present.
+//!
+//! Under HDR10 the composite's target is not the texture presented: the
+//! title's output pass ([`HDR_OUTPUT`]) draws that one from it. The scene is
+//! kept in front of the composite there, and the pass drawn twice: from the
+//! scene without the interface for the copy, then as the title means it
+//! ([`WithoutInterface`]).
+//!
+//! The copies go to a ring of four textures (six with Frame Warp, which
+//! holds one more frame in flight); a texture is free again once no
+//! recording, submission or present holds its `Arc`. Where no copy is taken
+//! any more they are all let go ([`let_go`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
+    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
-    ID3D12Resource,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATES, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT,
 };
 use windows::core::Interface;
 
-use crate::host::HostList;
+use crate::barriers::{LAYOUT_RENDER_TARGET, LAYOUT_UNDEFINED, WHOLE};
+use crate::host::{HostList, transition};
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
+use crate::resource::HostTexture;
 
 /// The title's interface composite where the interface is no plane of the
 /// present: one triangle that blends the interface target over the
@@ -37,115 +61,114 @@ use crate::pipeline::host::HostPipeline;
 /// blake3's first 16 hex digits).
 pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
-/// The title's HDR10 output pass: one of these pixel shaders encodes the frame's colour, interface composited,
-/// as PQ into the texture it presents.
-pub(crate) const PQ_OUTPUT: [&str; 2] = ["76cf21306691cd0c", "6c948c6e56430fb7"];
+/// Its interface composite under HDR10: it blends the interface over the
+/// scene in linear light, in a texture that is not presented.
+const HDR_COMPOSITE: [&str; 2] = ["88f437208de70cbf", "6cf64d35bc433830"];
+/// The output pass behind it: one triangle that draws the scene, encoded
+/// for the display, into the texture presented. A pixel follows from the
+/// same pixel of the scene alone and replaces what was there, so the pass
+/// drawn a second time leaves nothing of the first.
+const HDR_OUTPUT: [&str; 2] = ["8652ce3974dde3c4", "76cf21306691cd0c"];
+
+/// Ring sizes: four copies in flight, six when Frame Warp also reads one.
+const RING: usize = 4;
+const RING_FRAME_WARP: usize = 6;
 
 static WANTED: AtomicBool = AtomicBool::new(false);
 
-/// The draw path only reads the cached capture state.
+/// The draw path only reads the cached capture state ([`update_wanted`]).
 #[inline]
 pub(crate) fn wanted() -> bool {
     WANTED.load(Ordering::Relaxed)
 }
 
-/// Called at startup and when FG requests, running counts, or the proxy change.
-pub(crate) fn update_wanted() {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // Only these infrequent updates take a lock. Read live inputs under it so
-    // an older update cannot publish a stale snapshot over a newer one.
-    static UPDATE: Mutex<()> = Mutex::new(());
-    let _update = lock(&UPDATE);
-    let off = *OFF.get_or_init(|| {
+/// `LARP_FG_HUDLESS=0`: no interface capture at all.
+fn switched_off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
         let off = std::env::var("LARP_FG_HUDLESS")
-            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
         if off {
             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
         }
         off
-    });
-    let needed = hudless_needed(
-        off,
-        crate::dlssfg::generated_each(),
-        crate::dlssfg::native_armed(),
-        crate::slfg::live(),
-        crate::dlssfg::skodar_asked() && crate::skodar::ready(),
-        crate::dlssfg::asked_count(),
-        crate::framewarp::wanted(),
-    );
-    WANTED.store(needed, Ordering::Relaxed);
-}
-
-/// Opt-in gate for direct `BUFFER_UI_COLOR_AND_ALPHA (23)` / `DLSSG.UI` tagging
-/// (`LARP_FG_UI_ALPHA`, default `false` / opt-in `=1`).
-///
-/// Verified contract audit of `INTERFACE_COMPOSITE` (`0602c2384acbb3b2` / `a78d088fa55aa495`):
-/// 1. Alpha convention: as `crate::planes` documents (`SrcBlend = ONE`,
-///    `DestBlend = INV_SRC_ALPHA`, `flags & 2` un-premultiply path), the title
-///    renders interface elements into a cleared UI target with **premultiplied
-///    alpha** (`rgb_premult = rgb_straight * a`). NVIDIA Streamline
-///    `eUIColorAndAlpha` (`23`) + `enableUserInterfaceRecomposition = eTrue`
-///    and native NGX `DLSSG.UI` composite straight-alpha UI (`lerp(hudless,
-///    ui.rgb, ui.a)`), so tagging unconverted premultiplied RGBA darkens
-///    semi-transparent HUD edges unless un-premultiplied first.
-/// 2. Color-space & extent mismatch: under HDR10 PQ / scRGB output or non-4K
-///    targets (`draw::State::native_frontend_viewport`), the title's UI surface
-///    remains 8-bit sRGB and/or `3840x2160` while the backbuffer is 10-bit PQ /
-///    16-bit float at window resolution; furthermore, `draw::State` is
-///    exclusively borrowed under `RecorderGate` at `before_target_draw` time
-///    before `State::prepare` binds graphics descriptor tables.
-/// 3. Consequently, `LARP_FG_UI_ALPHA` defaults to `false` (opt-in `=1`), and
-///    when opted in, only tags verified matching-extent SDR RGBA UI planes.
-pub(crate) fn parse_ui_alpha_enabled(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
-}
-
-#[inline]
-pub(crate) fn ui_alpha_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_ui_alpha_enabled(std::env::var("LARP_FG_UI_ALPHA").ok().as_deref());
-        if on {
-            tracing::info!("hudless: LARP_FG_UI_ALPHA=1, opt-in BUFFER_UI_COLOR_AND_ALPHA (23) / DLSSG.UI recomposition enabled for verified SDR UI planes");
-        }
-        on
     })
 }
 
-/// Returns a verified straight-alpha SDR UI texture matching `shown` (`[w, h]`)
-/// for `BUFFER_UI_COLOR_AND_ALPHA (23)` tagging when `LARP_FG_UI_ALPHA=1`.
-/// On the single-plane `INTERFACE_COMPOSITE` path, the bound SRV is premultiplied-alpha
-/// sRGB under `RecorderGate`, so this returns `None` until an un-premultiplied copy is
-/// submitted; multi-plane `over` UI planes are validated directly in `dlssfg`.
-#[inline]
-pub(crate) fn presented_ui(_shown: &ID3D12Resource, _size: [u32; 2]) -> Option<(Arc<ID3D12Resource>, u32, i32)> {
-    if !ui_alpha_enabled() || crate::hdr::hdr_active() {
-        return None;
-    }
-    None
+/// `LARP_WARP_HUDLESS` (default off): copies are taken for Frame Warp
+/// without a frame generator too. It warps the picture presented and reads
+/// none of them (up to 191 MB, and a copy of the picture a frame, at 4K).
+fn for_warp() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_off(&ON, "LARP_WARP_HUDLESS", "interface capture for Frame Warp alone")
 }
 
-/// Estimated VRAM bytes currently committed in `HUD_TEXTURES` (for 1 Hz `fg_state` telemetry).
-pub(crate) fn estimated_vram_bytes() -> u64 {
-    let slot = lock(&HUD_TEXTURES);
-    let Some(t) = slot.as_ref() else { return 0 };
-    let bpp: u64 = match t.format {
-        9..=14 => 8, // R16G16B16A16_FLOAT
-        _ => 4,      // R8G8B8A8 / B8G8R8A8 / R10G10B10A2
-    };
-    let scratch = lock(&SCRATCH).as_ref().map_or(0, |s| {
-        u64::from(s.size[0]) * u64::from(s.size[1]) * texel_bytes(s.format) * 2 * (s.sets.len() as u64)
-    });
-    u64::from(t.size[0]) * u64::from(t.size[1]) * bpp * (t.textures.len() as u64) + scratch
+/// Recomputes [`wanted`] from the live frame-generation state: DLSS-G /
+/// MFG generating, any frame generation the presenters reported
+/// (`crate::perf_flags::fg_active`) or XeFG, not Frame Warp alone
+/// ([`for_warp`]). Called at every present ([`presented`]) and wherever
+/// frame generation is switched.
+pub(crate) fn update_wanted() {
+    // Only these infrequent updates take a lock. Read live inputs under it so
+    // an older update cannot publish a stale snapshot over a newer one.
+    static UPDATE: Mutex<()> = Mutex::new(());
+    let _update = lock(&UPDATE);
+    let needed = hudless_needed(
+        switched_off(),
+        crate::dlssfg::generated_each(),
+        crate::perf_flags::fg_active() || crate::xefg::on(),
+        crate::framewarp::active() && for_warp(),
+    );
+    if WANTED.swap(needed, Ordering::Relaxed) != needed {
+        tracing::info!(on = needed, "hudless: interface capture for frame generation / Frame Warp");
+    }
+    if textures_idle(needed, output_twice(), lock(&SCENES).is_some()) {
+        let_go();
+    }
 }
 
-fn texel_bytes(format: i32) -> u64 {
-    match format {
-        1..=4 => 16,
-        5..=8 => 12,
-        9..=22 => 8,
-        _ => 4,
+/// Whether nothing fills the capture textures any more: no copy is taken
+/// (`needed`), or HDR10's output pass filled them (there is a `pair` of
+/// [`Scenes`]) and is not drawn `twice` now. A pause of frame generation
+/// changes neither.
+fn textures_idle(needed: bool, twice: bool, pair: bool) -> bool {
+    !needed || (pair && !twice)
+}
+
+/// Lets the capture textures go, up to 265 MB at 4K under HDR10, once what
+/// is submitted now has run. Whoever still records or presents with one
+/// holds it on its own.
+fn let_go() {
+    let textures = lock(&HUD_TEXTURES).take();
+    let submitted = std::mem::take(&mut *lock(&HUD_SUBMITTED));
+    let scenes = lock(&SCENES).take();
+    let kept = std::mem::take(&mut *lock(&KEPT_SCENES));
+    if textures.is_some() || scenes.is_some() {
+        crate::host::retire((textures, submitted, scenes, kept));
     }
+}
+
+/// So many presents in a row without a copy of their frame, and the capture
+/// textures go; the next copy makes them again. More than a map or a menu
+/// mostly stays open. In play the title records HDR10's interface composite
+/// and its output pass where no copy comes of them ([`not_twice`]), and the
+/// textures its start screens filled would be held to the end of the run.
+const PRESENTS_WITHOUT: u32 = 3600;
+
+/// Whether a present, its frame `copied` or not, is the one of a row without
+/// (`row`: how many before it) at which the textures go.
+fn unused_now(row: &AtomicU32, copied: bool) -> bool {
+    if copied {
+        row.store(0, Ordering::Relaxed);
+        return false;
+    }
+    row.fetch_add(1, Ordering::Relaxed) + 1 == PRESENTS_WITHOUT
+}
+
+/// `LARP_FG_HUDLESS_KEEP=1`: the capture textures stay, used or not.
+fn kept_unused() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::renderopt::enabled("LARP_FG_HUDLESS_KEEP"))
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -167,6 +190,10 @@ static HUD_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
+/// Per list recording (the `HostList`'s address and [`HostList::id`]): the
+/// copy it recorded. One copy a list; bounded like [`HUD_PENDING`].
+static LIST_COPIES: Mutex<Vec<(usize, u64, u64)>> = Mutex::new(Vec::new());
+
 /// The textures the copies go to in turn (a present reads one while later
 /// lists may already be recorded), with their size and format.
 struct HudlessTextures {
@@ -176,41 +203,6 @@ struct HudlessTextures {
 }
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
-
-fn unleased<T>(textures: &[Arc<T>]) -> bool {
-    textures.iter().all(|t| Arc::strong_count(t) == 1)
-}
-
-/// Called by the host sweep. Pending, submitted and tagged frames, plus
-/// recording and in-flight lists, each own an Arc while they need a copy.
-pub(crate) fn reclaim_idle_textures() {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var("LARP_IDLE_TEXTURE_RECLAIM").as_deref() != Ok("0")
-    });
-    if !*ON {
-        return;
-    }
-    crate::sharpen::reclaim_idle();
-    if wanted() {
-        return;
-    }
-    let Ok(mut slot) = HUD_TEXTURES.try_lock() else { return };
-    if slot.as_ref().is_some_and(|ring| unleased(&ring.textures)) && !wanted() {
-        let old = slot.take();
-        drop(slot);
-        crate::host::retire(old);
-    }
-}
-
-#[test]
-fn idle_capture_keeps_every_leased_texture() {
-    let ring = [Arc::new(1), Arc::new(2)];
-    let recording = ring[1].clone();
-    assert!(!unleased(&ring));
-    drop(recording);
-    assert!(unleased(&ring));
-}
-
 
 // Since the last line about it (every ten seconds): copies recorded,
 // presents tagged with one, presents with frame generation on that had
@@ -229,10 +221,47 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A list's recording, as [`LIST_COPIES`] keys it.
+fn recording(list: &HostList) -> (usize, u64) {
+    (std::ptr::from_ref(list) as usize, list.id())
+}
+
+/// The copy `list` recorded in this recording (0: none).
+pub(crate) fn recorded(list: &HostList) -> u64 {
+    let key = recording(list);
+    lock(&LIST_COPIES).iter().find(|e| (e.0, e.1) == key).map_or(0, |e| e.2)
+}
+
+fn mark_recorded(list: &HostList, id: u64) {
+    let (at, list_id) = recording(list);
+    let mut copies = lock(&LIST_COPIES);
+    // A list reset without submission or discard leaves its entry behind;
+    // keep the newest few only.
+    copies.retain(|e| e.0 != at && id.saturating_sub(e.2) < 16);
+    copies.push((at, list_id, id));
+}
+
+fn take_recorded(list: &HostList) -> u64 {
+    let key = recording(list);
+    let mut copies = lock(&LIST_COPIES);
+    copies.iter().position(|e| (e.0, e.1) == key).map_or(0, |i| copies.swap_remove(i).2)
+}
+
+/// `list` is submitted: its copy, if it recorded one, goes to the presents
+/// ([`submitted`]). From `crate::host` at submission, in submission order.
+pub(crate) fn list_submitted(list: &HostList) {
+    submitted(take_recorded(list));
+}
+
+/// `list` is reset or dropped without submission: its copy is dropped
+/// ([`discarded`]).
+pub(crate) fn list_discarded(list: &HostList) {
+    discarded(take_recorded(list));
+}
+
 /// What the card's time in the copy [`before_target_draw`] records goes
 /// under (`crate::cardzones`): the draw behind it takes a mark of its own.
-pub(crate) const CARD_COPY: &str =
-    "layer: frame generation's copy of the colour without the interface";
+pub(crate) const CARD_COPY: &str = "layer: frame generation's copy of the colour without the interface";
 
 /// Before a draw of `pipeline` into `target` alone (no depth), with frame
 /// generation: if `target` is a texture the title presents and the draw is
@@ -245,104 +274,80 @@ pub(crate) const CARD_COPY: &str =
 /// each with their shader hashes: the interface is in the copy if one of
 /// them draws it before the composite, and the hashes say whether the
 /// composite's are [`INTERFACE_COMPOSITE`]'s.
+///
+/// Some: the draw is HDR10's output pass, about to draw the frame without
+/// the interface. [`WithoutInterface::copied`] and the same draw once more
+/// are to follow it.
 pub(crate) fn before_target_draw(
     list: &HostList,
     target: This,
     pipeline: &HostPipeline,
     triangle: bool,
-) -> Option<PqReplay> {
+) -> Option<WithoutInterface> {
+    if !wanted() {
+        return None;
+    }
     let texture = crate::resource::host_resource(target)?;
     let shown = texture.as_raw() as usize;
     let hashes = || pipeline.stages.iter().map(|s| s.shader.hash.as_str());
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown) {
-        if triangle && crate::hdr::hdr_active() && names_all(hashes(), &INTERFACE_COMPOSITE) && list.hudless() == 0 {
-            capture_before_interface(list, target);
+        if output_twice() && names(hashes(), &HDR_COMPOSITE) {
+            keep_scene(list, target);
         }
         return None;
     }
-    let composite = triangle && names_all(hashes(), &INTERFACE_COMPOSITE);
+    let composite = triangle && is_composite(hashes());
     if !composite {
-        if crate::hdr::hdr_active() && list.hudless() == 0 && names_any(hashes(), &PQ_OUTPUT) {
-            let replay = replay_pq_output(list, target, shown);
-            if replay.is_some() {
-                return replay;
-            }
+        if triangle
+            && output_twice()
+            && names(hashes(), &HDR_OUTPUT)
+            && let Some(without) = without_interface(list, target)
+        {
+            return Some(without);
         }
         HUD_COUNTS[HUD_OTHERS].fetch_add(1, Ordering::Relaxed);
-        static SEEN_FULL: AtomicBool = AtomicBool::new(false);
-        if !SEEN_FULL.load(Ordering::Relaxed) {
-            static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-            let key = std::ptr::from_ref(pipeline) as usize;
-            let mut seen = lock(&SEEN);
-            if seen.len() < 24 {
-                if !seen.contains(&key) {
-                    seen.push(key);
-                    let hashes: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
-                    tracing::info!(
-                        pipeline = %pipeline.name,
-                        state = %pipeline.state,
-                        triangle,
-                        hashes = ?hashes,
-                        after_the_copy_in_its_list = list.hudless() != 0,
-                        "frame generation: this pipeline draws into the texture the title presents (the scene's \
-                         composite does; an interface drawn here before the interface composite would be in the \
-                         colour without the interface)"
-                    );
-                }
-                if seen.len() >= 24 {
-                    SEEN_FULL.store(true, Ordering::Relaxed);
-                }
-            } else {
-                SEEN_FULL.store(true, Ordering::Relaxed);
-            }
-        }
+        name_other_pipeline(list, pipeline, triangle);
         return None;
     }
     HUD_COUNTS[HUD_COMPOSITES].fetch_add(1, Ordering::Relaxed);
-    if list.hudless() != 0 {
+    if recorded(list) != 0 {
         HUD_COUNTS[HUD_AGAIN].fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
     // The target's host copy and the layout it is in at this point of the
     // list's recording: the copy's barriers bracket from and back to it.
     let host_texture = crate::resource::host_copy(target)?;
-    let Some(layout) = flush_before_layout(|| crate::barriers::flush(list), || list.layout_now(&host_texture)) else {
+    // SAFETY: a live texture.
+    let desc = unsafe { texture.GetDesc() };
+    let layout = (desc.MipLevels == 1 && desc.DepthOrArraySize == 1)
+        .then(|| list.layout_of_now(&host_texture, 0))
+        .flatten();
+    let Some(layout) = layout else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(
-                "frame generation: the presented texture has more than one subresource; no colour without \
-                 the interface is copied for it (said once)"
+                "frame generation: the presented texture has more than one subresource or no known layout; no \
+                 colour without the interface is copied for it (said once)"
             );
         }
         return None;
     };
+    let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
     let copy = hudless_texture(texture, id)?;
     crate::cardzones::own(list, CARD_COPY);
     // To a layout that holds the copy's read, the copy, back to the layout
     // the draw's own preparation finds it in.
-    let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
-    list.mark_work();
-    crate::barriers::record_textures7(&list.list7, std::slice::from_ref(&to));
+    let [to, back] =
+        crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
+    crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
     // SAFETY: an open list; the source is in a copy-source layout in it,
     // ours is a copy's destination; same size, one level, formats of one
     // family.
     unsafe { list.list.CopyResource(copy.as_ref(), texture) };
-    crate::barriers::record_textures7(&list.list7, std::slice::from_ref(&back));
-    list.hold(Box::new(copy.clone()));
-    // The host copy outlives the title's release of its resource until the
-    // list has run.
-    list.hold(Box::new(host_texture));
-    let mut pending = lock(&HUD_PENDING);
-    pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, texture: copy });
-    drop(pending);
-    list.mark_hudless(id);
-    HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
+    crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
+    keep_copy(list, id, copy, host_texture);
     static ONCE: AtomicBool = AtomicBool::new(false);
     if !ONCE.swap(true, Ordering::Relaxed) {
-        // SAFETY: a live texture.
-        let desc = unsafe { texture.GetDesc() };
         tracing::info!(
             width = desc.Width,
             height = desc.Height,
@@ -356,202 +361,323 @@ pub(crate) fn before_target_draw(
     None
 }
 
-fn names_all<'a>(hashes: impl Iterator<Item = &'a str> + Clone, wanted: &[&str]) -> bool {
-    wanted.iter().all(|w| hashes.clone().any(|h| h == *w))
+/// `list` has recorded copy `id`, `copy`, of `presented`: it goes to the
+/// present behind the list's submission.
+fn keep_copy(list: &HostList, id: u64, copy: Arc<ID3D12Resource>, presented: Arc<HostTexture>) {
+    let target = presented.texture.as_raw() as usize;
+    list.hold(Box::new(copy.clone()));
+    // The host copy outlives the title's release of its resource until the
+    // list has run.
+    list.hold(Box::new(presented));
+    let mut pending = lock(&HUD_PENDING);
+    pending.retain(|c| id.saturating_sub(c.id) < 16);
+    pending.push(Copied { id, target, texture: copy });
+    drop(pending);
+    mark_recorded(list, id);
+    HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
 }
 
-fn names_any<'a>(mut hashes: impl Iterator<Item = &'a str>, wanted: &[&str]) -> bool {
-    hashes.any(|h| wanted.contains(&h))
+/// Whether HDR10's output pass is drawn twice: only for a frame generator
+/// that takes the copy (Frame Warp has no use for it without one). Not with
+/// neural rendering: what is shown then is the model's picture of the frame
+/// with the interface, and the one without it would be unlike it all over.
+fn output_twice() -> bool {
+    crate::hdr::hdr_active() && crate::dlssfg::generated_each() != 0 && !crate::dlss::nr::asked()
 }
 
-struct Scratch {
-    before: ID3D12Resource,
+/// Two textures like the scene HDR10's output pass draws: as it is without
+/// the interface, and with it while the pass draws it without. One pair for
+/// all lists: each writes them before it reads them, on the one graphics
+/// queue, and leaves them in the state a copy writes in.
+struct Scenes {
+    size: [u32; 2],
+    format: i32,
+    without: ID3D12Resource,
     with: ID3D12Resource,
 }
 
-struct ScratchSets {
-    size: [u32; 2],
-    format: i32,
-    sets: Vec<Arc<Scratch>>,
-}
+static SCENES: Mutex<Option<Arc<Scenes>>> = Mutex::new(None);
 
-static SCRATCH: Mutex<Option<ScratchSets>> = Mutex::new(None);
-const SCRATCH_SETS: usize = 4;
-
-struct BeforeInterface {
-    list: u64,
-    target: Arc<crate::resource::HostTexture>,
-    scratch: Arc<Scratch>,
-}
-
-static BEFORE_INTERFACE: Mutex<Vec<BeforeInterface>> = Mutex::new(Vec::new());
-
-fn scratch(target: &ID3D12Resource) -> Option<Arc<Scratch>> {
-    let desc = unsafe { target.GetDesc() };
-    let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && desc.DepthOrArraySize == 1
-        && desc.MipLevels == 1
-        && desc.SampleDesc.Count == 1;
-    if !plain {
+fn scenes(scene: &ID3D12Resource) -> Option<Arc<Scenes>> {
+    // SAFETY: a live texture.
+    let desc = unsafe { scene.GetDesc() };
+    if !plain(&desc) {
         return None;
     }
-    let size = [desc.Width as u32, desc.Height];
-    let mut slot = lock(&SCRATCH);
-    if slot.as_ref().is_none_or(|s| s.size != size || s.format != desc.Format.0) {
-        *slot = Some(ScratchSets { size, format: desc.Format.0, sets: Vec::new() });
-    }
-    let sets = &mut slot.as_mut()?.sets;
-    if let Some(free) = sets.iter().find(|s| Arc::strong_count(s) == 1) {
-        return Some(free.clone());
-    }
-    if sets.len() >= SCRATCH_SETS {
-        HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
-        return None;
+    let (size, format) = ([desc.Width as u32, desc.Height], desc.Format.0);
+    let mut slot = lock(&SCENES);
+    if let Some(made) = slot.as_ref().filter(|s| (s.size, s.format) == (size, format)) {
+        return Some(made.clone());
     }
     let mut ours = desc;
     ours.Flags = D3D12_RESOURCE_FLAG_NONE;
     ours.Alignment = 0;
-    let make = || crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST);
-    let made = Arc::new(Scratch { before: make()?, with: make()? });
-    sets.push(made.clone());
+    let make = || make_texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST);
+    // (The pair before lives on with the lists that hold it.)
+    let made = Arc::new(Scenes { size, format, without: make()?, with: make()? });
+    *slot = Some(made.clone());
     Some(made)
 }
 
-fn capture_before_interface(list: &HostList, target: This) {
-    let Some(host_texture) = crate::resource::host_copy(target) else { return };
-    let layout = flush_before_layout(|| crate::barriers::flush(list), || list.layout_now(&host_texture));
-    let Some(layout) = layout.filter(|&l| l != crate::barriers::LAYOUT_UNDEFINED) else { return };
-    let Some(scratch) = scratch(&host_texture.texture) else { return };
+/// The scene a list kept in front of the interface composite
+/// ([`keep_scene`]), for the output pass behind it in the same list.
+struct KeptScene {
+    list: (usize, u64),
+    scene: Arc<HostTexture>,
+    scenes: Arc<Scenes>,
+}
+
+static KEPT_SCENES: Mutex<Vec<KeptScene>> = Mutex::new(Vec::new());
+
+/// Before HDR10's interface composite draws into `target`: the scene in it
+/// is copied.
+fn keep_scene(list: &HostList, target: This) {
+    let Some(scene) = crate::resource::host_copy(target) else { return };
+    let at = recording(list);
+    // Drawn in pieces, the first of them finds the scene without any.
+    if lock(&KEPT_SCENES).iter().any(|k| k.list == at && Arc::ptr_eq(&k.scene, &scene)) {
+        return;
+    }
+    let layout = list.layout_of_now(&scene, 0);
+    if layout != Some(LAYOUT_RENDER_TARGET) {
+        return not_twice("the interface composite's target", layout);
+    }
+    let Some(scenes) = scenes(&scene.texture) else { return };
     crate::cardzones::own(list, CARD_COPY);
-    list.mark_work();
-    copy_out(list, &host_texture.texture, layout, &scratch.before);
-    list.hold(Box::new(scratch.clone()));
-    list.hold(Box::new(host_texture.clone()));
-    let id = list.id();
-    let mut captured = lock(&BEFORE_INTERFACE);
-    captured.retain(|c| c.list != id);
-    if captured.len() >= 2 {
-        captured.remove(0);
+    copy_out(list, &scene.texture, LAYOUT_RENDER_TARGET, &scenes.without);
+    list.hold(Box::new(scenes.clone()));
+    list.hold(Box::new(scene.clone()));
+    let mut kept = lock(&KEPT_SCENES);
+    kept.retain(|k| k.list != at);
+    if kept.len() >= 4 {
+        kept.remove(0);
     }
-    captured.push(BeforeInterface { list: id, target: host_texture.clone(), scratch });
-    drop(captured);
-    static ONCE: AtomicBool = AtomicBool::new(false);
-    if !ONCE.swap(true, Ordering::Relaxed) {
-        let desc = unsafe { host_texture.texture.GetDesc() };
-        tracing::info!(
-            width = desc.Width,
-            height = desc.Height,
-            format = desc.Format.0,
-            "frame generation: HDR10, the interface composite's target is copied before the interface for the \
-             PQ output pass to draw the colour without it (first time)"
-        );
-    }
+    kept.push(KeptScene { list: at, scene, scenes });
 }
 
-fn copy_out(list: &HostList, texture: &ID3D12Resource, layout: u32, into: &ID3D12Resource) {
-    let [to, back] =
-        crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
-    crate::barriers::record_textures7(&list.list7, std::slice::from_ref(&to));
-    unsafe { list.list.CopyResource(into, texture) };
-    crate::barriers::record_textures7(&list.list7, std::slice::from_ref(&back));
-}
-
-fn copy_in(list: &HostList, texture: &ID3D12Resource, layout: u32, from: &ID3D12Resource) {
-    use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COPY_DEST, WHOLE, around};
-    let [to, back] = around(texture, WHOLE, layout, ACCESS_COPY_DEST);
-    let [from_to, from_back] = around(from, WHOLE, LAYOUT_COPY_DEST, ACCESS_COPY_SOURCE);
-    crate::barriers::record_textures7(&list.list7, &[to, from_to]);
-    unsafe { list.list.CopyResource(texture, from) };
-    crate::barriers::record_textures7(&list.list7, &[back, from_back]);
-}
-
-/// An HDR10 PQ output pass about to draw from its source holding the colour without the interface.
-pub(crate) struct PqReplay {
+/// HDR10's output pass, drawn without the interface for the copy.
+pub(crate) struct WithoutInterface {
     id: u64,
-    shown: usize,
-    presented: Arc<crate::resource::HostTexture>,
     copy: Arc<ID3D12Resource>,
-    target: Arc<crate::resource::HostTexture>,
+    presented: Arc<HostTexture>,
+    scene: Arc<HostTexture>,
+    /// The layout the pass reads the scene in.
     layout: u32,
-    scratch: Arc<Scratch>,
+    scenes: Arc<Scenes>,
 }
 
-fn replay_pq_output(list: &HostList, target: This, shown: usize) -> Option<PqReplay> {
-    let id_of_list = list.id();
-    let captured = {
-        let mut captured = lock(&BEFORE_INTERFACE);
-        let at = captured.iter().position(|c| c.list == id_of_list);
-        at.map(|i| captured.swap_remove(i))
+/// Before HDR10's output pass draws into `target`, the texture presented:
+/// where its list kept the scene, the scene is put back to how it was
+/// without the interface.
+fn without_interface(list: &HostList, target: This) -> Option<WithoutInterface> {
+    let at = recording(list);
+    let KeptScene { scene, scenes, .. } = {
+        let mut kept = lock(&KEPT_SCENES);
+        let i = kept.iter().position(|k| k.list == at)?;
+        kept.swap_remove(i)
     };
-    let Some(captured) = captured else {
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
-                "frame generation: HDR10, the PQ output pass draws in a list with no copy of the interface \
-                 composite's target before the interface; no colour without the interface (said once)"
-            );
-        }
+    if recorded(list) != 0 {
+        return None;
+    }
+    let presented = crate::resource::host_copy(target)?;
+    let drawn = list.layout_of_now(&presented, 0);
+    if drawn != Some(LAYOUT_RENDER_TARGET) {
+        not_twice("the texture presented", drawn);
+        return None;
+    }
+    // The list took it out of the layout it was drawn in to be read here.
+    let read = list.layout_of_now(&scene, 0);
+    let Some(layout) = read.filter(|&l| l != LAYOUT_RENDER_TARGET && l != LAYOUT_UNDEFINED) else {
+        not_twice("the scene the output pass reads", read);
         return None;
     };
-    let presented = crate::resource::host_copy(target)?;
-    let layout = flush_before_layout(|| crate::barriers::flush(list), || list.layout_now(&captured.target));
-    let layout = layout.filter(|&l| l != crate::barriers::LAYOUT_UNDEFINED)?;
     let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
     let copy = hudless_texture(&presented.texture, id)?;
     crate::cardzones::own(list, CARD_COPY);
-    list.mark_work();
-    copy_out(list, &captured.target.texture, layout, &captured.scratch.with);
-    copy_in(list, &captured.target.texture, layout, &captured.scratch.before);
+    copy_out(list, &scene.texture, layout, &scenes.with);
+    copy_in(list, &scene.texture, layout, &scenes.without);
     static ONCE: AtomicBool = AtomicBool::new(false);
     if !ONCE.swap(true, Ordering::Relaxed) {
         tracing::info!(
-            "frame generation: HDR10, the PQ output pass draws the colour without the interface for a copy, \
-             then again with it (first time)"
+            "frame generation: HDR10: the title's output pass is drawn without the interface for a copy, then as \
+             it is (first time)"
         );
     }
-    Some(PqReplay { id, shown, presented, copy, target: captured.target, layout, scratch: captured.scratch })
+    Some(WithoutInterface { id, copy, presented, scene, layout, scenes })
 }
 
-impl PqReplay {
-    /// Copies the pass's output when `drawn`, gives its source the interface back, then has `redraw` draw it again.
-    pub(crate) fn finish(self, list: &HostList, drawn: bool, redraw: impl FnOnce()) {
-        crate::barriers::flush(list);
-        list.mark_work();
-        let layout = list.layout_now(&self.presented).filter(|&l| l != crate::barriers::LAYOUT_UNDEFINED);
-        if drawn && let Some(layout) = layout {
-            copy_out(list, &self.presented.texture, layout, &self.copy);
-            list.hold(Box::new(self.copy.clone()));
-            list.hold(Box::new(self.presented.clone()));
-            let mut pending = lock(&HUD_PENDING);
-            pending.retain(|c| self.id.saturating_sub(c.id) < 16);
-            pending.push(Copied { id: self.id, target: self.shown, texture: self.copy });
-            drop(pending);
-            list.mark_hudless(self.id);
-            HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
-        }
-        copy_in(list, &self.target.texture, self.layout, &self.scratch.with);
-        list.hold(Box::new(self.scratch));
-        list.hold(Box::new(self.target));
-        if drawn {
-            redraw();
+impl WithoutInterface {
+    /// Behind the draw without the interface: what it drew is copied, and
+    /// the scene has the interface again for the same draw once more.
+    pub(crate) fn copied(self, list: &HostList) {
+        copy_out(list, &self.presented.texture, LAYOUT_RENDER_TARGET, &self.copy);
+        copy_in(list, &self.scene.texture, self.layout, &self.scenes.with);
+        keep_copy(list, self.id, self.copy, self.presented);
+    }
+}
+
+/// Says once why the output pass is not drawn twice: a texture of its is in
+/// no layout that fits its use, so its barriers are not all known here.
+fn not_twice(what: &str, layout: Option<u32>) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            ?layout,
+            "frame generation: HDR10: {what} is in no layout that fits its use; no colour without the interface \
+             (said once)"
+        );
+    }
+}
+
+/// Copies `texture`, in `layout` at this point of `list`, to `ours`, in the
+/// state a copy writes in.
+fn copy_out(list: &HostList, texture: &ID3D12Resource, layout: u32, ours: &ID3D12Resource) {
+    let [to, back] = crate::barriers::around(texture, WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
+    crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
+    // SAFETY: an open list; both in a copy's layouts in it; same size, one
+    // level, formats of one family.
+    unsafe { list.list.CopyResource(ours, texture) };
+    crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
+}
+
+/// Copies `ours`, in the state a copy writes in and left in it, over
+/// `texture`, in `layout` at this point of `list`.
+fn copy_in(list: &HostList, texture: &ID3D12Resource, layout: u32, ours: &ID3D12Resource) {
+    let [to, back] = crate::barriers::around(texture, WHOLE, layout, crate::barriers::ACCESS_COPY_DEST);
+    crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
+    // SAFETY: as in `copy_out`.
+    unsafe {
+        list.list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        list.list.CopyResource(texture, ours);
+        list.list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+    }
+    crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
+}
+
+/// Whether the shader hashes of a pipeline name both of `pair`'s.
+fn names<'a>(hashes: impl Iterator<Item = &'a str> + Clone, pair: &[&str; 2]) -> bool {
+    pair.iter().all(|want| hashes.clone().any(|h| h == *want))
+}
+
+/// Whether the shader hashes of a pipeline name both of
+/// [`INTERFACE_COMPOSITE`]'s.
+fn is_composite<'a>(hashes: impl Iterator<Item = &'a str> + Clone) -> bool {
+    names(hashes, &INTERFACE_COMPOSITE)
+}
+
+/// Names a pipeline other than the composite that draws into a presented
+/// texture, once each, up to 24 of them.
+fn name_other_pipeline(list: &HostList, pipeline: &HostPipeline, triangle: bool) {
+    static SEEN_FULL: AtomicBool = AtomicBool::new(false);
+    if SEEN_FULL.load(Ordering::Relaxed) {
+        return;
+    }
+    static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    let key = std::ptr::from_ref(pipeline) as usize;
+    let mut seen = lock(&SEEN);
+    if seen.len() >= 24 {
+        SEEN_FULL.store(true, Ordering::Relaxed);
+        return;
+    }
+    if !seen.contains(&key) {
+        seen.push(key);
+        let hashes: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
+        tracing::info!(
+            pipeline = %pipeline.name,
+            state = %pipeline.state,
+            triangle,
+            hashes = ?hashes,
+            after_the_copy_in_its_list = recorded(list) != 0,
+            "frame generation: this pipeline draws into the texture the title presents (the scene's \
+             composite does; an interface drawn here before the interface composite would be in the \
+             colour without the interface)"
+        );
+    }
+    if seen.len() >= 24 {
+        SEEN_FULL.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The swap chain formats a presented texture can be copied into: its own
+/// family's (`crate::host` `swap_format`).
+fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    Some(match format.0 {
+        27..=32 => DXGI_FORMAT_R8G8B8A8_UNORM,
+        87 | 90 | 91 => DXGI_FORMAT_B8G8R8A8_UNORM,
+        23..=25 => DXGI_FORMAT_R10G10B10A2_UNORM,
+        9..=14 => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        _ => return None,
+    })
+}
+
+/// A texture of ours like `desc`, in `state`, counted as frame generation's.
+fn make_texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
+    let host = crate::host::host()?;
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation of a texture.
+    match unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) } {
+        Ok(()) => made.inspect(|t| crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, t)),
+        Err(e) => {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    error = %e,
+                    width = desc.Width,
+                    height = desc.Height,
+                    format = desc.Format.0,
+                    "frame generation: a texture for the colour without the interface could not be made (said once)"
+                );
+            }
+            None
         }
     }
+}
+
+/// How many capture textures the ring holds at most.
+fn ring_len() -> usize {
+    if crate::framewarp::active() { RING_FRAME_WARP } else { RING }
+}
+
+/// `LARP_HUDLESS_RING_GROWS` (default on): a capture texture is made only
+/// where all before it are in use, so that there are as many as frames in
+/// flight need (32 MB each at 4K). Off: the whole ring at its first copy.
+fn ring_grows() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_HUDLESS_RING_GROWS", "frame generation's capture textures made as needed")
+}
+
+/// How many textures to make where none of the `made` ones is free and the
+/// ring holds `most`.
+const fn to_make(made: usize, most: usize, grows: bool) -> usize {
+    let left = most.saturating_sub(made);
+    if grows && left != 0 { 1 } else { left }
+}
+
+/// The first of `textures`, from `id` on, that no recording, submission or
+/// present holds (its `Arc` is ours alone).
+fn free_slot<T>(textures: &[Arc<T>], id: u64) -> Option<usize> {
+    let n = textures.len();
+    (0..n).map(|i| (id as usize).wrapping_add(i) % n).find(|&pick| Arc::strong_count(&textures[pick]) == 1)
+}
+
+/// A 2D texture of one level, slice and sample.
+fn plain(desc: &D3D12_RESOURCE_DESC) -> bool {
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.DepthOrArraySize == 1
+        && desc.MipLevels == 1
+        && desc.SampleDesc.Count == 1
 }
 
 /// One of the capture textures the colour without the interface is copied to
 /// (the first of them, from `id` on, that no pending or submitted copy
 /// still names), made like `target` in the swap chain's format; `None` if
-/// `target` is no plain 2D texture of a format that is shown, or all four
-/// are in use.
+/// `target` is no plain 2D texture of a format that is shown, or all are in
+/// use.
 fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<Arc<ID3D12Resource>> {
     // SAFETY: a live texture.
     let desc = unsafe { target.GetDesc() };
-    let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && desc.DepthOrArraySize == 1
-        && desc.MipLevels == 1
-        && desc.SampleDesc.Count == 1;
-    let format = crate::host::swap_format(desc.Format).filter(|_| plain);
-    let Some(format) = format else {
+    let Some(format) = swap_format(desc.Format).filter(|_| plain(&desc)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(
@@ -567,57 +693,30 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<Arc<ID3D12Resourc
     let size = [desc.Width as u32, desc.Height];
     let mut slot = lock(&HUD_TEXTURES);
     if slot.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
+        // Textures of the old ring still leased stay alive through their Arcs.
+        *slot = Some(HudlessTextures { size, format: format.0, textures: Vec::new() });
+    }
+    let textures = &mut slot.as_mut()?.textures;
+    // Recording, GPU submission, and tagging each keep a lease on the slot.
+    let mut free = free_slot(textures, id);
+    if free.is_none() {
         let mut ours = desc;
         ours.Format = format;
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
         ours.Alignment = 0;
-        let count = if crate::framewarp::wanted() {
-            6
-        } else if crate::slfg::ready() || crate::dlssfg::skodar_asked() {
-            5
-        } else {
-            4
-        };
-        let textures = (0..count)
-            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST).map(Arc::new))
-            .collect::<Option<Vec<_>>>()?;
-        *slot = Some(HudlessTextures { size, format: format.0, textures });
-    }
-    let textures = &slot.as_ref()?.textures;
-    // Recording, GPU submission, and tagging each keep a lease on the slot.
-    for i in 0..textures.len() {
-        let pick = (id as usize + i) % textures.len();
-        if Arc::strong_count(&textures[pick]) == 1 {
-            return Some(textures[pick].clone());
+        for _ in 0..to_make(textures.len(), ring_len(), ring_grows()) {
+            textures.push(Arc::new(make_texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST)?));
         }
+        free = free_slot(textures, id);
+    }
+    if let Some(pick) = free {
+        return Some(textures[pick].clone());
     }
     HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
     None
 }
 
-pub(crate) fn copy_presented(list: &HostList, shown: &ID3D12Resource) -> u64 {
-    if !wanted() {
-        return 0;
-    }
-    let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
-    let Some(copy) = hudless_texture(shown, id) else { return 0 };
-    unsafe { list.list.CopyResource(copy.as_ref(), shown) };
-    list.hold(Box::new(copy.clone()));
-    let mut pending = lock(&HUD_PENDING);
-    pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown.as_raw() as usize, texture: copy });
-    drop(pending);
-    HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
-    static ONCE: AtomicBool = AtomicBool::new(false);
-    if !ONCE.swap(true, Ordering::Relaxed) {
-        tracing::info!(
-            "frame generation: the colour without the interface is the presented first plane, copied at the \
-             present while the interface is a plane of its own (first time)"
-        );
-    }
-    id
-}
-
+/// A list that recorded copy `id` was reset without submission.
 pub(crate) fn discarded(id: u64) {
     if id != 0 {
         lock(&HUD_PENDING).retain(|copy| copy.id != id);
@@ -644,296 +743,200 @@ pub(crate) fn submitted(id: u64) {
     }
 }
 
+/// The newest copy submitted and not yet presented, whichever texture it
+/// is of, without taking it: for a consumer that only peeks (an overlay,
+/// diagnostics). The lease lasts as long as the returned `Arc`.
+pub(crate) fn latest() -> Option<Arc<ID3D12Resource>> {
+    lock(&HUD_SUBMITTED).last().map(|c| c.texture.clone())
+}
+
+/// Whether frame generation took the copy of the frame being presented.
+static TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// The colour without the interface of the frame about to be presented from
+/// `shown`, a picture of `size` and `format`, taken by frame generation in
+/// front of that present ([`presented`] comes behind it). It is in the state
+/// a copy writes in, and is to be left in it.
+pub(crate) fn take_for_frame(shown: &ID3D12Resource, size: [u32; 2], format: DXGI_FORMAT) -> Option<Arc<ID3D12Resource>> {
+    let shown = shown.as_raw() as usize;
+    let mut submitted = lock(&HUD_SUBMITTED);
+    let at = submitted.iter().position(|c| c.target == shown)?;
+    // SAFETY: a live texture of ours.
+    let desc = unsafe { submitted[at].texture.GetDesc() };
+    if (desc.Width, desc.Height, desc.Format) != (u64::from(size[0]), size[1], format) {
+        return None;
+    }
+    TAKEN.store(true, Ordering::Relaxed);
+    Some(submitted.remove(at).texture)
+}
+
 /// At a present of host texture `shown`: it is one the title presents
 /// ([`SHOWN`]), and the first copy of it submitted since its last present,
 /// if any, is the frame's colour without the interface. Called for every
 /// present, frame generation or not: a copy is never left for a later
 /// frame's present to take.
 pub(crate) fn presented(shown: &ID3D12Resource) -> Option<Arc<ID3D12Resource>> {
+    update_wanted();
     if !wanted() {
+        // Leases of copies no one will take go back to the ring.
+        lock(&HUD_SUBMITTED).clear();
         return None;
     }
     let shown_addr = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
     }
-    let mut submitted = lock(&HUD_SUBMITTED);
-    let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
-    submitted.retain(|c| c.target != shown_addr);
-    if first.is_some() {
-        HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
-    } else if wanted() {
-        HUD_COUNTS[HUD_MISSING].fetch_add(1, Ordering::Relaxed);
-    }
-    // Every ten seconds: where the copies stand.
-    static REPORT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    let mut report = lock(&REPORT);
-    let now = std::time::Instant::now();
-    if report.is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_secs(10)) {
-        *report = Some(now);
-        drop(report);
-        let take = |n: usize| HUD_COUNTS[n].swap(0, Ordering::Relaxed);
-        let (copies, tagged, missing) = (take(HUD_COPIES), take(HUD_TAGGED), take(HUD_MISSING));
-        let (composites, again, others, busy) = (take(HUD_COMPOSITES), take(HUD_AGAIN), take(HUD_OTHERS), take(HUD_BUSY));
-        crate::pacing::unpaced!(
-            debug,
-            copies,
-            tagged,
-            missing,
-            composites,
-            again,
-            others,
-            busy,
-            "frame generation: hudless copies, last ten seconds"
+    let first = {
+        let mut submitted = lock(&HUD_SUBMITTED);
+        let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
+        submitted.retain(|c| c.target != shown_addr);
+        first
+    };
+    let copied = TAKEN.swap(false, Ordering::Relaxed) || first.is_some();
+    HUD_COUNTS[if copied { HUD_TAGGED } else { HUD_MISSING }].fetch_add(1, Ordering::Relaxed);
+    static WITHOUT: AtomicU32 = AtomicU32::new(0);
+    let made = || lock(&HUD_TEXTURES).is_some() || lock(&SCENES).is_some();
+    if unused_now(&WITHOUT, copied) && !kept_unused() && made() {
+        tracing::info!(
+            presents = PRESENTS_WITHOUT,
+            "frame generation: no colour without the interface was copied for so many presents; its textures are let go"
         );
+        let_go();
     }
+    report();
     first.map(|c| c.texture)
 }
 
-#[inline]
-fn hudless_needed(
-    off: bool,
-    generated_each: u32,
-    native_armed: bool,
-    slfg_live: bool,
-    skodar_active: bool,
-    asked_count: u32,
-    framewarp_wanted: bool,
-) -> bool {
-    !off && (generated_each != 0
-        || ((native_armed || slfg_live || skodar_active) && asked_count != 0)
-        || framewarp_wanted)
+/// Every ten seconds: where the copies stand.
+fn report() {
+    static REPORT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut last = lock(&REPORT);
+    let now = std::time::Instant::now();
+    if last.is_some_and(|last| now.duration_since(last) < std::time::Duration::from_secs(10)) {
+        return;
+    }
+    *last = Some(now);
+    drop(last);
+    let take = |n: usize| HUD_COUNTS[n].swap(0, Ordering::Relaxed);
+    let (copies, tagged, missing) = (take(HUD_COPIES), take(HUD_TAGGED), take(HUD_MISSING));
+    let (composites, again, others, busy) = (take(HUD_COMPOSITES), take(HUD_AGAIN), take(HUD_OTHERS), take(HUD_BUSY));
+    tracing::debug!(
+        copies,
+        tagged,
+        missing,
+        composites,
+        again,
+        others,
+        busy,
+        "frame generation: hudless copies, last ten seconds"
+    );
 }
 
+/// Whether interface capture runs: not switched off, and frame generation
+/// generates (`generated_each`), runs by another path (`fg_on`), or Frame
+/// Warp is to have it (`framewarp`).
 #[inline]
-fn flush_before_layout(flush: impl FnOnce(), layout_now: impl FnOnce() -> Option<u32>) -> Option<u32> {
-    flush();
-    layout_now()
+fn hudless_needed(off: bool, generated_each: u32, fg_on: bool, framewarp: bool) -> bool {
+    !off && (generated_each != 0 || fg_on || framewarp)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        HUD_PENDING, INTERFACE_COMPOSITE, PQ_OUTPUT, capture_before_interface, discarded, flush_before_layout,
-        hudless_needed, lock, names_all, names_any, parse_ui_alpha_enabled, replay_pq_output, texel_bytes,
-    };
+    use super::*;
 
     #[test]
-    fn the_interface_composite_needs_both_its_shaders_and_the_pq_output_either() {
-        assert!(names_all(["0602c2384acbb3b2", "a78d088fa55aa495"].into_iter(), &INTERFACE_COMPOSITE));
-        assert!(!names_all(["0602c2384acbb3b2", "76cf21306691cd0c"].into_iter(), &INTERFACE_COMPOSITE));
-        assert!(names_any(["8652aa0000000000", "76cf21306691cd0c"].into_iter(), &PQ_OUTPUT));
-        assert!(names_any(["6c948c6e56430fb7"].into_iter(), &PQ_OUTPUT));
-        assert!(!names_any(["0602c2384acbb3b2", "a78d088fa55aa495"].into_iter(), &PQ_OUTPUT));
+    fn hudless_needed_follows_fg_and_frame_warp_and_respects_off() {
+        assert!(!hudless_needed(false, 0, false, false), "native without FG captures nothing");
+        assert!(hudless_needed(false, 1, false, false));
+        assert!(hudless_needed(false, 0, true, false));
+        assert!(hudless_needed(false, 0, false, true), "LARP_WARP_HUDLESS=1: Frame Warp alone captures");
+        assert!(!hudless_needed(true, 2, true, true), "LARP_FG_HUDLESS=0 always wins");
     }
 
     #[test]
-    fn scratch_texel_sizes_follow_the_format_family() {
-        assert_eq!(texel_bytes(2), 16);
-        assert_eq!(texel_bytes(10), 8);
-        assert_eq!(texel_bytes(24), 4);
-        assert_eq!(texel_bytes(26), 4);
-        assert_eq!(texel_bytes(28), 4);
+    fn interface_composite_needs_both_hashes() {
+        let [a, b] = INTERFACE_COMPOSITE;
+        assert!(is_composite([a, b].into_iter()));
+        assert!(is_composite(["ffff000011112222", b, a].into_iter()));
+        assert!(!is_composite([a].into_iter()));
+        assert!(!is_composite([b, "0602c2384acbb3b3"].into_iter()));
+        assert!(!is_composite(std::iter::empty()));
     }
 
     #[test]
-    fn the_pq_output_draws_the_colour_without_the_interface_for_the_copy_and_presents_it_with() {
-        use std::ptr::{from_ref, null, null_mut};
-        use windows::Win32::Graphics::Direct3D12::*;
-        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
-        use windows::core::{IUnknown, Interface};
-
-        const BEFORE: u32 = 0x1020_3040;
-        const WITH: u32 = 0xA0B0_C0D0;
-        const STALE: u32 = 0x5555_5555;
-        let Some(host) = crate::host::host() else {
-            eprintln!("skip: no D3D12 device");
-            return;
-        };
-        let make = || {
-            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, CreationNodeMask: 1, VisibleNodeMask: 1, ..Default::default() };
-            let desc = D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                Width: 48,
-                Height: 40,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                ..Default::default()
-            };
-            let mut raw = null();
-            assert_eq!(
-                crate::resource::create_committed(
-                    null(),
-                    from_ref(&heap).cast(),
-                    0,
-                    from_ref(&desc).cast(),
-                    D3D12_RESOURCE_STATE_COMMON.0 as u32,
-                    null(),
-                    &crate::resource::PAGEABLE_IIDS[0],
-                    &mut raw,
-                ),
-                crate::object::S_OK
-            );
-            assert!(!raw.is_null());
-            let owner = unsafe { IUnknown::from_raw(raw.cast_mut().cast()) };
-            let copy = crate::resource::host_copy(raw).expect("host texture");
-            (owner, copy)
-        };
-        let source = make();
-        let shown = make();
-        let title = |t: &(IUnknown, std::sync::Arc<crate::resource::HostTexture>)| t.0.as_raw() as crate::object::This;
-        let common = crate::barriers::LAYOUT_COMMON;
-        let list = host.new_list().expect("direct command list");
-        list.mark_work();
-        let footprint = |texture: &ID3D12Resource| {
-            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-            let mut total = 0u64;
-            unsafe {
-                host.device.GetCopyableFootprints(&texture.GetDesc(), 0, 1, 0, Some(&mut footprint), None, None, Some(&mut total));
-            }
-            (footprint, total)
-        };
-        let fill = |texture: &ID3D12Resource, word: u32| {
-            let (footprint, total) = footprint(texture);
-            let (upload, ptr) = list.upload(host, total).expect("upload buffer");
-            let pitch = footprint.Footprint.RowPitch as usize;
-            unsafe {
-                for y in 0..footprint.Footprint.Height as usize {
-                    for x in 0..footprint.Footprint.Width as usize {
-                        ptr.add(footprint.Offset as usize + y * pitch + x * 4).cast::<[u8; 4]>().write_unaligned(word.to_le_bytes());
-                    }
-                }
-            }
-            let dst = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: unsafe { std::mem::transmute_copy(texture) },
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-            };
-            let src = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: unsafe { std::mem::transmute_copy(&upload) },
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-            };
-            let [to, back] =
-                crate::barriers::around(texture, crate::barriers::WHOLE, common, crate::barriers::ACCESS_COPY_DEST);
-            crate::barriers::record_textures7(&list.list7, &[to]);
-            unsafe { list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None) };
-            crate::barriers::record_textures7(&list.list7, &[back]);
-        };
-        let pq_output = || {
-            let [source_to, source_back] = crate::barriers::around(
-                &source.1.texture,
-                crate::barriers::WHOLE,
-                common,
-                crate::barriers::ACCESS_COPY_SOURCE,
-            );
-            let [shown_to, shown_back] =
-                crate::barriers::around(&shown.1.texture, crate::barriers::WHOLE, common, crate::barriers::ACCESS_COPY_DEST);
-            crate::barriers::record_textures7(&list.list7, &[source_to, shown_to]);
-            unsafe { list.list.CopyResource(&shown.1.texture, &source.1.texture) };
-            crate::barriers::record_textures7(&list.list7, &[source_back, shown_back]);
-        };
-        let snapshot = |texture: &ID3D12Resource, layout: u32| {
-            let [to, back] =
-                crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
-            crate::barriers::record_textures7(&list.list7, &[to]);
-            let snap = crate::capture::read_back(&host.device, &list.list, texture).expect("read back");
-            crate::barriers::record_textures7(&list.list7, &[back]);
-            snap
-        };
-
-        fill(&source.1.texture, BEFORE);
-        fill(&shown.1.texture, STALE);
-        capture_before_interface(&list, title(&source));
-        fill(&source.1.texture, WITH);
-        let replay = replay_pq_output(&list, title(&shown), shown.1.texture.as_raw() as usize).expect("a capture in the list");
-        pq_output();
-        replay.finish(&list, true, pq_output);
-        let id = list.hudless();
-        assert_ne!(id, 0, "the list carries the copy of the colour without the interface");
-        let copy = lock(&HUD_PENDING).iter().find(|c| c.id == id).map(|c| c.texture.clone()).expect("pending copy");
-        let snaps = [
-            snapshot(&copy, crate::barriers::LAYOUT_COPY_DEST),
-            snapshot(&shown.1.texture, common),
-            snapshot(&source.1.texture, common),
-        ];
-        list.close();
-        host.execute(&[&list]);
-        unsafe { host.device.GetDeviceRemovedReason() }.expect("device removed");
-        discarded(list.take_hudless());
-        let words = snaps.map(|(buffer, footprint)| {
-            let mut ptr = null_mut();
-            let pitch = footprint.Footprint.RowPitch as usize;
-            let rows = footprint.Footprint.Height as usize;
-            // GetCopyableFootprints omits trailing padding after the last row.
-            let end = footprint.Offset as usize + pitch * (rows - 1) + footprint.Footprint.Width as usize * 4;
-            let range = D3D12_RANGE { Begin: 0, End: end };
-            unsafe { buffer.Map(0, Some(&range), Some(&mut ptr)) }.expect("map read back");
-            let mut words = Vec::new();
-            for y in 0..rows {
-                for x in 0..footprint.Footprint.Width as usize {
-                    let at = footprint.Offset as usize + y * pitch + x * 4;
-                    words.push(u32::from_le_bytes(unsafe { ptr.cast::<u8>().add(at).cast::<[u8; 4]>().read_unaligned() }));
-                }
-            }
-            unsafe { buffer.Unmap(0, None) };
-            words
-        });
-        assert!(words[0].iter().all(|&w| w == BEFORE), "the copy is the output of the colour before the interface");
-        assert!(words[1].iter().all(|&w| w == WITH), "the presented texture is the output of the colour with it");
-        assert!(words[2].iter().all(|&w| w == WITH), "the pass's source gets its interface back");
+    fn the_hdr10_passes_are_told_apart_by_both_their_shaders() {
+        assert!(names(HDR_COMPOSITE.into_iter(), &HDR_COMPOSITE));
+        assert!(names(HDR_OUTPUT.into_iter().rev(), &HDR_OUTPUT));
+        assert!(!names([HDR_COMPOSITE[0], HDR_OUTPUT[1]].into_iter(), &HDR_COMPOSITE));
+        assert!(!names(HDR_OUTPUT.into_iter(), &HDR_COMPOSITE));
+        assert!(!is_composite(HDR_COMPOSITE.into_iter()), "its target is not the texture presented");
     }
 
     #[test]
-    fn hudless_needed_enables_capture_for_skodar_first_frame_map_pause_and_respects_off() {
-        // Skodar ready + FG requested enables HUDLess before generated_each becomes non-zero.
-        assert!(hudless_needed(false, 0, false, false, true, 1, false));
-        // Skodar ready with asked_count == 0 keeps HUDLess off.
-        assert!(!hudless_needed(false, 0, false, false, true, 0, false));
-        // Native FG paused on Map Screen (generated_each == 0, native_armed == true, asked_count > 0) keeps HUDLess armed!
-        assert!(hudless_needed(false, 0, true, false, false, 3, false));
-        assert!(!hudless_needed(false, 0, true, false, false, 0, false));
-        // Streamline live + asked_count > 0 enables HUDLess.
-        assert!(hudless_needed(false, 0, false, true, false, 2, false));
-        // Frame Warp enables HUDLess even with FG off.
-        assert!(hudless_needed(false, 0, false, false, false, 0, true));
-        // Explicit LARP_FG_HUDLESS=0 override always disables capture.
-        assert!(!hudless_needed(true, 2, true, true, true, 2, true));
-    }
-
-    #[test]
-    fn ui_alpha_defaults_off_until_explicitly_opted_in() {
-        assert!(!parse_ui_alpha_enabled(None));
-        assert!(!parse_ui_alpha_enabled(Some("")));
-        assert!(!parse_ui_alpha_enabled(Some("0")));
-        assert!(!parse_ui_alpha_enabled(Some("false")));
-        assert!(!parse_ui_alpha_enabled(Some("auto")));
-        for truthy in ["1", " true ", "ON", "yes"] {
-            assert!(parse_ui_alpha_enabled(Some(truthy)), "{truthy}");
+    fn capture_textures_go_only_where_nothing_fills_them() {
+        for (twice, pair) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert!(textures_idle(false, twice, pair), "no copy is wanted");
         }
+        assert!(textures_idle(true, false, true), "HDR10 alone filled them, and does no more");
+        assert!(!textures_idle(true, false, false), "the interface composite fills them");
+        assert!(!textures_idle(true, true, true));
+        assert!(!textures_idle(true, true, false), "HDR10 is about to");
     }
 
     #[test]
-    fn hudless_flushes_buffered_barriers_before_reading_layout() {
-        use std::cell::{Cell, RefCell};
-        let has_pending = Cell::new(true);
-        let events = RefCell::new(Vec::new());
-        let layout = flush_before_layout(
-            || {
-                assert!(has_pending.get());
-                has_pending.set(false);
-                events.borrow_mut().push("flush");
-            },
-            || {
-                assert!(!has_pending.get(), "hudless read layout_now while pending barriers were buffered");
-                events.borrow_mut().push("layout_now");
-                Some(4)
-            },
-        );
-        assert_eq!(layout, Some(4));
-        assert!(!has_pending.get());
-        assert_eq!(*events.borrow(), vec!["flush", "layout_now"]);
+    fn unused_capture_textures_go_once_a_row_of_presents_had_no_copy() {
+        let row = AtomicU32::new(0);
+        let goes = |copied| unused_now(&row, copied);
+        assert!((1..PRESENTS_WITHOUT).all(|_| !goes(false)));
+        assert!(!goes(true), "a copy starts the row again");
+        assert!((1..PRESENTS_WITHOUT).all(|_| !goes(false)));
+        assert!(goes(false));
+        assert!((0..2 * PRESENTS_WITHOUT).all(|_| !goes(false)), "once a row");
+    }
+
+    #[test]
+    fn swap_formats_map_to_their_family() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        assert_eq!(swap_format(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB), Some(DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert_eq!(swap_format(DXGI_FORMAT_B8G8R8A8_TYPELESS), Some(DXGI_FORMAT_B8G8R8A8_UNORM));
+        assert_eq!(swap_format(DXGI_FORMAT_R10G10B10A2_TYPELESS), Some(DXGI_FORMAT_R10G10B10A2_UNORM));
+        assert_eq!(swap_format(DXGI_FORMAT_R16G16B16A16_FLOAT), Some(DXGI_FORMAT_R16G16B16A16_FLOAT));
+        assert_eq!(swap_format(DXGI_FORMAT_D32_FLOAT), None);
+    }
+
+    #[test]
+    fn the_ring_grows_by_one_only_when_all_of_it_is_leased() {
+        let mut ring: Vec<Arc<u8>> = Vec::new();
+        let mut leases = Vec::new();
+        for id in 0..10 {
+            if free_slot(&ring, id).is_none() {
+                assert_eq!(to_make(ring.len(), RING, true), 1);
+                ring.push(Arc::new(id as u8));
+            }
+            leases.push(ring[free_slot(&ring, id).unwrap()].clone());
+            // Two frames in flight behind the one recorded.
+            if leases.len() == 3 {
+                leases.remove(0);
+            }
+        }
+        assert_eq!(ring.len(), 3);
+        assert_eq!(to_make(RING, RING, true), 0, "never more than the ring holds");
+        assert_eq!(to_make(RING_FRAME_WARP, RING, true), 0, "Frame Warp went off");
+        assert_eq!(to_make(0, RING_FRAME_WARP, false), RING_FRAME_WARP, "off: all at once");
+    }
+
+    #[test]
+    fn ring_slots_are_leased_by_arc_and_rotate_from_the_id() {
+        let ring: Vec<Arc<u8>> = (0..RING as u8).map(Arc::new).collect();
+        assert_eq!(free_slot(&ring, 0), Some(0));
+        assert_eq!(free_slot(&ring, 5), Some(1));
+        let held: Vec<_> = ring.iter().take(3).cloned().collect();
+        assert_eq!(free_slot(&ring, 0), Some(3), "leased slots are skipped");
+        let last = ring[3].clone();
+        assert_eq!(free_slot(&ring, 0), None, "all leased: busy");
+        drop(held);
+        drop(last);
+        assert_eq!(free_slot(&ring, 2), Some(2));
+        assert_eq!(RING_FRAME_WARP, 6);
     }
 }

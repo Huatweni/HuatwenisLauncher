@@ -21,59 +21,52 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
+pub mod callhook;
 mod console_insn;
 mod crash;
-mod detour;
-mod fixup_miss;
 mod frame_batch_take;
-mod hooks;
 mod parachute_guard;
-pub mod prepare;
-mod rea_prof;
+mod script_guard;
+mod detour;
 pub mod ps5_rumble;
+pub mod vehicle_notch;
+mod hooks;
+pub mod prepare;
 mod after;
-pub mod callhook;
 mod relocate;
 mod replay;
 pub mod resolve;
-mod script_guard;
 mod stacks;
 mod threads;
 mod thunks;
 mod tls;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
-pub mod vehicle_notch;
 mod windows;
 
-pub use console_insn::patches_start;
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+    report_unhandled_crashes,
 };
-pub use after::call_after;
-pub use detour::{MAX_JUMP_STUB, jump_stub, DetourError, call_site, call_stub, detour, jmp_site, near_data, patch, replace};
+pub use frame_batch_take::{enable_frame_batch_take, frame_batch_waits};
 pub use parachute_guard::enable_parachute_guard;
+pub use script_guard::enable_script_guard;
+pub use after::call_after;
+pub use detour::{DetourError, call_site, call_stub, detour, jmp_site, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
-pub use fixup_miss::report_fixup_misses;
-pub use frame_batch_take::{enable_frame_batch_take, frame_batch_waits};
-pub use hooks::{know_watchdog_kills, watchdog_heartbeat, watchdog_quit_flag};
+pub use hooks::watchdog_heartbeat;
 pub use resolve::{ImportResolver, Provenance, Resolution};
-pub use rea_prof::{rea_profiler_frame, start_rea_profiler};
-pub use script_guard::enable_script_guard;
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
-pub use threads::{disable_thread_calls, set_before_detach};
+pub use threads::disable_thread_calls;
 pub use thunks::UnimplementedPolicy;
-pub use tls::{
-    Rewrite, before_rewrites, redirect_loads, rewrites_between, title_code_before_tls, title_tls_block,
-    title_tls_index,
-};
+pub use tls::{Rewrite, before_rewrites, rewrites_between, title_code_before_tls, title_tls_block, title_tls_index};
 #[cfg(feature = "diagnostics")]
 pub use tls_watch::{TlsWatchCounts, tls_watch_counts};
 pub use windows::{
-    BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, load, load_title_dll,
-    load_title_dlls,
+    BindReport, LoadedImage, MappedImage, MissingImport, SlotError, WithTitleDlls, load,
+    load_title_dll, load_title_dlls, map,
 };
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.

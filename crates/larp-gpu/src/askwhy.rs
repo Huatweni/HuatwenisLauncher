@@ -87,11 +87,10 @@ const WHO_WORDS: [&str; WHOS] = [
 ];
 
 /// What a refresh was scheduled for: who, and the bytes from its address
-/// the title's call declares (`None`: no size is known). Zero-sized
-/// outside diagnostics builds.
+/// the title's call declares (`None`: no size is known). The binding kind
+/// is also used by the placement mover in release builds.
 #[derive(Clone, Copy)]
 pub(crate) struct Ask {
-    #[cfg(feature = "diagnostics")]
     who: Who,
     /// `u64::MAX`: unknown.
     #[cfg(feature = "diagnostics")]
@@ -108,8 +107,8 @@ impl Ask {
     #[cfg(not(feature = "diagnostics"))]
     #[inline]
     pub(crate) fn new(who: Who, declared: Option<u64>) -> Ask {
-        let _ = (who, declared);
-        Ask {}
+        let _ = declared;
+        Ask { who }
     }
 
     /// Declaring `bytes`.
@@ -131,7 +130,6 @@ impl Ask {
     }
 
     /// Who asked.
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn who(&self) -> Who {
         self.who
     }
@@ -989,41 +987,5 @@ mod on {
                 g.wider,
             );
         }
-    }
-}
-
-impl Who {
-    pub(crate) const fn short_name(self) -> &'static str {
-        match self {
-            Who::RootSrvSized => "root_srv_sized",
-            Who::RootSrv => "root_srv",
-            Who::RootCbv => "root_cbv",
-            Who::RootUav => "root_uav",
-            Who::Vertex => "vertex",
-            Who::Index => "index",
-            Who::TableSrv => "table_srv",
-            Who::TableUav => "table_uav",
-            Who::TableCbv => "table_cbv",
-            Who::TableOther => "table_other",
-            Who::HeapViews => "heap_views",
-            Who::Indirect => "indirect",
-            Who::CopySource => "copy_src",
-            Who::CopyDest => "copy_dst",
-            Who::Fill => "fill",
-            Who::RtRange => "rt_range",
-            Who::RtWhole => "rt_whole",
-        }
-    }
-}
-
-impl Ask {
-    #[cfg(feature = "diagnostics")]
-    pub(crate) const fn short_name(&self) -> &'static str {
-        self.who.short_name()
-    }
-
-    #[cfg(not(feature = "diagnostics"))]
-    pub(crate) const fn short_name(&self) -> &'static str {
-        "refresh"
     }
 }

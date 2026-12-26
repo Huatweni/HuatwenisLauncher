@@ -1,4 +1,3 @@
-//! Ported from VODKA 0.8.1 (skuza-oss/vodka, GPL-3.0) for Huatweni 1.6.
 //! Live crowd/traffic population scaling (`larp_game::hooks::Population`) for
 //! reducing dense-scene CPU and draw overhead.
 //!

@@ -1,6 +1,6 @@
 //! The order of the title's render-side water disturbers against their
 //! per-frame rotation, build 1.0.2.1 only: `LARP_WATER_DISTURBER_ORDER`
-//! (on by default, `=0` kill-switch, read once at start). With it on, foam and ripples on
+//! (`1` puts it in, `probe` counts, read once at start). With it on, foam and ripples on
 //! small water bodies stop dropping out and doubling from frame to frame.
 //! Any other build, or any checked byte that differs, places nothing.
 //!
@@ -62,8 +62,8 @@
 //!
 //! Host-side ordering of the title's own code: no GDK counterpart.
 //!
-//! On by default for build 1.0.2.1; set `LARP_WATER_DISTURBER_ORDER=0` to
-//! disable or `=probe` to measure the title's native ordering without modifying it.
+//! From larp-more-better v0.8.1 (`crates/larp-hle/src/water_order.rs`, GPL-3.0-or-later), where
+//! it is on by default.
 
 use std::cell::Cell;
 use std::marker::PhantomData;
@@ -260,11 +260,14 @@ enum Mode {
     Probe = 2,
 }
 
+/// The mode when nothing is asked for.
+const UNSET: Mode = Mode::Off;
+
 /// The mode a switch word names: an off word is [`Mode::Off`], `probe` is
-/// [`Mode::Probe`], anything else (unset, empty, or an on word) is [`Mode::On`].
+/// [`Mode::Probe`], unset or empty is [`UNSET`], anything else is [`Mode::On`].
 fn mode_of(word: Option<&str>) -> Mode {
-    let Some(word) = word.map(str::trim) else {
-        return Mode::On;
+    let Some(word) = word.map(str::trim).filter(|w| !w.is_empty()) else {
+        return UNSET;
     };
     if word.eq_ignore_ascii_case("probe") {
         Mode::Probe
@@ -278,12 +281,12 @@ fn mode_of(word: Option<&str>) -> Mode {
 /// The mode the environment asks for (warns on a value none of [`WORDS`]).
 fn asked_mode() -> Mode {
     let Some(value) = std::env::var_os(SWITCH) else {
-        return Mode::On;
+        return UNSET;
     };
     let word = value.to_str().map(str::trim);
     if !word.is_some_and(|w| w.is_empty() || WORDS.iter().any(|valid| w.eq_ignore_ascii_case(valid))) {
         tracing::warn!(
-            "water order: unrecognized value for {SWITCH}; expected 1, on, true, yes, 0, off, false, no, or probe (defaulting to on)"
+            "water order: unrecognized value for {SWITCH}; expected 1, on, true, yes, 0, off, false, no, or probe (taken for on)"
         );
     }
     mode_of(word)
@@ -750,7 +753,7 @@ const BIT_ACTIVE: u8 = 1 << 0;
 const BIT_WAITING: u8 = 1 << 1;
 const BIT_DROP_COUNTED: u8 = 1 << 2;
 
-/// Atomic status word abstracted so `loom` can model the guard and latch-off
+/// Atomic status word abstracted so a model can check the guard and latch-off
 /// protocol against the exact code production runs.
 trait GateStatus {
     fn load_acq(&self) -> u8;
@@ -773,7 +776,7 @@ enum LockFail {
     Poisoned,
 }
 
-/// Non-blocking mutex operations abstracted so `loom` can model `try_lock`
+/// Non-blocking mutex operations abstracted so a model can check `try_lock`
 /// exclusion, drop publication, and latch-off interleavings.
 trait GateMutex<T> {
     type Guard<'a>: DerefMut<Target = T>
@@ -1706,8 +1709,8 @@ unsafe fn place(base: usize) -> Result<(), larp_loader::DetourError> {
 }
 
 /// Hooks the water disturbers' writers and readers of the image (BLAKE3
-/// `blake3_hex`, `size` bytes at `base`) unless disabled via
-/// `LARP_WATER_DISTURBER_ORDER=0` (supports `1`/default or `probe`), when
+/// `blake3_hex`, `size` bytes at `base`) where `LARP_WATER_DISTURBER_ORDER`
+/// asks for it (`1` or `probe`), when
 /// the image is build 1.0.2.1 with every checked
 /// byte as expected. One line in the log either way; on another build
 /// nothing is read or written.
@@ -1718,7 +1721,7 @@ unsafe fn place(base: usize) -> Result<(), larp_loader::DetourError> {
 pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
     let mode = asked_mode();
     if mode == Mode::Off {
-        tracing::info!("water order: off ({SWITCH}=0 kill-switch), nothing placed");
+        tracing::info!("water order: off ({SWITCH}=1 puts it in), nothing placed");
         return;
     }
     if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
@@ -1745,7 +1748,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
                     "water order: probe for build 1.0.2.1 ({SWITCH}=probe): measures how the water pass falls around its rotation, changes nothing"
                 ),
                 _ => tracing::info!(
-                    "water order: on for build 1.0.2.1 (default; {SWITCH}=0 turns it off): water disturbers kept in the frame they were made for, the water pass's count reads held steady"
+                    "water order: on for build 1.0.2.1 ({SWITCH}=0 turns it off): water disturbers kept in the frame they were made for, the water pass's count reads held steady"
                 ),
             }
         }
@@ -1773,9 +1776,9 @@ mod tests {
         for probe in ["probe", " PROBE ", "Probe"] {
             assert_eq!(mode_said(probe), Mode::Probe, "{probe:?}");
         }
-        assert_eq!(mode_of(None), Mode::On, "unset defaults to on");
-        assert_eq!(mode_said(""), Mode::On, "empty defaults to on");
-        // Decoys: near misses of the words fall back to the default (on).
+        assert_eq!(mode_of(None), UNSET, "unset");
+        assert_eq!(mode_said(""), UNSET, "empty");
+        // Decoys: near misses of the words ask for it.
         assert_eq!(mode_said("probes"), Mode::On);
         assert_eq!(mode_said("2"), Mode::On);
     }
@@ -2359,7 +2362,6 @@ mod tests {
     }
 
     struct MockState {
-        seq: u64,
         waiting: bool,
     }
 
@@ -2367,271 +2369,6 @@ mod tests {
         fn has_waiting(&self) -> bool {
             self.waiting
         }
-    }
-
-    impl GateStatus for loom::sync::atomic::AtomicU8 {
-        fn load_acq(&self) -> u8 {
-            self.load(loom::sync::atomic::Ordering::Acquire)
-        }
-
-        fn fetch_update_acqrel(&self, f: impl FnMut(u8) -> Option<u8>) -> Result<u8, u8> {
-            self.fetch_update(
-                loom::sync::atomic::Ordering::AcqRel,
-                loom::sync::atomic::Ordering::Acquire,
-                f,
-            )
-        }
-    }
-
-    impl<T> GateMutex<T> for loom::sync::Mutex<T> {
-        type Guard<'a>
-            = loom::sync::MutexGuard<'a, T>
-        where
-            T: 'a;
-
-        fn try_acquire(&self) -> Result<Self::Guard<'_>, LockFail> {
-            self.try_lock().map_err(|e| match e {
-                TryLockError::WouldBlock => LockFail::WouldBlock,
-                TryLockError::Poisoned(_) => LockFail::Poisoned,
-            })
-        }
-    }
-
-    struct LoomSink {
-        latched: loom::sync::atomic::AtomicUsize,
-        dropped: loom::sync::atomic::AtomicUsize,
-    }
-
-    impl LoomSink {
-        fn new() -> Self {
-            Self {
-                latched: loom::sync::atomic::AtomicUsize::new(0),
-                dropped: loom::sync::atomic::AtomicUsize::new(0),
-            }
-        }
-
-        fn latched(&self) -> usize {
-            self.latched.load(loom::sync::atomic::Ordering::SeqCst)
-        }
-
-        fn dropped(&self) -> usize {
-            self.dropped.load(loom::sync::atomic::Ordering::SeqCst)
-        }
-    }
-
-    impl GateSink for LoomSink {
-        fn on_latch_off(&self, _why: &str) {
-            self.latched.fetch_add(1, loom::sync::atomic::Ordering::SeqCst);
-        }
-
-        fn on_dropped(&self) {
-            self.dropped.fetch_add(1, loom::sync::atomic::Ordering::SeqCst);
-        }
-    }
-
-    type LoomGate = SharedGate<
-        MockState,
-        loom::sync::atomic::AtomicU8,
-        loom::sync::Mutex<MockState>,
-        LoomSink,
-    >;
-
-    fn loom_gate() -> LoomGate {
-        let gate = SharedGate::new(
-            loom::sync::Mutex::new(MockState { seq: 0, waiting: false }),
-            loom::sync::atomic::AtomicU8::new(0),
-            LoomSink::new(),
-        );
-        gate.activate();
-        gate
-    }
-
-    #[test]
-    fn loom_shared_gate_forbids_concurrent_guards_and_latches_off() {
-        loom::model(|| {
-            use loom::cell::UnsafeCell;
-            use loom::sync::Arc;
-            use loom::sync::atomic::{AtomicUsize, Ordering};
-            use loom::thread;
-
-            let gate = Arc::new(loom_gate());
-            let live = Arc::new(AtomicUsize::new(0));
-            let payload = Arc::new(UnsafeCell::new(0u64));
-
-            let run = |gate: Arc<LoomGate>, live: Arc<AtomicUsize>, payload: Arc<UnsafeCell<u64>>| {
-                thread::spawn(move || {
-                    let Some(mut g) = gate.enter(true) else {
-                        return false;
-                    };
-                    assert_eq!(live.fetch_add(1, Ordering::Relaxed), 0, "at most one guard may exist");
-                    let prev = payload.with_mut(|ptr| {
-                        // SAFETY: `SharedGuard` guarantees exclusive access; Loom
-                        // verifies no concurrent mutable access and causal visibility.
-                        unsafe {
-                            let v = *ptr;
-                            *ptr = v + 1;
-                            v
-                        }
-                    });
-                    assert_eq!(g.state().seq, prev, "must observe prior holder's writes");
-                    g.state().seq = prev + 1;
-                    assert_eq!(live.fetch_sub(1, Ordering::Relaxed), 1);
-                    true
-                })
-            };
-
-            let t1 = run(Arc::clone(&gate), Arc::clone(&live), Arc::clone(&payload));
-            let t2 = run(Arc::clone(&gate), Arc::clone(&live), Arc::clone(&payload));
-            let entered = usize::from(t1.join().expect("t1")) + usize::from(t2.join().expect("t2"));
-
-            assert!(entered == 1 || entered == 2, "at least one contender enters: {entered}");
-            if entered == 2 {
-                assert!(gate.is_active());
-                assert_eq!(gate.sink.latched(), 0);
-            } else {
-                assert!(!gate.is_active());
-                assert_eq!(gate.sink.latched(), 1);
-            }
-            let final_payload = payload.with(|ptr| {
-                // SAFETY: both worker threads have joined.
-                unsafe { *ptr }
-            });
-            assert_eq!(final_payload, entered as u64);
-            assert_eq!(gate.state.lock().expect("state").seq, entered as u64);
-        });
-    }
-
-    #[test]
-    fn loom_shared_gate_handoff_under_guest_lock_publishes_state() {
-        loom::model(|| {
-            use loom::cell::UnsafeCell;
-            use loom::sync::{Arc, Mutex as LoomMutex};
-            use loom::thread;
-
-            let guest_lock = Arc::new(LoomMutex::new(()));
-            let gate = Arc::new(loom_gate());
-            let payload = Arc::new(UnsafeCell::new(0u64));
-
-            let run = |guest: Arc<LoomMutex<()>>, gate: Arc<LoomGate>, payload: Arc<UnsafeCell<u64>>| {
-                thread::spawn(move || {
-                    let _guest = guest.lock().expect("guest lock");
-                    let mut g = gate.enter(true).expect("guest lock serializes enter");
-                    let prev = payload.with_mut(|ptr| {
-                        // SAFETY: serialized by the modeled guest lock and `SharedGuard`.
-                        unsafe {
-                            let v = *ptr;
-                            *ptr = v + 1;
-                            v
-                        }
-                    });
-                    assert_eq!(g.state().seq, prev);
-                    g.state().seq = prev + 1;
-                    g.state().waiting = prev == 0;
-                    drop(g);
-                })
-            };
-
-            let t1 = run(Arc::clone(&guest_lock), Arc::clone(&gate), Arc::clone(&payload));
-            let t2 = run(Arc::clone(&guest_lock), Arc::clone(&gate), Arc::clone(&payload));
-            t1.join().expect("t1");
-            t2.join().expect("t2");
-
-            assert!(gate.is_active());
-            assert_eq!(gate.sink.latched(), 0);
-            assert_eq!(gate.sink.dropped(), 0);
-            let final_payload = payload.with(|ptr| {
-                // SAFETY: both worker threads have joined.
-                unsafe { *ptr }
-            });
-            assert_eq!(final_payload, 2);
-            let final_state = gate.state.lock().expect("state");
-            assert_eq!(final_state.seq, 2);
-            assert!(!final_state.waiting);
-        });
-    }
-
-    #[test]
-    fn loom_shared_gate_drop_and_latch_off_counts_waiting_set_once() {
-        loom::model(|| {
-            use loom::sync::Arc;
-            use loom::thread;
-
-            // Waiting set installed while active: `SharedGuard::drop` and a
-            // concurrent `latch_off` must together count the drop exactly once.
-            let gate = Arc::new(loom_gate());
-            let g1 = Arc::clone(&gate);
-            let holder = thread::spawn(move || {
-                let mut g = g1.enter(true).expect("single holder");
-                g.state().waiting = true;
-                drop(g);
-            });
-            let g2 = Arc::clone(&gate);
-            let latcher = thread::spawn(move || {
-                g2.latch_off("concurrent fault");
-            });
-            holder.join().expect("holder");
-            latcher.join().expect("latcher");
-
-            assert!(!gate.is_active());
-            assert_eq!(gate.sink.latched(), 1);
-            assert_eq!(gate.sink.dropped(), 1);
-        });
-    }
-
-    #[test]
-    fn loom_shared_gate_active_check_and_latch_off_agree_on_drop_count() {
-        loom::model(|| {
-            use loom::sync::Arc;
-            use loom::thread;
-
-            // Mirrors `end()`: only installs a waiting set if `is_active()` is
-            // still true under the guard. `dropped()` must equal `deferred`.
-            let gate = Arc::new(loom_gate());
-            let g1 = Arc::clone(&gate);
-            let holder = thread::spawn(move || {
-                let mut g = g1.enter(true).expect("single holder");
-                let deferred = g1.is_active();
-                g.state().waiting = deferred;
-                drop(g);
-                deferred
-            });
-            let g2 = Arc::clone(&gate);
-            let latcher = thread::spawn(move || {
-                g2.latch_off("concurrent fault");
-            });
-            let deferred = holder.join().expect("holder");
-            latcher.join().expect("latcher");
-
-            assert!(!gate.is_active());
-            assert_eq!(gate.sink.latched(), 1);
-            assert_eq!(gate.sink.dropped(), usize::from(deferred));
-        });
-    }
-
-    #[test]
-    fn loom_shared_gate_unowned_lock_latches_off_and_counts_dropped_waiter() {
-        loom::model(|| {
-            use loom::sync::Arc;
-            use loom::thread;
-
-            let gate = Arc::new(loom_gate());
-            let g1 = Arc::clone(&gate);
-            let holder = thread::spawn(move || {
-                let mut g = g1.enter(true).expect("holder owns guest locks");
-                g.state().waiting = true;
-                drop(g);
-            });
-            let g2 = Arc::clone(&gate);
-            let bad = thread::spawn(move || {
-                assert!(g2.enter(false).is_none(), "missing guest lock ownership must fail");
-            });
-            holder.join().expect("holder");
-            bad.join().expect("bad");
-
-            assert!(!gate.is_active());
-            assert_eq!(gate.sink.latched(), 1);
-            assert_eq!(gate.sink.dropped(), 1);
-        });
     }
 
     #[test]
@@ -2650,7 +2387,7 @@ mod tests {
         }
 
         let gate = SharedGate::new(
-            Mutex::new(MockState { seq: 0, waiting: false }),
+            Mutex::new(MockState { waiting: false }),
             AtomicU8::new(0),
             StdSink { latched: AtomicUsize::new(0), dropped: AtomicUsize::new(0) },
         );

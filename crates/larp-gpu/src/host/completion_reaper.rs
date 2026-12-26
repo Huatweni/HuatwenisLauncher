@@ -1,28 +1,39 @@
+﻿//! Bounded reaping of what finished submissions held
+//! (`LARP_HOST_BOUNDED_REAP`, default on).
+//!
+//! Ported from larp-more-better v0.6.3 `crates/larp-gpu/src/host/completion_reaper.rs`
+//! (GPL-3.0-or-later).
+//!
+//! The lists sent ahead of a submission (`keep_small`, `keep_copy`) hold the
+//! lease of their allocator and the host copies their commands name until
+//! that submission has finished. Those payloads are deferred here at the
+//! submission's number instead, and a fence completion ([`Reaper::complete`],
+//! from `bury`) only advances a watermark: the `larp-completion-reap` thread
+//! takes at most [`BATCH`] payloads under the queue's lock and drops them
+//! after releasing it. The submitter never moves or destroys a batch. A
+//! backlog of completed payloads past [`HIGH_WATER`] items or
+//! [`BYTE_WATERMARK`] bytes slows the next submission before it takes the
+//! submission lock ([`Reaper::wait_for_room`]); payloads of submissions not
+//! yet finished never gate one.
+
 use std::any::Any;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub(super) type Payload = Box<dyn Any + Send>;
+/// Payloads the worker takes at once.
 const BATCH: usize = 64;
+/// Completed payloads past which submissions wait for the worker.
 const HIGH_WATER: usize = 4096;
+/// Completed bytes past which submissions wait for the worker.
 const BYTE_WATERMARK: u128 = 64 * 1024 * 1024;
-// Zero is used for opaque batches that can hold buffers or slabs. Charge
-// one allocation-granularity unit per payload when its size is unknown.
-const UNKNOWN_PAYLOAD_BYTES: usize = 64 * 1024;
-
-#[derive(Clone, Copy, Default, Debug)]
-pub(super) struct Backlog {
-    pub(super) ready_bytes: u128,
-    pub(super) unresolved_bytes: u128,
-    pub(super) estimated_bytes: u128,
-}
 
 #[derive(Default)]
 struct Submission {
     bytes: u128,
-    items: VecDeque<(usize, bool, Payload)>,
+    items: VecDeque<(usize, Payload)>,
 }
 
 #[derive(Default)]
@@ -32,8 +43,6 @@ struct Pending {
     queued: usize,
     ready_items: usize,
     ready_bytes: u128,
-    queued_bytes: u128,
-    estimated_bytes: u128,
     by_submission: BTreeMap<u64, Submission>,
 }
 
@@ -50,15 +59,9 @@ impl Pending {
         // Already-ready arrivals join the newest ready stamp, so a steady
         // stream of immediate releases cannot starve an older stamp.
         let at = at.max(self.finished);
-        let estimated = bytes == 0;
-        let bytes = if estimated { UNKNOWN_PAYLOAD_BYTES } else { bytes };
         let submission = self.by_submission.entry(at).or_default();
-        submission.items.push_back((bytes, estimated, item));
+        submission.items.push_back((bytes, item));
         submission.bytes += bytes as u128;
-        self.queued_bytes += bytes as u128;
-        if estimated {
-            self.estimated_bytes += bytes as u128;
-        }
         self.queued += 1;
         if at == self.finished {
             self.ready_items += 1;
@@ -91,13 +94,9 @@ impl Pending {
         {
             let submission = entry.get_mut();
             let take = submission.items.len().min(BATCH - batch.len());
-            for (bytes, estimated, item) in submission.items.drain(..take) {
+            for (bytes, item) in submission.items.drain(..take) {
                 submission.bytes -= bytes as u128;
                 self.ready_bytes -= bytes as u128;
-                self.queued_bytes -= bytes as u128;
-                if estimated {
-                    self.estimated_bytes -= bytes as u128;
-                }
                 batch.push(item);
             }
             self.queued -= take;
@@ -107,14 +106,16 @@ impl Pending {
             }
         }
     }
+}
 
-    fn backlog(&self) -> Backlog {
-        Backlog {
-            ready_bytes: self.ready_bytes,
-            unresolved_bytes: self.queued_bytes - self.ready_bytes,
-            estimated_bytes: self.estimated_bytes,
-        }
-    }
+/// Payloads dropped by the worker, and its batches, since the start.
+static REAPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// For the report: payloads dropped by the worker and its batches since the
+/// start.
+#[allow(dead_code)]
+pub(super) fn reaped() -> [u64; 2] {
+    REAPED.each_ref().map(|n| n.load(Ordering::Relaxed))
 }
 
 /// A completed fence advances a watermark. The submitter never moves or
@@ -141,58 +142,48 @@ impl Reaper {
         Some(reaper)
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, Pending> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `item` (about `bytes` bytes) is dropped once submission `at` has
+    /// finished.
     #[inline(never)]
     pub(super) fn defer(&self, at: u64, bytes: usize, item: Payload) {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.lock();
+        let idle = !pending.ready() && !pending.dropping;
         if pending.defer(at, bytes, item) {
             self.pressure.store(pending.under_pressure(), Ordering::Relaxed);
-            self.changed.notify_all();
-        }
-    }
-
-    #[inline(never)]
-    pub(super) fn defer_batch(
-        &self,
-        at: u64,
-        items: impl IntoIterator<Item = (usize, Payload)>,
-    ) -> usize {
-        let mut iter = items.into_iter().peekable();
-        if iter.peek().is_none() {
-            return 0;
-        }
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let mut count = 0usize;
-        let mut any_ready = false;
-        for (bytes, item) in iter {
-            if pending.defer(at, bytes, item) {
-                any_ready = true;
+            if idle {
+                self.changed.notify_all();
             }
-            count += 1;
         }
-        if any_ready {
-            self.pressure.store(pending.under_pressure(), Ordering::Relaxed);
-            self.changed.notify_all();
-        }
-        count
     }
 
+    /// Submissions up to `at` have finished.
     #[inline(never)]
     pub(super) fn complete(&self, at: u64) {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.lock();
+        if at <= pending.finished {
+            return;
+        }
+        // The worker rechecks ready work under this lock after every
+        // batch. A burst of completions only needs one wakeup. Pressure
+        // and flush waiters are notified by the worker on the way down.
+        let idle = !pending.ready() && !pending.dropping;
         pending.complete(at);
         if pending.ready() {
             self.pressure.store(pending.under_pressure(), Ordering::Relaxed);
-            self.changed.notify_all();
+            if idle {
+                self.changed.notify_all();
+            }
         }
     }
 
+    /// Payloads queued, finished or not.
+    #[allow(dead_code)]
     pub(super) fn waiting(&self) -> usize {
-        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        pending.queued
-    }
-
-    pub(super) fn backlog(&self) -> Backlog {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).backlog()
+        self.lock().queued
     }
 
     /// Called before the global submission lock. A large backlog of completed
@@ -204,21 +195,26 @@ impl Reaper {
             return;
         }
         on_pressure();
-        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        drop(self.changed.wait_while(pending, |p| p.under_pressure())
-            .unwrap_or_else(|e| e.into_inner()));
+        let pending = self.lock();
+        drop(self.changed.wait_while(pending, |p| p.under_pressure()).unwrap_or_else(|e| e.into_inner()));
     }
 
+    /// Waits up to `budget` for every completed payload to be dropped:
+    /// whether they all were.
+    #[allow(dead_code)]
     pub(super) fn flush_ready(&self, budget: Duration) -> bool {
-        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let (pending, _) = self.changed.wait_timeout_while(pending, budget, |p| p.ready() || p.dropping)
+        let pending = self.lock();
+        let (pending, _) = self
+            .changed
+            .wait_timeout_while(pending, budget, |p| p.ready() || p.dropping)
             .unwrap_or_else(|e| e.into_inner());
         !pending.ready() && !pending.dropping
     }
 
     fn run(&self) {
+        crate::allocators::on_a_reaper();
         let mut batch = Vec::with_capacity(BATCH);
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.lock();
         loop {
             pending = self.changed.wait_while(pending, |p| !p.ready()).unwrap_or_else(|e| e.into_inner());
             let was_full = pending.under_pressure();
@@ -229,14 +225,17 @@ impl Reaper {
                 self.changed.notify_all();
             }
             drop(pending);
-            let started = super::slow_submit::info_start();
-            for item in batch.drain(..) {
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(item))).is_err() {
-                    tracing::error!("submit: a completed resource panicked during release");
+            {
+                let _zone = larp_tracy::zone!("submit: completion reaper drops a batch");
+                REAPED[0].fetch_add(batch.len() as u64, Ordering::Relaxed);
+                REAPED[1].fetch_add(1, Ordering::Relaxed);
+                for item in batch.drain(..) {
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(item))).is_err() {
+                        tracing::error!("submit: a completed resource panicked during release");
+                    }
                 }
             }
-            super::slow_submit::record_worker_reap(started);
-            pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending = self.lock();
             pending.dropping = false;
             if !pending.ready() {
                 self.changed.notify_all();
@@ -297,18 +296,14 @@ mod tests {
     }
 
     #[test]
-    fn backpressure_counts_only_completed_items_and_charges_unknown_bytes() {
+    fn backpressure_counts_only_completed_items_and_known_bytes() {
         let mut pending = Pending::default();
         let bytes = BYTE_WATERMARK as usize;
-        let unknown_to_fill = bytes / UNKNOWN_PAYLOAD_BYTES;
-        assert!(unknown_to_fill < HIGH_WATER);
         pending.defer(1, 0, Box::new(()));
         pending.defer(2, bytes, Box::new(()));
-        for _ in 0..unknown_to_fill {
+        for _ in 0..HIGH_WATER {
             pending.defer(3, 0, Box::new(()));
         }
-        assert!(!pending.under_pressure());
-        assert_eq!(pending.backlog().unresolved_bytes, BYTE_WATERMARK * 2 + UNKNOWN_PAYLOAD_BYTES as u128);
 
         pending.complete(1);
         assert!(pending.ready());
@@ -326,15 +321,12 @@ mod tests {
         pending.complete(2);
         pending.complete(3);
         assert!(pending.under_pressure());
-        assert_eq!(pending.ready_items, unknown_to_fill);
-        assert_eq!(pending.backlog().ready_bytes, BYTE_WATERMARK);
-        assert_eq!(pending.backlog().estimated_bytes, BYTE_WATERMARK);
-        assert_eq!(pending.backlog().unresolved_bytes, 0);
+        assert_eq!(pending.ready_items, HIGH_WATER);
+        assert_eq!(pending.ready_bytes, 0);
         batch.clear();
         pending.take_ready(&mut batch);
         assert_eq!(batch.len(), BATCH);
-        assert_eq!(pending.ready_items, unknown_to_fill - BATCH);
-        assert_eq!(pending.backlog().estimated_bytes, BYTE_WATERMARK - (BATCH * UNKNOWN_PAYLOAD_BYTES) as u128);
+        assert_eq!(pending.ready_items, HIGH_WATER - BATCH);
         assert!(!pending.under_pressure());
     }
 
@@ -369,25 +361,17 @@ mod tests {
     }
 
     #[test]
-    fn defer_batch_enqueues_all_under_one_lock_and_tracks_bytes_and_pressure() {
+    fn backpressure_releases_a_waiting_submitter_once_drained() {
         let reaper = Reaper::start().unwrap();
         let drops = Arc::new(AtomicUsize::new(0));
-        let n = BATCH * 2 + 7;
-        let enqueued = reaper.defer_batch(
-            5,
-            (0..n).map(|_| (1024usize, Box::new(CountDrop(drops.clone())) as Payload)),
-        );
-        assert_eq!(enqueued, n);
-        assert_eq!(reaper.waiting(), n);
-        assert_eq!(drops.load(Relaxed), 0);
-
-        // Empty batch is a no-op.
-        assert_eq!(reaper.defer_batch(5, std::iter::empty()), 0);
-        assert_eq!(reaper.waiting(), n);
-
+        for _ in 0..HIGH_WATER + BATCH {
+            reaper.defer(5, 0, Box::new(CountDrop(drops.clone())));
+        }
         reaper.complete(5);
+        let mut pressed = false;
+        reaper.wait_for_room(|| pressed = true);
         assert!(reaper.flush_ready(Duration::from_secs(5)));
-        assert_eq!(drops.load(Relaxed), n);
-        assert_eq!(reaper.waiting(), 0);
+        assert_eq!(drops.load(Relaxed), HIGH_WATER + BATCH);
+        let _ = pressed;
     }
 }

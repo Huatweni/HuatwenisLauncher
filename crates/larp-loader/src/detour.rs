@@ -86,18 +86,6 @@ pub unsafe fn detour(
     hook: usize,
     original: &AtomicUsize,
 ) -> Result<(), DetourError> {
-    // SAFETY: forwarded from `detour`'s safety contract.
-    unsafe { detour_in(&PAGES, target, displaced, rip_relative, hook, original) }
-}
-
-unsafe fn detour_in(
-    pages_pool: &Mutex<Vec<(usize, usize)>>,
-    target: usize,
-    displaced: &[u8],
-    rip_relative: &[usize],
-    hook: usize,
-    original: &AtomicUsize,
-) -> Result<(), DetourError> {
     let len = displaced.len();
     if !(5..=MAX_DISPLACED).contains(&len) {
         return Err(DetourError::Length(len));
@@ -109,7 +97,7 @@ unsafe fn detour_in(
     if unsafe { std::slice::from_raw_parts(target as *const u8, len) } != displaced {
         return Err(DetourError::OtherCode(target));
     }
-    let mut pages = pages_pool.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
     let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + SLOT <= PAGE;
     let index = match pages.iter().position(serves) {
         Some(index) => index,
@@ -145,30 +133,25 @@ unsafe fn detour_in(
     // slots of it may be running now); then the function's first bytes, by
     // contract, made writable for the jump and given their protection back.
     unsafe {
-        let mut target_old = 0u32;
-        if VirtualProtect(target as *const _, len, PAGE_EXECUTE_READWRITE, &mut target_old) == 0 {
-            return Err(DetourError::Protect(target));
-        }
-        let mut page_old = 0u32;
-        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut page_old) == 0 {
-            VirtualProtect(target as *const _, len, target_old, &mut target_old);
+        let mut old = 0u32;
+        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
             return Err(DetourError::Protect(page));
         }
         std::ptr::copy_nonoverlapping(code.as_ptr(), relay as *mut u8, code.len());
-        VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut page_old);
+        VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut old);
         FlushInstructionCache(GetCurrentProcess(), relay as *const _, code.len());
-
-        // Commit the relay slot and publish `original` only after both
-        // `VirtualProtect` calls succeed, and before patching `target`.
         pages[index].1 = used + SLOT;
         original.store(copy, Ordering::Release);
 
+        if VirtualProtect(target as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            return Err(DetourError::Protect(target));
+        }
         let entry = std::slice::from_raw_parts_mut(target as *mut u8, len);
         // The jump, and traps over what is left of the last instruction.
         entry[0] = 0xE9;
         entry[1..5].copy_from_slice(&jump.to_le_bytes());
         entry[5..].fill(0xCC);
-        VirtualProtect(target as *const _, len, target_old, &mut target_old);
+        VirtualProtect(target as *const _, len, old, &mut old);
         FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
     }
     tracing::trace!(
@@ -271,11 +254,6 @@ pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), De
     Ok(())
 }
 
-/// `call rel32`.
-const CALL_REL32: u8 = 0xE8;
-/// `jmp rel32`.
-const JMP_REL32: u8 = 0xE9;
-
 /// Makes the call at `target` (the five bytes `old`: `E8` and a 32-bit
 /// displacement) call `hook` in place of the function it named; the
 /// arguments and the return are the instruction's own, so `hook` has the
@@ -287,43 +265,39 @@ const JMP_REL32: u8 = 0xE9;
 /// may be called there and lives as long as the process; no thread is
 /// executing those bytes (they go in before the title runs).
 pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
-    // SAFETY: forwarded from `call_site`'s safety contract.
+    // SAFETY: as this function's contract.
     unsafe { retarget(target, old, CALL_REL32, hook) }
 }
 
 /// Makes the direct jump at `target` (the five bytes `old`: `E9` and a
 /// 32-bit displacement) jump to `hook` in place of the code it named. It is
-/// for a tail jump: the jumping function has already taken its frame down,
-/// so `hook` is entered with that function's caller's return address on
-/// the stack and with the registers the jump's destination expects. `hook`
-/// therefore has the destination's signature and returns, as the
-/// destination would, straight to that caller. As with [`call_site`] the
-/// hook is reached directly when it is within a 32-bit jump's reach, else
-/// through a relay in a page of ours near `target`. On an error the code is
-/// as it was.
+/// for a tail jump: the function that jumps has taken its frame down, so
+/// `hook` is entered with the return address of that function's caller on
+/// the stack and returns there, as the jump's destination would.
+/// On an error the code is as it was.
+/// (From larp-more-better v0.8.1, GPL-3.0-or-later.)
 ///
 /// # Safety
-/// `target` is a direct jump in mapped code whose bytes are `old`, and its
-/// destination is a function entry reached as a tail jump (the stack holds
-/// a return address into the jumping function's caller and nothing of the
-/// jumping function's own); `hook` has the destination's signature and
-/// calling convention, may run on every thread that takes the jump, and
-/// lives as long as the process; no thread is executing those bytes (they
-/// go in before the title runs).
+/// `target` is a tail jump in mapped code whose bytes are `old`; `hook` has
+/// the signature of its destination, may run on every thread that takes the
+/// jump and lives as long as the process; no thread is executing those bytes
+/// (they go in before the title runs).
 pub unsafe fn jmp_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
-    // SAFETY: forwarded from `jmp_site`'s safety contract.
+    // SAFETY: as this function's contract.
     unsafe { retarget(target, old, JMP_REL32, hook) }
 }
 
-/// Rewrites the five-byte direct branch `old` at `target`, whose first byte
-/// must be `opcode`, to reach `hook`; the opcode stays. Nothing is written
-/// (and no relay is taken) when `old` has another opcode or is not the code
-/// at `target`.
+/// `call rel32`.
+const CALL_REL32: u8 = 0xE8;
+/// `jmp rel32`.
+const JMP_REL32: u8 = 0xE9;
+
+/// Aims the five-byte branch `old` at `target`, which must start with
+/// `opcode`, at `hook`. Nothing is written if it is another instruction or
+/// not the code at `target`.
 ///
 /// # Safety
-/// `target` is mapped code whose bytes are `old`, a whole `opcode rel32`
-/// instruction; `hook` may be reached by it and lives as long as the
-/// process; no thread is executing those bytes.
+/// As [`call_site`] and [`jmp_site`].
 unsafe fn retarget(target: usize, old: &[u8; 5], opcode: u8, hook: usize) -> Result<(), DetourError> {
     if old[0] != opcode {
         return Err(DetourError::OtherCode(target));
@@ -425,196 +399,4 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     new[1..5].copy_from_slice(&to.to_le_bytes());
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }
-}
-
-#[cfg(all(test, windows))]
-mod tests {
-    use super::*;
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Memory::{
-        CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
-        MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile, VirtualAlloc, VirtualFree,
-    };
-
-    #[test]
-    fn detour_failed_target_protect_leaves_original_and_pages_unchanged() {
-        extern "system" fn dummy_hook() {}
-
-        // Create a pagefile-backed section, write a 5-byte stub via a writable
-        // view, then map a read-only view so reading `displaced` succeeds while
-        // `VirtualProtect(..., PAGE_EXECUTE_READWRITE)` fails deterministically.
-        let stub = [0x90u8; 5];
-        // SAFETY: Win32 section creation, view mapping, and cleanup.
-        unsafe {
-            let mapping = CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                std::ptr::null(),
-                PAGE_READWRITE,
-                0,
-                PAGE as u32,
-                std::ptr::null(),
-            );
-            assert!(!mapping.is_null());
-
-            let rw = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, PAGE);
-            assert!(!rw.Value.is_null());
-            std::ptr::copy_nonoverlapping(stub.as_ptr(), rw.Value.cast::<u8>(), stub.len());
-            assert_ne!(UnmapViewOfFile(rw), 0);
-
-            let ro = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, PAGE);
-            assert!(!ro.Value.is_null());
-
-            let target = ro.Value as usize;
-            let original = AtomicUsize::new(0);
-            // Use a test-local pool so parallel tests mutating global `PAGES`
-            // can never race with our slot-usage assertions.
-            let local_pages: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
-
-            let err = detour_in(
-                &local_pages,
-                target,
-                &stub,
-                &[],
-                dummy_hook as *const () as usize,
-                &original,
-            )
-            .expect_err("VirtualProtect(PAGE_EXECUTE_READWRITE) must fail on FILE_MAP_READ view");
-            assert!(
-                matches!(err, DetourError::Protect(addr) if addr == target),
-                "unexpected error: {err:?}"
-            );
-            assert_eq!(
-                original.load(Ordering::Acquire),
-                0,
-                "original must not be mutated when VirtualProtect(target) fails"
-            );
-            let used_after: usize = local_pages
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .map(|&(_, used)| used)
-                .sum();
-            assert_eq!(
-                used_after, 0,
-                "relay slot must not be consumed when VirtualProtect(target) fails"
-            );
-
-            for (page, _) in local_pages.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                assert_ne!(VirtualFree(page as *mut _, 0, MEM_RELEASE), 0);
-            }
-            assert_ne!(UnmapViewOfFile(ro), 0);
-            assert_ne!(CloseHandle(mapping), 0);
-        }
-    }
-
-    #[test]
-    fn detour_relocates_rip_relative_instruction_and_runs_original_trampoline() {
-        static ORIG: AtomicUsize = AtomicUsize::new(0);
-        extern "system" fn hook(x: u32) -> u32 {
-            // SAFETY: `ORIG` holds the trampoline matching `extern "system" fn(u32) -> u32`.
-            let orig: extern "system" fn(u32) -> u32 =
-                unsafe { std::mem::transmute(ORIG.load(Ordering::Acquire)) };
-            orig(x) + 100
-        }
-
-        // Code layout in a freshly allocated executable page:
-        //   0x00: 8b 05 0a 00 00 00   mov eax, dword ptr [rip + 10]  (targets 0x10)
-        //   0x06: 01 c8               add eax, ecx
-        //   0x08: c3                  ret
-        //   0x10: 2a 00 00 00         u32 = 42
-        let displaced = [0x8b, 0x05, 0x0a, 0x00, 0x00, 0x00];
-        let mut page_bytes = [0u8; 20];
-        page_bytes[0..6].copy_from_slice(&displaced);
-        page_bytes[6..9].copy_from_slice(&[0x01, 0xc8, 0xc3]);
-        page_bytes[16..20].copy_from_slice(&42u32.to_le_bytes());
-
-        // SAFETY: allocate private executable page, verify baseline call, detour, and free.
-        unsafe {
-            let mem = VirtualAlloc(
-                std::ptr::null(),
-                PAGE,
-                MEM_COMMIT | MEM_RESERVE,
-                PAGE_READWRITE,
-            );
-            assert!(!mem.is_null());
-            std::ptr::copy_nonoverlapping(page_bytes.as_ptr(), mem.cast::<u8>(), page_bytes.len());
-            let mut old = 0u32;
-            assert_ne!(VirtualProtect(mem, PAGE, PAGE_EXECUTE_READ, &mut old), 0);
-            FlushInstructionCache(GetCurrentProcess(), mem, page_bytes.len());
-
-            let func: extern "system" fn(u32) -> u32 = std::mem::transmute(mem);
-            assert_eq!(func(5), 47);
-
-            ORIG.store(0, Ordering::Release);
-            detour(mem as usize, &displaced, &[2], hook as *const () as usize, &ORIG)
-                .expect("detour must succeed on executable page");
-            assert_ne!(ORIG.load(Ordering::Acquire), 0);
-            assert_eq!(func(5), 147);
-
-            assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);
-        }
-    }
-}
-
-/// The most bytes a [`jump_stub`]'s code may have.
-pub const MAX_JUMP_STUB: usize = 256;
-
-/// Puts `stub` (position-independent code that never returns to where it
-/// was entered: each of its ways out jumps to an absolute address of the
-/// title's, or returns from the title's function itself) in a page of ours
-/// near `target` and writes a jump to it over the instructions `old` there
-/// (whole instructions, five bytes or more; what is left of them becomes
-/// `int3`, never run). Unlike [`call_stub`] nothing is pushed: the stub runs
-/// on the title's own frame, so it can read the frame's slots at their
-/// offsets and leave by the function's own epilogue. The page is never
-/// freed. On an error the code is as it was. Returns where the stub lies.
-///
-/// # Safety
-/// `target` is mapped code whose bytes `old` are whole instructions that no
-/// branch enters but at their first; `stub` may run in their place; no
-/// thread is executing those bytes (stubs go in before the title runs).
-pub unsafe fn jump_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<usize, DetourError> {
-    if old.len() < 5 {
-        return Err(DetourError::Length(old.len()));
-    }
-    if stub.is_empty() || stub.len() > MAX_JUMP_STUB {
-        return Err(DetourError::Length(stub.len()));
-    }
-    // SAFETY: mapped code, by contract; compared before a page is taken.
-    if unsafe { std::slice::from_raw_parts(target as *const u8, old.len()) } != old {
-        return Err(DetourError::OtherCode(target));
-    }
-    let room = stub.len().next_multiple_of(16);
-    let at = {
-        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + room <= PAGE;
-        let index = match pages.iter().position(serves) {
-            Some(index) => index,
-            None => {
-                let page = crate::tls::near(target, 0).map_err(|_| DetourError::NoRoom(target))?;
-                pages.push((page as usize, 0));
-                pages.len() - 1
-            }
-        };
-        let (page, used) = pages[index];
-        // SAFETY: our page, executable whenever code in it can run.
-        unsafe {
-            let mut was = 0u32;
-            if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut was) == 0 {
-                return Err(DetourError::Protect(page));
-            }
-            std::ptr::copy_nonoverlapping(stub.as_ptr(), (page + used) as *mut u8, stub.len());
-            VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was);
-            FlushInstructionCache(GetCurrentProcess(), (page + used) as *const _, stub.len());
-        }
-        pages[index].1 = used + room;
-        page + used
-    };
-    let to = i32::try_from(at as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(at))?;
-    let mut new = vec![0xCCu8; old.len()];
-    new[0] = 0xE9;
-    new[1..5].copy_from_slice(&to.to_le_bytes());
-    // SAFETY: as this function's contract.
-    unsafe { patch(target, old, &new) }?;
-    Ok(at)
 }

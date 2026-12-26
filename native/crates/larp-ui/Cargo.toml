@@ -1,0 +1,16 @@
+[package]
+name = "larp-ui"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+default = []
+soft = ["dep:png"]
+test-hooks = []
+
+[dependencies]
+bytemuck.workspace = true
+fontdue.workspace = true
+png = { workspace = true, optional = true }

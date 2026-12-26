@@ -1,3 +1,4 @@
+// Adapted from larp-more-better v0.6.3 + v0.7.0 (862f596) (crates/larp-recomp/src/tupdate.rs), GPL-3.0-or-later.
 //! The pre-render bucket still claims one index at a time. Prefetch a later
 //! record once an in-range index is known, without adding a branch or a call.
 //!
@@ -97,17 +98,27 @@ fn flag(name: &str) -> bool {
 /// modules: `LARP_RECOMP_TUPDATE_OPT`, `LARP_ANIM_LPT_PRIO` and
 /// `LARP_STREAM_BIT_TEST_OR`, each enabled only by the exact value `1`.
 ///
+/// `patch(at, old, new)` publishes each edit: it must compare `old` against
+/// the live bytes at `at` and write `new` only on a match. Upstream calls
+/// `larp_loader::patch` here; in Tequila the loader passes it in, since the
+/// loader depends on this crate.
+///
 /// # Safety
 /// The entire image at `base` and of length `size` must be readable, and no
-/// guest code may run until this function returns.
-pub unsafe fn install(base: usize, size: usize) {
+/// guest code may run until this function returns. `patch` must be safe to
+/// call on that image under the same conditions.
+pub unsafe fn install<E: std::fmt::Display>(
+    base: usize,
+    size: usize,
+    patch: impl Fn(usize, &[u8], &[u8]) -> Result<(), E>,
+) {
     if flag("LARP_RECOMP_TUPDATE_OPT") {
         // SAFETY: delegated to caller.
-        unsafe { install_prefetch(base, size) };
+        unsafe { install_prefetch(base, size, &patch) };
     }
     if flag("LARP_ANIM_LPT_PRIO") {
         // SAFETY: delegated to caller.
-        match unsafe { install_anim_lpt_prio(base, size, LPT_BUILDER_HASH) } {
+        match unsafe { install_anim_lpt_prio(base, size, LPT_BUILDER_HASH, &patch) } {
             Ok(stub) => tracing::info!(
                 stub = format_args!("{stub:#x}"),
                 "T_update: anim post-job priority promotion active at 0x7487b"
@@ -117,7 +128,7 @@ pub unsafe fn install(base: usize, size: usize) {
     }
     if flag("LARP_STREAM_BIT_TEST_OR") {
         // SAFETY: delegated to caller.
-        match unsafe { install_stream_bit_test_or(base, size) } {
+        match unsafe { install_stream_bit_test_or(base, size, &patch) } {
             StreamBit::Installed => {
                 tracing::info!("T_update: streaming bit test-before-or active at 0x4d9edf0")
             }
@@ -138,7 +149,7 @@ pub unsafe fn install(base: usize, size: usize) {
     }
 }
 
-unsafe fn install_prefetch(base: usize, size: usize) {
+unsafe fn install_prefetch<E: std::fmt::Display>(base: usize, size: usize, patch: &impl Fn(usize, &[u8], &[u8]) -> Result<(), E>) {
     if size < BODY + BODY_LEN {
         tracing::warn!("T_update pre-render hint: title image is too short");
         return;
@@ -170,7 +181,7 @@ unsafe fn install_prefetch(base: usize, size: usize) {
 
     // Verify and publish both sides of the branch together, after other
     // installers ran and before any title threads start.
-    match unsafe { larp_loader::patch(base + BODY, &original, &patched) } {
+    match patch(base + BODY, &original, &patched) {
         Ok(()) => tracing::info!("T_update: pre-render record prefetch active at 0x4eeaa03"),
         Err(error) => tracing::warn!(%error, "T_update pre-render hint unavailable"),
     }
@@ -187,10 +198,11 @@ enum LptError {
     Patch { stub: usize, error: String },
 }
 
-unsafe fn install_anim_lpt_prio(
+unsafe fn install_anim_lpt_prio<E: std::fmt::Display>(
     base: usize,
     size: usize,
     builder_hash: &str,
+    patch: &impl Fn(usize, &[u8], &[u8]) -> Result<(), E>,
 ) -> Result<usize, LptError> {
     if size < LPT_BUILDER + LPT_BUILDER_LEN {
         return Err(LptError::Short);
@@ -206,14 +218,14 @@ unsafe fn install_anim_lpt_prio(
         return Err(LptError::Site);
     }
     // SAFETY: the verified site is mapped title code and no guest code runs.
-    unsafe { hook_lpt_site(base + LPT_SITE) }
+    unsafe { hook_lpt_site(base + LPT_SITE, patch) }
 }
 
 fn rel32(next: usize, to: usize) -> Option<i32> {
     i32::try_from(to as i128 - next as i128).ok()
 }
 
-unsafe fn hook_lpt_site(site: usize) -> Result<usize, LptError> {
+unsafe fn hook_lpt_site<E: std::fmt::Display>(site: usize, patch: &impl Fn(usize, &[u8], &[u8]) -> Result<(), E>) -> Result<usize, LptError> {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -237,8 +249,9 @@ unsafe fn hook_lpt_site(site: usize) -> Result<usize, LptError> {
     }
     let mut jump = [0xe9, 0, 0, 0, 0, 0x66, 0x90];
     jump[1..5].copy_from_slice(&to_stub.to_le_bytes());
-    // SAFETY: the caller's mapped site; `patch` verifies the original bytes.
-    match unsafe { larp_loader::patch(site, &LPT_SITE_ORIGINAL, &jump) } {
+    // The caller's mapped site; `patch` verifies the original bytes (its
+    // safety contract is the caller's, see `install`).
+    match patch(site, &LPT_SITE_ORIGINAL, &jump) {
         Ok(()) => Ok(page.keep()),
         Err(error) => Err(LptError::Patch {
             stub,
@@ -300,7 +313,7 @@ enum StreamBit {
     Failed(String),
 }
 
-unsafe fn install_stream_bit_test_or(base: usize, size: usize) -> StreamBit {
+unsafe fn install_stream_bit_test_or<E: std::fmt::Display>(base: usize, size: usize, patch: &impl Fn(usize, &[u8], &[u8]) -> Result<(), E>) -> StreamBit {
     if size < STREAM_BIT_RVA + STREAM_BIT_LEN {
         return StreamBit::Short;
     }
@@ -313,8 +326,8 @@ unsafe fn install_stream_bit_test_or(base: usize, size: usize) -> StreamBit {
     if live != ORIG96 || blake3::hash(live).to_hex().as_str() != STREAM_BIT_HASH {
         return StreamBit::Differs;
     }
-    // SAFETY: the verified leaf slot is mapped title code and no guest code runs.
-    match unsafe { larp_loader::patch(at, &ORIG96, &PATCH96) } {
+    // The verified leaf slot is mapped title code and no guest code runs.
+    match patch(at, &ORIG96, &PATCH96) {
         Ok(()) => StreamBit::Installed,
         Err(error) => StreamBit::Failed(error.to_string()),
     }
@@ -331,6 +344,30 @@ mod tests {
         VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    /// Stand-in for the loader's `patch` (Tequila injects it): writes `new`
+    /// at `at` only where the live bytes equal `old`.
+    fn test_patch(at: usize, old: &[u8], new: &[u8]) -> Result<(), String> {
+        if old.len() != new.len() {
+            return Err("lengths differ".into());
+        }
+        // SAFETY: tests pass mapped code they own.
+        let live = unsafe { std::slice::from_raw_parts(at as *const u8, old.len()) };
+        if live != old {
+            return Err("original bytes differ".into());
+        }
+        let mut was = 0;
+        // SAFETY: as above; protection restored and the cache flushed after.
+        unsafe {
+            if VirtualProtect(at as *const _, new.len(), PAGE_EXECUTE_READWRITE, &mut was) == 0 {
+                return Err("protect failed".into());
+            }
+            std::ptr::copy_nonoverlapping(new.as_ptr(), at as *mut u8, new.len());
+            VirtualProtect(at as *const _, new.len(), was, &mut was);
+            FlushInstructionCache(GetCurrentProcess(), at as *const _, new.len());
+        }
+        Ok(())
+    }
 
     #[test]
     fn opt_in_is_independent_and_strict() {
@@ -522,9 +559,40 @@ mod tests {
                 ("stream_bit_test_or", 0x4d9edf0, 0x4d9edf0 + 96),
             ]
         );
+        // Tequila's sync.rs has no TARGET_RANGES table: its public detour
+        // RVAs, each a 5-byte `jmp rel32`.
+        use crate::sync::{
+            CRIT_SECTION_LOCK_FAST_RVA, CRIT_SECTION_LOCK_RVA, CRIT_SECTION_UNLOCK_RVA,
+            MARK_STREAMING_BIT_RVA, MARK_STREAMING_RAW_RVA, MPMC_DRAIN_QUEUE_RVA,
+            MPMC_PRIORITY_POP_RVA, MPMC_PRIORITY_PUSH_RVA, NODE_SPIN_LOCK_RVA,
+            NODE_SPIN_TRY_LOCK_RVA, RWLOCK_ACQ_READ_RVA, RWLOCK_ACQ_WRITE_RVA,
+            RWLOCK_REL_READ_RVA, RWLOCK_REL_SHARED_DIRECT_RVA, RWLOCK_REL_WRITE_RVA,
+            WAIT_GFX_FLUSH_RVA,
+        };
+        let sync_ranges: Vec<(&str, usize, usize)> = [
+            ("vic_CriticalSectionLock", CRIT_SECTION_LOCK_RVA),
+            ("CriticalSectionLockFast", CRIT_SECTION_LOCK_FAST_RVA),
+            ("NodeSpinLock", NODE_SPIN_LOCK_RVA),
+            ("NodeSpinTryLock", NODE_SPIN_TRY_LOCK_RVA),
+            ("vic_CriticalSectionUnlock", CRIT_SECTION_UNLOCK_RVA),
+            ("MpmcPriorityPop", MPMC_PRIORITY_POP_RVA),
+            ("MpmcPriorityPush", MPMC_PRIORITY_PUSH_RVA),
+            ("MpmcDrainQueue", MPMC_DRAIN_QUEUE_RVA),
+            ("vic_MarkStreamingBit", MARK_STREAMING_BIT_RVA),
+            ("vic_MarkStreamingBitRaw", MARK_STREAMING_RAW_RVA),
+            ("RwLockAcquireRead", RWLOCK_ACQ_READ_RVA),
+            ("RwLockAcquireWrite", RWLOCK_ACQ_WRITE_RVA),
+            ("RwLockReleaseRead", RWLOCK_REL_READ_RVA),
+            ("RwLockReleaseWrite", RWLOCK_REL_WRITE_RVA),
+            ("RwLockReleaseSharedDirect", RWLOCK_REL_SHARED_DIRECT_RVA),
+            ("WaitGfxFlush", WAIT_GFX_FLUSH_RVA),
+        ]
+        .into_iter()
+        .map(|(name, rva)| (name, rva, rva + 5))
+        .collect();
         let mut overlaps = Vec::new();
         for &(ours, start, end) in PATCH_RANGES {
-            for &(theirs, other_start, other_end) in crate::sync::TARGET_RANGES {
+            for &(theirs, other_start, other_end) in &sync_ranges {
                 if start < other_end && other_start < end {
                     overlaps.push((ours, theirs));
                 }
@@ -834,7 +902,7 @@ mod tests {
         let image = unsafe { alloc(size, PAGE_READWRITE) };
         let base = image as usize;
         let slot = unsafe { image.add(STREAM_BIT_RVA) };
-        let install = |size| unsafe { install_stream_bit_test_or(base, size) };
+        let install = |size| unsafe { install_stream_bit_test_or(base, size, &test_patch) };
         assert_eq!(install(size - 1), StreamBit::Short);
         assert_eq!(install(size), StreamBit::Differs);
 
@@ -949,7 +1017,7 @@ mod tests {
         run_lpt(enter, false);
 
         let hash = builder_hash(image);
-        let stub = unsafe { install_anim_lpt_prio(base, LPT_IMAGE, &hash) }.unwrap();
+        let stub = unsafe { install_anim_lpt_prio(base, LPT_IMAGE, &hash, &test_patch) }.unwrap();
         let live = unsafe { get(site as *const u8, LPT_SITE_LEN) };
         assert_eq!(live[0], 0xe9);
         assert_eq!(live[5..], [0x66, 0x90]);
@@ -969,7 +1037,7 @@ mod tests {
 
         run_lpt(enter, true);
         assert_eq!(
-            unsafe { install_anim_lpt_prio(base, LPT_IMAGE, &hash) },
+            unsafe { install_anim_lpt_prio(base, LPT_IMAGE, &hash, &test_patch) },
             Err(LptError::Builder)
         );
         unsafe {
@@ -985,7 +1053,7 @@ mod tests {
         let base = image as usize;
         let site = unsafe { image.add(LPT_SITE) };
         let hash = builder_hash(image);
-        let install = |size, hash: &str| unsafe { install_anim_lpt_prio(base, size, hash) };
+        let install = |size, hash: &str| unsafe { install_anim_lpt_prio(base, size, hash, &test_patch) };
         assert_eq!(install(LPT_IMAGE - 1, &hash), Err(LptError::Short));
         assert_eq!(install(LPT_IMAGE, LPT_BUILDER_HASH), Err(LptError::Builder));
         assert_eq!(unsafe { get(site, LPT_SITE_LEN) }, LPT_SITE_ORIGINAL);
@@ -995,7 +1063,7 @@ mod tests {
             install(LPT_IMAGE, &builder_hash(image)),
             Err(LptError::Site)
         );
-        let Err(LptError::Patch { stub, .. }) = (unsafe { hook_lpt_site(site as usize) }) else {
+        let Err(LptError::Patch { stub, .. }) = (unsafe { hook_lpt_site(site as usize, &test_patch) }) else {
             panic!("a mismatched site must refuse the patch");
         };
         assert_eq!(unsafe { query(stub) }.State, MEM_FREE);

@@ -16,8 +16,6 @@
 //!   own "no match". Found by the LinkoArts fork of larp; both as VODKA v0.9.1 answers them (GPL-3.0-or-later).
 //!
 //! `LARP_SCRIPT_GUARD=0` turns all of it off.
-//!
-//! Taken from Tequila v0.6.0 (GPL-3.0-or-later).
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 

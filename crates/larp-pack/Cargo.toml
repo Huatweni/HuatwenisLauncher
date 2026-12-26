@@ -1,0 +1,22 @@
+[package]
+name = "larp-pack"
+description = "Makes render.pack: the game's programs as PC programs, from the player's own files (native/docs/MAKING_THE_PACK.md)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "make-pack"
+path = "src/main.rs"
+
+[dependencies]
+blake3.workspace = true
+larp-archive.workspace = true
+larp-shader.workspace = true
+# (The converter allocates on every thread at once: `apps/larp` has the same.)
+mimalloc.workspace = true
+
+[lints]
+workspace = true

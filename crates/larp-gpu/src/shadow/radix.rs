@@ -1,3 +1,5 @@
+// Adapted from larp-more-better v0.7.0 (commit 862f596, `crates/larp-gpu/src/shadow/radix.rs`),
+// GPL-3.0-or-later.
 //! Lock-free 2-level 64 KiB direct radix page table for [`super::BUFFERS`].
 //!
 //! Geometry:

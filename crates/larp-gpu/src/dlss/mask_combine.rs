@@ -4,6 +4,11 @@
 //! (`max(reactive, transparency_and_composition) >= 0.5 ? 1.0 : 0.0`) into a
 //! pooled ring of `R8_UNORM` textures with proper `NON_PIXEL_SHADER_RESOURCE <-> UNORDERED_ACCESS`
 //! barriers (zero `larp-shader` edits).
+//!
+//! Adapted from larp-more-better v0.7.0 (`crates/larp-gpu/src/dlss/mask_combine.rs`,
+//! commit 862f596), GPL-3.0-or-later. Tequila runs it only when the title hands a
+//! distinct transparency/composition mask; a reactive mask alone is bound as before.
+//! `LARP_DLSS_MASK_COMBINE=0` (or `off`, `false`, `no`) binds the raw reactive mask.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -63,6 +68,12 @@ void larp_dlss_mask_combine(uint3 id : SV_DispatchThreadID)
     mask_out[id.xy] = max(r, t) >= 0.5 ? 1.0 : 0.0;
 }
 "#;
+
+/// Whether the combiner may run (`LARP_DLSS_MASK_COMBINE`, default on).
+pub(super) fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::renderopt::enabled_by_default("LARP_DLSS_MASK_COMBINE"))
+}
 
 pub(super) fn source() -> String {
     format!("#define LARP_MASK_ROOT \"{ROOT}\"\n{SOURCE}")
@@ -202,6 +213,7 @@ fn make_mask_texture(device: &ID3D12Device, size: [u32; 2], track_hostmem: bool)
     };
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let mut made: Option<ID3D12Resource> = None;
+    let _zone = larp_tracy::zone!("driver: mask texture made");
     // SAFETY: plain committed resource creation in REST (`NON_PIXEL_SHADER_RESOURCE`).
     unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, REST, None, &mut made) }.ok()?;
     let made = made?;
@@ -224,7 +236,6 @@ fn acquire_output(device: &ID3D12Device, alloc_size: [u32; 2]) -> Option<(ID3D12
             return Some((inner.textures[idx].clone(), None));
         }
         let tex = existing.textures[idx].clone();
-        // Bump index via lightweight clone update only if shared.
         let next_idx = existing.next.wrapping_add(1);
         let updated = Arc::new(RingPool {
             size: existing.size,
@@ -262,6 +273,7 @@ fn acquire_heap(device: &ID3D12Device) -> Option<ID3D12DescriptorHeap> {
             })
         }
         .ok()?;
+        crate::hostmem::descriptor_heap(device, &made);
         heaps.0.push(made);
     }
     Some(heaps.0[NEXT_HEAP.fetch_add(1, Ordering::Relaxed) % HEAPS].clone())
@@ -340,7 +352,8 @@ unsafe fn dispatch_into(
 }
 
 /// Combines `reactive` (`0xD8`) and/or `transparency` (`0x108`) into a pooled binary `R8_UNORM` mask
-/// texture on `list`, restoring title recording state afterwards and keeping the texture & heap alive on `list`.
+/// texture on `list`, flushing any queued enhanced barriers on the inputs before dispatch, restoring
+/// title recording state afterwards, and keeping the texture & heap alive on `list`.
 pub(super) fn record(
     list: &crate::host::HostList,
     state: &mut crate::draw::State,
@@ -361,10 +374,12 @@ pub(super) fn record(
         crate::host::retire(old);
     }
     let heap = acquire_heap(device)?;
-    // SAFETY: `list` is open; `reactive` and `transparency` are already in `NON_PIXEL_SHADER_RESOURCE`.
-    let ok = list.foreign(|| unsafe {
-        dispatch_into(device, &list.list, pass, &heap, reactive, transparency, &out_tex, render)
-    });
+    crate::cardzones::own(list, "layer: DLSS reactive/transparency mask combine");
+    // Flush queued input transitions (`title_transition`) before dispatching the
+    // compute shader so release builds never sample inputs in their prior UAV/RT state.
+    list.flush_pending_barriers();
+    // SAFETY: `list` is open; `reactive` and `transparency` are now flushed into `NON_PIXEL_SHADER_RESOURCE`.
+    let ok = unsafe { dispatch_into(device, &list.list, pass, &heap, reactive, transparency, &out_tex, render) };
     state.after_foreign(list);
     if !ok {
         return None;
@@ -427,7 +442,6 @@ mod tests {
                     .unwrap()
             });
 
-            // Create 4x1 R8_UNORM reactive and 4x1 R8G8B8A8_UNORM transparency (testing both .r and .a).
             let make_tex = |fmt: DXGI_FORMAT, state: D3D12_RESOURCE_STATES| -> ID3D12Resource {
                 let mut tex: Option<ID3D12Resource> = None;
                 device

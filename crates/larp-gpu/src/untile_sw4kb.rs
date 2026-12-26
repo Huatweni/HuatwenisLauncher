@@ -1,130 +1,26 @@
 //! Host-only streamed texture utility. This shader does not enter guest translation or the PSO catalog.
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
-use std::sync::{Arc, Mutex, OnceLock};
+//! Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later).
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
 
-use larp_formats::texture::{Layout, Sw4KbAddress};
-use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+use larp_formats::texture::{Dimension, Layout, Swizzle};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows::core::{Interface, Result};
+use windows::core::Result;
 
-use crate::host::{PooledUpload, transition};
-use crate::texevents::Hosted;
+use crate::host::transition;
 
 const MIN_BYTES: u64 = 256 << 10;
 const GROUP_WIDTH: u32 = 64;
-const RING_ALIGN: u64 = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
-const DEFAULT_RING_BYTES: u64 = 64 << 20;
-const SMALL_CARD_RING_BYTES: u64 = 32 << 20;
-const SMALL_CARD_VRAM: u64 = 8 << 30;
-const MAX_MULTI_CHUNK_BYTES: u64 = 16 << 20;
-const INITIAL_COMPUTE_LISTS: usize = 4;
-const MAX_IN_FLIGHT: usize = 32;
 
 static GPU_MIPS: AtomicU64 = AtomicU64::new(0);
 static GPU_BYTES: AtomicU64 = AtomicU64::new(0);
 static CPU_MIPS: AtomicU64 = AtomicU64::new(0);
-static BG_BATCHES: AtomicU64 = AtomicU64::new(0);
-static RING_FALLBACKS: AtomicU64 = AtomicU64::new(0);
-static DIRECT_GATE_SKIPS: AtomicU64 = AtomicU64::new(0);
-static SUBMITTED_TICKET: AtomicU64 = AtomicU64::new(0);
-static COMPLETED_TICKET: AtomicU64 = AtomicU64::new(0);
-static RETIRED_TICKET: AtomicU64 = AtomicU64::new(0);
-static WARM_STARTED: AtomicBool = AtomicBool::new(false);
-static BG_DEAD: AtomicBool = AtomicBool::new(false);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Mode {
-    Off,
-    Direct,
-    Background,
-}
-
-pub(crate) fn parse_mode(sw4kb: Option<&str>, bg: Option<&str>) -> Mode {
-    let bg_on = bg.map(str::trim).is_some_and(|s| {
-        s == "1"
-            || s.eq_ignore_ascii_case("true")
-            || s.eq_ignore_ascii_case("on")
-            || s.eq_ignore_ascii_case("yes")
-    });
-    match sw4kb.map(str::trim) {
-        Some("2") => Mode::Background,
-        Some(s) if s.eq_ignore_ascii_case("bg") || s.eq_ignore_ascii_case("v2") => Mode::Background,
-        Some("1") => {
-            if bg_on { Mode::Background } else { Mode::Direct }
-        }
-        _ => Mode::Off,
-    }
-}
-
-#[inline(never)]
-pub(crate) fn mode() -> Mode {
-    static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        let m = parse_mode(
-            std::env::var("LARP_GPU_UNTILE_SW4KB").ok().as_deref(),
-            std::env::var("LARP_GPU_UNTILE_BG").ok().as_deref(),
-        );
-        if m != Mode::Off {
-            tracing::info!(?m, "streamed mip GPU untile mode");
-        }
-        m
-    })
-}
 
 #[inline(never)]
 pub(crate) fn enabled() -> bool {
-    mode() != Mode::Off
-}
-
-#[inline]
-pub(crate) fn background_enabled() -> bool {
-    mode() == Mode::Background
-}
-
-/// Fast non-reentrant one-shot background warmup triggered after `Host` initialization.
-/// Checks an inline `AtomicBool` first so steady-state `host()` calls pay a single byte load,
-/// and initializes `BG` asynchronously so neither `host()` nor `with_mips` ever blocks or deadlocks.
-#[inline]
-pub(crate) fn warm(host: &'static crate::host::Host) {
-    if !WARM_STARTED.load(Relaxed) {
-        warm_slow(host);
-    }
-}
-
-#[inline(never)]
-fn warm_slow(host: &'static crate::host::Host) {
-    if WARM_STARTED.swap(true, AcqRel) || mode() != Mode::Background {
-        return;
-    }
-    if let Err(error) = std::thread::Builder::new()
-        .name("larp-bg-untile-init".into())
-        .spawn(move || {
-            let _ = bg_handle(host);
-        })
-    {
-        let _ = BG.set(None);
-        tracing::warn!(%error, "streamed mip background untiler warmup thread spawn failed");
-    }
-}
-
-/// True when background mode is configured AND `BgUntiler` is active (or still warming up on an
-/// `ID3D12Device10`-capable `Host`, or before `Host` initialization in early startup / unit tests).
-/// Never initializes `BgUntiler` synchronously on the caller's thread.
-#[inline(never)]
-pub(crate) fn background_active() -> bool {
-    if mode() != Mode::Background || BG_DEAD.load(Acquire) {
-        return false;
-    }
-    if let Some(slot) = BG.get() {
-        return slot.is_some();
-    }
-    match crate::host::host_if_initialized() {
-        Some(host) => host.device10().is_some(),
-        None => true,
-    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LARP_GPU_UNTILE_SW4KB").as_deref() == Ok("1"))
 }
 
 pub(crate) fn cpu_mips(count: u64) {
@@ -136,17 +32,11 @@ pub(crate) fn log_counts() {
     let gpu_untiled_mips = GPU_MIPS.load(Relaxed);
     let gpu_untiled_bytes = GPU_BYTES.load(Relaxed);
     let cpu_fallback_mips = CPU_MIPS.load(Relaxed);
-    let bg_batches = BG_BATCHES.load(Relaxed);
-    let ring_fallbacks = RING_FALLBACKS.load(Relaxed);
-    let direct_gate_skips = DIRECT_GATE_SKIPS.load(Relaxed);
     if gpu_untiled_mips != 0 || cpu_fallback_mips != 0 {
         tracing::info!(
             gpu_untiled_mips,
             gpu_untiled_bytes,
             cpu_fallback_mips,
-            bg_batches,
-            ring_fallbacks,
-            direct_gate_skips,
             "streamed mip untile"
         );
     }
@@ -168,11 +58,45 @@ struct Constants {
     tail_y: u32,
 }
 
-#[derive(Clone)]
+// The CPU layout keeps its swizzle axes private. These are the X bits
+// of GFX10 thin Standard 256-byte microtiles, followed by Y,X,Y,X.
+// All remaining bits above the element size belong to Y. The readback
+// test compares each element size and tail against Layout::detile.
+fn address(layout: &Layout, level: u32, slice: u32) -> Option<(u64, u64, u32, u32)> {
+    let d = &layout.desc;
+    if d.dimension != Dimension::Tex2d
+        || d.swizzle != Swizzle::SW_4KB_S
+        || d.samples != 1
+        || layout.thick
+        || slice >= layout.slices
+        || !layout.addressable()
+        || layout.alignment != 4096
+    {
+        return None;
+    }
+    let x_mask = match d.element_bytes {
+        1 => 0xa0f,
+        2 => 0xa8e,
+        4 => 0xa8c,
+        8 => 0xac8,
+        16 => 0xac0,
+        _ => return None,
+    };
+    let y_mask = 0xfff ^ x_mask ^ (d.element_bytes - 1);
+    let mip = layout.mips.get(level as usize)?;
+    let offset = u64::from(slice) * layout.slice_size + mip.offset;
+    let size = if mip.tail.is_some() {
+        layout.alignment
+    } else {
+        u64::from(mip.pitch) * u64::from(mip.rows) * u64::from(d.element_bytes)
+    };
+    Some((offset, size, x_mask, y_mask))
+}
+
 pub(crate) struct Mip {
     pub(crate) subresource: u32,
-    pub(crate) footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    pub(crate) source: std::ops::Range<usize>,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    source: std::ops::Range<usize>,
     constants: Constants,
     staged_offset: u64,
 }
@@ -219,25 +143,19 @@ impl Mip {
         rows: u32,
         row_bytes: u64,
     ) -> Option<Self> {
-        let Sw4KbAddress {
-            offset,
-            size,
-            pitch_blocks,
-            x_shift,
-            y_shift,
-            x_mask,
-            y_mask,
-            tail_x,
-            tail_y,
-        } = layout.sw4kb_address(level, slice)?;
+        let (offset, size, x_mask, y_mask) = address(layout, level, slice)?;
+        let [x_shift, y_shift, _] = layout.block.map(u32::trailing_zeros);
         let mip = layout.mips.get(level as usize)?;
+        let pitch_blocks = mip.pitch >> x_shift;
+        let (tail_x, tail_y) = mip.tail.map_or((0, 0), |t| (t.x, t.y));
         let element_bytes = layout.desc.element_bytes;
         let row_pitch = footprint.Footprint.RowPitch;
         if rows != mip.height
             || footprint.Footprint.Depth != 1
             || row_bytes != u64::from(mip.width) * u64::from(element_bytes)
             || row_bytes > u64::from(row_pitch)
-            || !row_pitch.is_multiple_of(16)
+            || !row_pitch.is_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)
+            || (row_pitch / 16).div_ceil(GROUP_WIDTH) > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION
             || rows.checked_mul(row_pitch).is_none()
             || size > u64::from(u32::MAX)
         {
@@ -274,39 +192,10 @@ impl Mip {
     }
 
     fn texel_bytes(&self) -> u64 {
-        u64::from(self.constants.width)
-            * u64::from(self.constants.height)
-            * u64::from(self.constants.element_bytes)
+        u64::from(self.constants.width) * u64::from(self.constants.height) * u64::from(self.constants.element_bytes)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-pub(crate) fn plan_mip(
-    layout: &Layout,
-    level: u32,
-    slice: u32,
-    read_offset: u64,
-    read_len: usize,
-    subresource: u32,
-    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    rows: u32,
-    row_bytes: u64,
-) -> Option<Mip> {
-    Mip::plan(
-        layout,
-        level,
-        slice,
-        read_offset,
-        read_len,
-        subresource,
-        footprint,
-        rows,
-        row_bytes,
-    )
-}
-
-#[derive(Clone)]
 struct Pipeline {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -319,31 +208,10 @@ impl Pipeline {
             windows::core::s!("main"),
             windows::core::s!("cs_5_1"),
         )?;
-        let constants = D3D12_ROOT_PARAMETER {
-            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-            Anonymous: D3D12_ROOT_PARAMETER_0 {
-                Constants: D3D12_ROOT_CONSTANTS {
-                    ShaderRegister: 0,
-                    RegisterSpace: 0,
-                    Num32BitValues: (size_of::<Constants>() / 4) as u32,
-                },
-            },
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-        };
-        let descriptor = |kind| D3D12_ROOT_PARAMETER {
-            ParameterType: kind,
-            Anonymous: D3D12_ROOT_PARAMETER_0 {
-                Descriptor: D3D12_ROOT_DESCRIPTOR {
-                    ShaderRegister: 0,
-                    RegisterSpace: 0,
-                },
-            },
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-        };
         let params = [
-            constants,
-            descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV),
-            descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV),
+            crate::host::root_param_constants(0, (size_of::<Constants>() / 4) as u32),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
         ];
         let root = crate::host::root_signature_from_params(device, &params)?;
         // SAFETY: the pipeline description borrows the live signature and bytecode.
@@ -360,13 +228,7 @@ impl Pipeline {
         }
     }
 
-    unsafe fn dispatch(
-        &self,
-        list: &ID3D12GraphicsCommandList,
-        constants: &Constants,
-        source: u64,
-        output: u64,
-    ) {
+    unsafe fn dispatch(&self, list: &ID3D12GraphicsCommandList, constants: &Constants, source: u64, output: u64) {
         // SAFETY: source and output are live buffers in SRV and UAV states,
         // and the plan bounds every shader access to these bindings.
         unsafe {
@@ -378,28 +240,25 @@ impl Pipeline {
             );
             list.SetComputeRootShaderResourceView(1, source);
             list.SetComputeRootUnorderedAccessView(2, output);
-            list.Dispatch(
-                (constants.row_pitch / 16).div_ceil(GROUP_WIDTH),
-                constants.height,
-                1,
-            );
+            list.Dispatch((constants.row_pitch / 16).div_ceil(GROUP_WIDTH), constants.height, 1);
         }
     }
 
-    /// Records the same dispatch and barriers for the v1 direct-list runtime and readback test.
+    /// Records the same dispatch and barriers for the runtime and readback test.
     unsafe fn record(
         &self,
         list: &ID3D12GraphicsCommandList,
         staged: &ID3D12Resource,
         output: &ID3D12Resource,
         mips: &[Mip],
+        initial: D3D12_RESOURCE_STATES,
     ) {
         // SAFETY: buffers are live, their initial states match the transitions,
         // and all mip plans refer to disjoint output footprints.
         unsafe {
             list.ResourceBarrier(&[transition(
                 staged,
-                D3D12_RESOURCE_STATE_COPY_DEST,
+                initial,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )]);
             list.SetComputeRootSignature(&self.root);
@@ -427,1110 +286,174 @@ impl Pipeline {
 struct PackedMips {
     upload_len: u64,
     output_len: u64,
-    uploads: Vec<(std::ops::Range<usize>, u64)>,
     mips: Vec<Mip>,
-}
-
-#[derive(Default)]
-struct PackedMipsBuilder {
-    upload_len: u64,
-    output_len: u64,
-    uploads: Vec<(std::ops::Range<usize>, u64)>,
-    seen: crate::host::FastMap<(usize, usize), u64>,
-    mips: Vec<Mip>,
-}
-
-impl PackedMipsBuilder {
-    /// Appends `mip` in `O(1)` if the resulting `upload_len` and `output_len` both stay `<= cap`.
-    fn try_push(&mut self, mut mip: Mip, cap: u64) -> std::result::Result<(), Mip> {
-        let key = (mip.source.start, mip.source.end);
-        let existing = self.seen.get(&key).copied();
-        let next_upload = match existing {
-            Some(_) => self.upload_len,
-            None => match self.upload_len.checked_add(mip.source.len() as u64) {
-                Some(n) => n,
-                None => return Err(mip),
-            },
-        };
-        let aligned_out = self
-            .output_len
-            .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
-        let Some(next_output) = aligned_out.checked_add(mip.output_len()) else {
-            return Err(mip);
-        };
-        if next_upload > cap || next_output > cap {
-            return Err(mip);
-        }
-        mip.staged_offset = match existing {
-            Some(off) => off,
-            None => {
-                let off = self.upload_len;
-                self.seen.insert(key, off);
-                self.uploads.push((mip.source.clone(), off));
-                self.upload_len = next_upload;
-                off
-            }
-        };
-        mip.footprint.Offset = aligned_out;
-        self.output_len = next_output;
-        self.mips.push(mip);
-        Ok(())
-    }
-
-    fn finish(&mut self) -> Option<PackedMips> {
-        if self.mips.is_empty() {
-            return None;
-        }
-        self.seen.clear();
-        Some(PackedMips {
-            upload_len: std::mem::replace(&mut self.upload_len, 0),
-            output_len: std::mem::replace(&mut self.output_len, 0),
-            uploads: std::mem::take(&mut self.uploads),
-            mips: std::mem::take(&mut self.mips),
-        })
-    }
 }
 
 impl PackedMips {
-    fn new(mips: Vec<Mip>) -> Option<Self> {
+    fn new(mut mips: Vec<Mip>) -> Option<Self> {
         if mips.is_empty() {
             return None;
         }
-        let mut builder = PackedMipsBuilder::default();
-        for mip in mips {
-            builder.try_push(mip, u64::MAX).ok()?;
+        let (mut upload_len, mut output_len) = (0u64, 0u64);
+        for mip in &mut mips {
+            mip.staged_offset = upload_len;
+            // Each source is a complete set of 4 KiB tiles.
+            upload_len = upload_len.checked_add(mip.source.len() as u64)?;
+            mip.footprint.Offset =
+                output_len.checked_next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT))?;
+            output_len = mip.footprint.Offset.checked_add(mip.output_len())?;
         }
-        builder.finish()
+        Some(Self {
+            upload_len,
+            output_len,
+            mips,
+        })
     }
 
     /// The mapped destination has at least upload_len writable bytes.
     unsafe fn fill_upload(&self, at: *mut u8, bytes: &[u8]) {
-        for (source, staged_offset) in &self.uploads {
-            let src = &bytes[source.clone()];
-            // SAFETY: offsets pack disjoint mip tile ranges into the allocated upload region.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    src.as_ptr(),
-                    at.add(*staged_offset as usize),
-                    src.len(),
-                )
-            };
+        for mip in &self.mips {
+            let src = &bytes[mip.source.clone()];
+            // SAFETY: offsets pack disjoint mip ranges into the allocated upload region.
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), at.add(mip.staged_offset as usize), src.len()) };
         }
     }
 
     /// Records the upload-to-scratch copy and dispatches used by both the
-    /// v1 direct-list runtime and hardware proof. Buffers must survive queue completion.
+    /// runtime and hardware proof. Buffers must survive queue completion.
     unsafe fn record(
         &self,
         pipeline: &Pipeline,
         list: &ID3D12GraphicsCommandList,
-        upload: (&ID3D12Resource, u64),
+        upload: Option<(&ID3D12Resource, u64)>,
         scratch: (&ID3D12Resource, &ID3D12Resource),
     ) {
-        let (upload, upload_offset) = upload;
         let (staged, output) = scratch;
         // SAFETY: the caller holds the packed upload and both scratch buffers.
         unsafe {
-            list.CopyBufferRegion(staged, 0, upload, upload_offset, self.upload_len);
-            pipeline.record(list, staged, output, &self.mips);
-        }
-    }
-}
-
-/// Reserved contiguous ring window `[start, end)` mapped at `offset = start % cap`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RingSlice {
-    offset: u64,
-    start: u64,
-    end: u64,
-}
-
-/// Monotonic virtual-offset sub-allocator over a fixed-capacity ring buffer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RingCursor {
-    cap: u64,
-    head: u64,
-    tail: u64,
-}
-
-impl RingCursor {
-    fn new(cap: u64) -> Self {
-        debug_assert!(cap >= RING_ALIGN && cap.is_multiple_of(RING_ALIGN));
-        Self { cap, head: 0, tail: 0 }
-    }
-
-    /// Reserves `len` contiguous physical bytes without mutating `self.tail`.
-    fn peek(&self, len: u64) -> Option<RingSlice> {
-        if len == 0 || len > self.cap {
-            return None;
-        }
-        let pos = self.tail.next_multiple_of(RING_ALIGN);
-        let phys = pos % self.cap;
-        let start = if phys + len <= self.cap {
-            pos
-        } else {
-            pos.checked_add(self.cap - phys)?
-        };
-        let end = start.checked_add(len)?;
-        let effective_head = if self.head == self.tail { start } else { self.head };
-        if end - effective_head > self.cap {
-            return None;
-        }
-        Some(RingSlice { offset: start % self.cap, start, end })
-    }
-
-    fn commit(&mut self, slice: RingSlice) {
-        if self.head == self.tail {
-            self.head = slice.start;
-        }
-        self.tail = slice.end;
-    }
-
-    fn retire_to(&mut self, head: u64) {
-        self.head = self.head.max(head);
-    }
-}
-
-struct DeferredDrop {
-    _texture: ID3D12Resource,
-    _keep_alive: Option<Arc<Hosted>>,
-}
-
-struct BgReservation {
-    res_id: u64,
-    in_slice: RingSlice,
-    out_slice: RingSlice,
-    allocator: ID3D12CommandAllocator,
-    list7: ID3D12GraphicsCommandList7,
-}
-
-type RecordedBatch = std::result::Result<
-    (u64, ID3D12CommandAllocator, ID3D12GraphicsCommandList7, ID3D12CommandList),
-    (u64, Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList7)>),
->;
-
-struct InFlight {
-    res_id: u64,
-    submitted: bool,
-    ticket: u64,
-    in_start: u64,
-    out_start: u64,
-    list_pair: Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList7)>,
-    retained: Option<DeferredDrop>,
-}
-
-struct BgUntiler {
-    pipeline: Pipeline,
-    queue: std::mem::ManuallyDrop<ID3D12CommandQueue>,
-    fence: std::mem::ManuallyDrop<ID3D12Fence>,
-    input: std::mem::ManuallyDrop<ID3D12Resource>,
-    input_heap_type: D3D12_HEAP_TYPE,
-    input_mapped: *mut u8,
-    input_va: u64,
-    input_ring: RingCursor,
-    output: std::mem::ManuallyDrop<ID3D12Resource>,
-    output_va: u64,
-    output_ring: RingCursor,
-    free_lists: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList7)>,
-    in_flight: VecDeque<InFlight>,
-    next_reservation: u64,
-    next_ticket: u64,
-    last_completed: u64,
-    waited_title_compute: u64,
-    poisoned: bool,
-    #[cfg_attr(not(test), allow(dead_code))]
-    committed_buffers: u64,
-}
-
-// SAFETY: D3D12 interfaces are free-threaded; mutable ring/queue state is protected by `Mutex<BgUntiler>`,
-// while disjoint reserved `[in_slice.offset .. +upload_len)` windows are written exclusively by their reservation owner.
-unsafe impl Send for BgUntiler {}
-
-impl BgUntiler {
-    fn new(device: &ID3D12Device, ring_bytes: u64) -> Result<Self> {
-        let cap = ring_bytes.max(RING_ALIGN).next_multiple_of(RING_ALIGN);
-        let device10: ID3D12Device10 = device.cast()?;
-        let pipeline = Pipeline::new(device)?;
-        // SAFETY: valid queue and fence descriptions on a live D3D12 device.
-        let (queue, fence) = unsafe {
-            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
-                Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
-                Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
-                NodeMask: 0,
-            })?;
-            let _ = crate::nvapi::notify_out_of_band_queue(&queue, crate::nvapi::OutOfBandQueue::Ignore);
-            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-            (queue, fence)
-        };
-        let mut committed_buffers = 0u64;
-        let (input, input_heap_type, input_mapped) =
-            create_input_ring(device, &device10, cap, &mut committed_buffers)?;
-        let output = create_output_ring(device, &device10, cap, &mut committed_buffers)?;
-        // SAFETY: live committed buffer resources.
-        let (input_va, output_va) = unsafe { (input.GetGPUVirtualAddress(), output.GetGPUVirtualAddress()) };
-        let mut free_lists = Vec::with_capacity(INITIAL_COMPUTE_LISTS);
-        for _ in 0..INITIAL_COMPUTE_LISTS {
-            free_lists.push(new_compute_list(device)?);
-        }
-        Ok(Self {
-            pipeline,
-            queue: std::mem::ManuallyDrop::new(queue),
-            fence: std::mem::ManuallyDrop::new(fence),
-            input: std::mem::ManuallyDrop::new(input),
-            input_heap_type,
-            input_mapped,
-            input_va,
-            input_ring: RingCursor::new(cap),
-            output: std::mem::ManuallyDrop::new(output),
-            output_va,
-            output_ring: RingCursor::new(cap),
-            free_lists,
-            in_flight: VecDeque::with_capacity(MAX_IN_FLIGHT),
-            next_reservation: 1,
-            next_ticket: 1,
-            last_completed: 0,
-            waited_title_compute: 0,
-            poisoned: false,
-            committed_buffers,
-        })
-    }
-
-    #[cfg(test)]
-    fn retire(&mut self) -> u64 {
-        let mut retired = Vec::new();
-        self.take_retired(&mut retired).0
-    }
-
-    fn take_retired(&mut self, retired: &mut Vec<DeferredDrop>) -> (u64, bool) {
-        // SAFETY: live D3D12 fence (`u64::MAX` if device is removed).
-        let completed = unsafe { self.fence.GetCompletedValue() };
-        self.last_completed = self.last_completed.max(completed);
-        let mut popped = false;
-        while self
-            .in_flight
-            .front()
-            .is_some_and(|e| e.submitted && (e.ticket == 0 || completed >= e.ticket))
-        {
-            let Some(mut done) = self.in_flight.pop_front() else { break };
-            popped = true;
-            if completed != u64::MAX
-                && !self.poisoned
-                && let Some(pair) = done.list_pair.take()
-            {
-                self.free_lists.push(pair);
-            }
-            if let Some(ret) = done.retained.take() {
-                retired.push(ret);
-            }
-        }
-        if popped {
-            let (in_head, out_head) = match self.in_flight.front() {
-                Some(next) => (next.in_start, next.out_start),
-                None => (self.input_ring.tail, self.output_ring.tail),
+            let initial = if let Some((upload, offset)) = upload {
+                list.CopyBufferRegion(staged, 0, upload, offset, self.upload_len);
+                D3D12_RESOURCE_STATE_COPY_DEST
+            } else {
+                // CVV staging is already resident and populated by the CPU.
+                D3D12_RESOURCE_STATE_COMMON
             };
-            self.input_ring.retire_to(in_head);
-            self.output_ring.retire_to(out_head);
-        }
-        (self.last_completed, self.in_flight.is_empty())
-    }
-
-    /// Orders this background streaming queue behind any pending asynchronous D3D12MA texture-heap
-    /// `EnqueueMakeResident` paging fence so `CopyTextureRegion` never writes a non-resident heap.
-    fn gate_residency(&mut self) -> bool {
-        if let Err(error) = crate::residency::gate(&self.queue) {
-            tracing::warn!(%error, "background mip untiler residency gate failed; disabling background queue");
-            RING_FALLBACKS.fetch_add(1, Relaxed);
-            self.poisoned = true;
-            BG_DEAD.store(true, Release);
-            return false;
-        }
-        true
-    }
-
-    /// Orders this background streaming queue behind any in-flight title async `COMPUTE` flight
-    /// so D3D12MA heap space freed after `DIRECT` retirement cannot be overwritten while a title
-    /// async-compute shader is still reading the previous resident.
-    fn order_after_title_compute(&mut self, host: &crate::host::Host) -> bool {
-        if let Some((title_fence, latest)) = host.in_flight_compute_fence(self.waited_title_compute) {
-            // SAFETY: live queue and live title compute fence.
-            if let Err(error) = unsafe { self.queue.Wait(title_fence, latest) } {
-                tracing::warn!(%error, latest, "background mip untiler title-compute fence wait failed; disabling background queue");
-                RING_FALLBACKS.fetch_add(1, Relaxed);
-                self.poisoned = true;
-                BG_DEAD.store(true, Release);
-                return false;
-            }
-            self.waited_title_compute = latest;
-        }
-        true
-    }
-
-    fn reserve_inner(
-        &mut self,
-        device: &ID3D12Device,
-        upload_len: u64,
-        output_len: u64,
-        texture: &ID3D12Resource,
-        keep_alive: Option<Arc<Hosted>>,
-        retired: &mut Vec<DeferredDrop>,
-    ) -> Option<BgReservation> {
-        let (completed, _) = self.take_retired(retired);
-        if self.poisoned || completed == u64::MAX || self.in_flight.len() >= MAX_IN_FLIGHT {
-            return None;
-        }
-        let in_slice = self.input_ring.peek(upload_len)?;
-        let out_slice = self.output_ring.peek(output_len)?;
-        let (allocator, list7) = match self.free_lists.pop() {
-            Some(pair) => pair,
-            None => new_compute_list(device).ok()?,
-        };
-        let res_id = self.next_reservation;
-        self.next_reservation = res_id + 1;
-        self.input_ring.commit(in_slice);
-        self.output_ring.commit(out_slice);
-        self.in_flight.push_back(InFlight {
-            res_id,
-            submitted: false,
-            ticket: u64::MAX,
-            in_start: in_slice.start,
-            out_start: out_slice.start,
-            list_pair: None,
-            retained: Some(DeferredDrop {
-                _texture: texture.clone(),
-                _keep_alive: keep_alive,
-            }),
-        });
-        Some(BgReservation {
-            res_id,
-            in_slice,
-            out_slice,
-            allocator,
-            list7,
-        })
-    }
-
-    fn finish_reservation(
-        &mut self,
-        host: Option<&crate::host::Host>,
-        outcome: RecordedBatch,
-        mip_count: u64,
-        texel_bytes: u64,
-        retired: &mut Vec<DeferredDrop>,
-    ) -> Option<u64> {
-        match outcome {
-            Err((res_id, recycle)) => {
-                if !self.poisoned
-                    && let Some(pair) = recycle
-                {
-                    self.free_lists.push(pair);
-                }
-                if let Some(slot) = self.in_flight.iter_mut().find(|e| e.res_id == res_id) {
-                    slot.ticket = 0;
-                    slot.submitted = true;
-                }
-                let _ = self.take_retired(retired);
-                None
-            }
-            Ok((res_id, allocator, list7, cmd)) => {
-                if self.poisoned
-                    || !self.gate_residency()
-                    || host.is_some_and(|h| !self.order_after_title_compute(h))
-                {
-                    if !self.poisoned {
-                        self.free_lists.push((allocator, list7));
-                    }
-                    if let Some(slot) = self.in_flight.iter_mut().find(|e| e.res_id == res_id) {
-                        slot.ticket = 0;
-                        slot.submitted = true;
-                    }
-                    let _ = self.take_retired(retired);
-                    return None;
-                }
-                let Some(slot_idx) = self.in_flight.iter().position(|e| e.res_id == res_id) else {
-                    if !self.poisoned {
-                        self.free_lists.push((allocator, list7));
-                    }
-                    let _ = self.take_retired(retired);
-                    return None;
-                };
-                let ticket = self.next_ticket;
-                self.next_ticket = ticket + 1;
-                self.in_flight[slot_idx].ticket = ticket;
-                self.in_flight[slot_idx].submitted = true;
-                self.in_flight[slot_idx].list_pair = Some((allocator, list7));
-                // SAFETY: `cmd` is closed and valid for `self.queue`; `self.fence` is owned by `self`.
-                unsafe {
-                    self.queue.ExecuteCommandLists(&[Some(cmd)]);
-                    if let Err(err) = self.queue.Signal(&*self.fence, ticket) {
-                        self.poisoned = true;
-                        BG_DEAD.store(true, Release);
-                        crate::host::fail(format_args!("background mip untiler fence signal failed ({err})"));
-                    }
-                }
-                GPU_MIPS.fetch_add(mip_count, Relaxed);
-                GPU_BYTES.fetch_add(texel_bytes, Relaxed);
-                BG_BATCHES.fetch_add(1, Relaxed);
-                let _ = self.take_retired(retired);
-                Some(ticket)
-            }
-        }
-    }
-
-    #[cfg(test)]
-    fn submit(
-        &mut self,
-        device: &ID3D12Device,
-        bytes: &[u8],
-        packed: &PackedMips,
-        texture: &ID3D12Resource,
-        keep_alive: Option<Arc<Hosted>>,
-    ) -> Option<u64> {
-        let mut retired = Vec::new();
-        let res = self.reserve_inner(
-            device,
-            packed.upload_len,
-            packed.output_len,
-            texture,
-            keep_alive,
-            &mut retired,
-        )?;
-        let outcome = record_compute_batch(
-            &self.pipeline,
-            self.input_mapped as usize,
-            self.input_va,
-            &self.output,
-            self.output_va,
-            bytes,
-            packed,
-            texture,
-            res,
-        );
-        let mip_count = packed.mips.len() as u64;
-        let texel_bytes = packed.mips.iter().map(Mip::texel_bytes).sum();
-        self.finish_reservation(None, outcome, mip_count, texel_bytes, &mut retired)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn record_compute_batch(
-    pipeline: &Pipeline,
-    input_mapped_addr: usize,
-    input_va: u64,
-    output: &ID3D12Resource,
-    output_va: u64,
-    bytes: &[u8],
-    packed: &PackedMips,
-    texture: &ID3D12Resource,
-    res: BgReservation,
-) -> RecordedBatch {
-    let (in_off, out_off) = (res.in_slice.offset, res.out_slice.offset);
-    let list: ID3D12GraphicsCommandList = match res.list7.cast() {
-        Ok(list) => list,
-        Err(_) => return Err((res.res_id, Some((res.allocator, res.list7)))),
-    };
-    // SAFETY: `res.allocator` and `res.list7` were retired on `fence` before entering `free_lists`.
-    if unsafe { res.allocator.Reset() }.is_err() {
-        return Err((res.res_id, None));
-    }
-    if unsafe { list.Reset(&res.allocator, Some(&pipeline.pso)) }.is_err() {
-        return Err((res.res_id, None));
-    }
-    // SAFETY: `[in_off, in_off + upload_len)` and `[out_off, out_off + output_len)` are exclusively
-    // reserved in `in_flight` for `res.res_id`; `texture` is `COMMON` and retained in `in_flight`.
-    let closed = unsafe {
-        packed.fill_upload((input_mapped_addr as *mut u8).add(in_off as usize), bytes);
-        #[cfg(target_arch = "x86_64")]
-        std::arch::x86_64::_mm_sfence();
-        #[cfg(not(target_arch = "x86_64"))]
-        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-
-        list.SetComputeRootSignature(&pipeline.root);
-        let base_in_va = input_va + in_off;
-        let base_out_va = output_va + out_off;
-        for mip in &packed.mips {
-            pipeline.dispatch(
-                &list,
-                &mip.constants,
-                base_in_va + mip.staged_offset,
-                base_out_va + mip.footprint.Offset,
-            );
-        }
-
-        let buf_barrier = D3D12_BUFFER_BARRIER {
-            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-            SyncAfter: D3D12_BARRIER_SYNC_COPY,
-            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-            AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
-            pResource: std::mem::transmute_copy(output),
-            Offset: 0,
-            Size: u64::MAX,
-        };
-        let group = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_BUFFER,
-            NumBarriers: 1,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &buf_barrier },
-        };
-        res.list7.Barrier(&[group]);
-
-        for mip in &packed.mips {
-            let mut fp = mip.footprint;
-            fp.Offset += out_off;
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(texture),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: mip.subresource },
-            };
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(output),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
-            };
-            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-        }
-        list.Close()
-    };
-    if closed.is_err() {
-        return Err((res.res_id, None));
-    }
-    match list.cast::<ID3D12CommandList>() {
-        Ok(cmd) => Ok((res.res_id, res.allocator, res.list7, cmd)),
-        Err(_) => Err((res.res_id, None)),
-    }
-}
-
-impl Drop for BgUntiler {
-    fn drop(&mut self) {
-        let mut drained = self.in_flight.iter().all(|e| e.submitted);
-        let last = self.next_ticket.saturating_sub(1);
-        if last > 0 {
-            // SAFETY: always drain submitted GPU work (even when poisoned) before releasing COM objects.
-            unsafe {
-                let done = self.fence.GetCompletedValue();
-                if done == u64::MAX {
-                    drained = false;
-                } else if done < last {
-                    match CreateEventW(None, false, false, None) {
-                        Ok(event) => {
-                            let waited = self.fence.SetEventOnCompletion(last, event).is_ok()
-                                && WaitForSingleObject(event, 10_000) == WAIT_OBJECT_0;
-                            let _ = CloseHandle(event);
-                            if !waited {
-                                drained = false;
-                            }
-                        }
-                        Err(_) => drained = false,
-                    }
-                }
-            }
-        }
-        if !drained {
-            while let Some(item) = self.in_flight.pop_front() {
-                std::mem::forget(item);
-            }
-            while let Some(pair) = self.free_lists.pop() {
-                std::mem::forget(pair);
-            }
-            return;
-        }
-        self.in_flight.clear();
-        self.free_lists.clear();
-        // SAFETY: `self.input` was mapped once in `create_input_ring` and all GPU work has drained.
-        unsafe {
-            self.input.Unmap(0, None);
-            std::mem::ManuallyDrop::drop(&mut self.input);
-            std::mem::ManuallyDrop::drop(&mut self.output);
-            std::mem::ManuallyDrop::drop(&mut self.queue);
-            std::mem::ManuallyDrop::drop(&mut self.fence);
+            pipeline.record(list, staged, output, &self.mips, initial);
         }
     }
 }
 
-fn new_compute_list(device: &ID3D12Device) -> Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList7)> {
-    // SAFETY: valid compute allocator and command list creation on a live device.
-    unsafe {
-        let allocator: ID3D12CommandAllocator =
-            device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
-        let list: ID3D12GraphicsCommandList =
-            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None)?;
-        list.Close()?;
-        let list7: ID3D12GraphicsCommandList7 = list.cast()?;
-        Ok((allocator, list7))
-    }
-}
-
-fn gpu_upload_supported(device: &ID3D12Device) -> bool {
-    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-    // SAFETY: writes `options` of exact `size_of_val`.
-    let ok = unsafe {
-        device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS16,
-            (&raw mut options).cast(),
-            size_of_val(&options) as u32,
-        )
-    };
-    ok.is_ok() && options.GPUUploadHeapSupported.as_bool()
-}
-
-fn create_committed_buffer3(
-    device: &ID3D12Device,
-    device10: &ID3D12Device10,
-    size: u64,
-    kind: D3D12_HEAP_TYPE,
-    fallback_state: D3D12_RESOURCE_STATES,
-    flags: D3D12_RESOURCE_FLAGS,
-    committed_buffers: &mut u64,
-) -> Result<ID3D12Resource> {
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: kind,
-        ..Default::default()
-    };
-    let desc1 = D3D12_RESOURCE_DESC1 {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: size,
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: flags,
-        ..Default::default()
-    };
-    let mut resource: Option<ID3D12Resource> = None;
-    // SAFETY: valid buffer description and output pointer.
-    let made = unsafe {
-        device10.CreateCommittedResource3(
-            &heap,
-            D3D12_HEAP_FLAG_NONE,
-            &desc1,
-            D3D12_BARRIER_LAYOUT_UNDEFINED,
-            None,
-            None,
-            None,
-            &mut resource,
-        )
-    };
-    if made.is_ok()
-        && let Some(resource) = resource
-    {
-        *committed_buffers += 1;
-        return Ok(resource);
-    }
-    let res = committed_buffer(device, size, kind, fallback_state, flags)?.1;
-    *committed_buffers += 1;
-    Ok(res)
-}
-
-fn create_input_ring(
-    device: &ID3D12Device,
-    device10: &ID3D12Device10,
-    size: u64,
-    committed_buffers: &mut u64,
-) -> Result<(ID3D12Resource, D3D12_HEAP_TYPE, *mut u8)> {
-    let empty = D3D12_RANGE { Begin: 0, End: 0 };
-    if gpu_upload_supported(device)
-        && let Ok(buf) = create_committed_buffer3(
-            device,
-            device10,
-            size,
-            D3D12_HEAP_TYPE_GPU_UPLOAD,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_FLAG_NONE,
-            committed_buffers,
-        )
-    {
-        let mut ptr = std::ptr::null_mut();
-        // SAFETY: CPU-visible `GPU_UPLOAD` buffer; empty read range indicates write-only CPU mapping.
-        if unsafe { buf.Map(0, Some(&empty), Some(&mut ptr)) }.is_ok() && !ptr.is_null() {
-            return Ok((buf, D3D12_HEAP_TYPE_GPU_UPLOAD, ptr.cast()));
-        }
-        *committed_buffers -= 1;
-    }
-    let buf = create_committed_buffer3(
-        device,
-        device10,
-        size,
-        D3D12_HEAP_TYPE_UPLOAD,
-        D3D12_RESOURCE_STATE_GENERIC_READ,
-        D3D12_RESOURCE_FLAG_NONE,
-        committed_buffers,
-    )?;
-    let mut ptr = std::ptr::null_mut();
-    // SAFETY: CPU-visible `UPLOAD` buffer; empty read range indicates write-only CPU mapping.
-    unsafe { buf.Map(0, Some(&empty), Some(&mut ptr)) }?;
-    if ptr.is_null() {
-        return Err(windows::core::Error::empty());
-    }
-    Ok((buf, D3D12_HEAP_TYPE_UPLOAD, ptr.cast()))
-}
-
-fn create_output_ring(
-    device: &ID3D12Device,
-    device10: &ID3D12Device10,
-    size: u64,
-    committed_buffers: &mut u64,
-) -> Result<ID3D12Resource> {
-    create_committed_buffer3(
-        device,
-        device10,
-        size,
-        D3D12_HEAP_TYPE_DEFAULT,
-        D3D12_RESOURCE_STATE_COMMON,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        committed_buffers,
-    )
-}
-
-struct BgHandle {
-    pipeline: Pipeline,
-    input_mapped_addr: usize,
-    input_va: u64,
+/// Holds the packed upload and compute buffers through the direct queue fence.
+pub struct Batch {
+    pipeline: Arc<Pipeline>,
+    upload: Option<(ID3D12Resource, u64)>,
+    staged: ID3D12Resource,
     output: ID3D12Resource,
-    output_va: u64,
-    fence: ID3D12Fence,
-    ring_cap: u64,
-    inner: Mutex<BgUntiler>,
-}
-
-static BG: OnceLock<Option<BgHandle>> = OnceLock::new();
-
-fn default_ring_bytes() -> u64 {
-    let dedicated = crate::heaps::host_vram().unwrap_or(0);
-    if dedicated != 0 && dedicated < SMALL_CARD_VRAM {
-        SMALL_CARD_RING_BYTES
-    } else {
-        DEFAULT_RING_BYTES
-    }
-}
-
-fn bg_handle(host: &crate::host::Host) -> Option<&'static BgHandle> {
-    BG.get_or_init(|| {
-        let ring_bytes = default_ring_bytes();
-        match BgUntiler::new(&host.device, ring_bytes) {
-            Ok(bg) => {
-                let pipeline = bg.pipeline.clone();
-                let input_mapped_addr = bg.input_mapped as usize;
-                let input_va = bg.input_va;
-                let output = (*bg.output).clone();
-                let output_va = bg.output_va;
-                let fence = (*bg.fence).clone();
-                let ring_cap = bg.input_ring.cap;
-                let in_heap = D3D12_HEAP_PROPERTIES { Type: bg.input_heap_type, ..Default::default() };
-                let out_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                let in_pool = if bg.input_heap_type == D3D12_HEAP_TYPE_GPU_UPLOAD {
-                    crate::hostmem::Pool::Streamed
-                } else {
-                    crate::hostmem::Pool::Upload
-                };
-                crate::hostmem::committed(in_pool, &in_heap, &bg.input);
-                crate::hostmem::committed(crate::hostmem::Pool::Streamed, &out_heap, &bg.output);
-                let in_prio = if bg.input_heap_type == D3D12_HEAP_TYPE_GPU_UPLOAD {
-                    crate::residency::Priority::Elevated
-                } else {
-                    crate::residency::Priority::Low
-                };
-                crate::residency::set_resource(&host.device, &bg.input, in_prio);
-                crate::residency::set_resource(&host.device, &bg.output, crate::residency::Priority::Elevated);
-                tracing::info!(
-                    ring_mb = ring_bytes >> 20,
-                    gpu_upload = bg.input_heap_type == D3D12_HEAP_TYPE_GPU_UPLOAD,
-                    "streamed mip background COMPUTE untiler initialized"
-                );
-                Some(BgHandle {
-                    pipeline,
-                    input_mapped_addr,
-                    input_va,
-                    output,
-                    output_va,
-                    fence,
-                    ring_cap,
-                    inner: Mutex::new(bg),
-                })
-            }
-            Err(error) => {
-                tracing::info!(%error, "streamed mip background COMPUTE untiler unavailable");
-                None
-            }
-        }
-    })
-    .as_ref()
-}
-
-/// Lock-free fence poll on the submission thread; opportunistically retires completed ring slices
-/// via `try_lock` and drops retired `InFlight` references outside the mutex. Early-returns only
-/// once BOTH `COMPLETED_TICKET` and `RETIRED_TICKET` have caught up to `SUBMITTED_TICKET` so a
-/// `WouldBlock` on the final poll never strands `InFlight` references when streaming goes idle.
-#[inline(never)]
-pub(crate) fn poll_completed() -> u64 {
-    let submitted = SUBMITTED_TICKET.load(Acquire);
-    let completed = COMPLETED_TICKET.load(Acquire);
-    if completed >= submitted && RETIRED_TICKET.load(Acquire) >= submitted {
-        return completed;
-    }
-    let Some(handle) = BG.get().and_then(Option::as_ref) else {
-        return completed;
-    };
-    // SAFETY: `ID3D12Fence::GetCompletedValue` is free-threaded (`u64::MAX` on device removal).
-    let mut now = unsafe { handle.fence.GetCompletedValue() };
-    let mut retired = Vec::new();
-    let mut all_retired = false;
-    match handle.inner.try_lock() {
-        Ok(mut bg) => {
-            let (done, empty) = bg.take_retired(&mut retired);
-            now = now.max(done);
-            all_retired = empty;
-        }
-        Err(std::sync::TryLockError::Poisoned(e)) => {
-            let (done, empty) = e.into_inner().take_retired(&mut retired);
-            now = now.max(done);
-            all_retired = empty;
-        }
-        Err(std::sync::TryLockError::WouldBlock) => {}
-    }
-    COMPLETED_TICKET.fetch_max(now, Release);
-    if all_retired {
-        RETIRED_TICKET.fetch_max(now, Release);
-    }
-    drop(retired);
-    now.max(completed)
-}
-
-/// Linear `O(n)` greedy packer splitting `mips` into `PackedMips` chunks where multi-mip bursts
-/// cap at `min(cap, MAX_MULTI_CHUNK_BYTES)` (16 MiB) for pipelined CPU->GPU overlap while single
-/// large mips up to `cap` (e.g. 64 MiB 4K RGBA8) still emit as 1-mip chunks. Any orphan tail
-/// chunk totaling `< MIN_BYTES` after a skipped oversized mip is left to CPU detile.
-fn chunk_packed_mips(mips: Vec<Mip>, cap: u64) -> Vec<PackedMips> {
-    let multi_cap = cap.min(MAX_MULTI_CHUNK_BYTES);
-    let mut chunks = Vec::new();
-    let mut builder = PackedMipsBuilder::default();
-    let push_if_worthy = |chunks: &mut Vec<PackedMips>, packed: Option<PackedMips>| {
-        if let Some(p) = packed
-            && p.mips.iter().map(Mip::texel_bytes).sum::<u64>() >= MIN_BYTES
-        {
-            chunks.push(p);
-        }
-    };
-    for mip in mips {
-        if let Err(mip) = builder.try_push(mip, multi_cap) {
-            push_if_worthy(&mut chunks, builder.finish());
-            if let Err(mip) = builder.try_push(mip, multi_cap) {
-                // Single mip exceeds `multi_cap`; allow up to full `cap` as its own 1-mip chunk.
-                if builder.try_push(mip, cap).is_ok() {
-                    push_if_worthy(&mut chunks, builder.finish());
-                }
-            }
-        }
-    }
-    push_if_worthy(&mut chunks, builder.finish());
-    chunks
-}
-
-struct BgSubmitGuard<'a>(&'a Hosted);
-
-impl Drop for BgSubmitGuard<'_> {
-    fn drop(&mut self) {
-        self.0.end_bg_submit();
-    }
-}
-
-impl BgHandle {
-    fn submit_chunk(
-        &self,
-        host: &crate::host::Host,
-        bytes: &[u8],
-        chunk: &PackedMips,
-        texture: &ID3D12Resource,
-        into: &Arc<Hosted>,
-        last_completed: &mut u64,
-    ) -> Option<u64> {
-        let mut retired = Vec::new();
-        let res = {
-            let mut bg = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let r = bg.reserve_inner(
-                &host.device,
-                chunk.upload_len,
-                chunk.output_len,
-                texture,
-                Some(into.clone()),
-                &mut retired,
-            );
-            *last_completed = (*last_completed).max(bg.last_completed);
-            r
-        };
-        drop(retired);
-        let res = res?;
-        // Copy upload bytes into write-combined ring memory and record the compute command list
-        // completely OUTSIDE `self.inner` so worker threads pipeline in parallel and `poll_completed`
-        // never blocks on `memcpy`.
-        let outcome = record_compute_batch(
-            &self.pipeline,
-            self.input_mapped_addr,
-            self.input_va,
-            &self.output,
-            self.output_va,
-            bytes,
-            chunk,
-            texture,
-            res,
-        );
-        let mip_count = chunk.mips.len() as u64;
-        let texel_bytes = chunk.mips.iter().map(Mip::texel_bytes).sum();
-        let mut retired = Vec::new();
-        let (ticket, all_retired, completed) = {
-            let mut bg = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let t = bg.finish_reservation(Some(host), outcome, mip_count, texel_bytes, &mut retired);
-            *last_completed = (*last_completed).max(bg.last_completed);
-            (t, bg.in_flight.is_empty(), bg.last_completed)
-        };
-        if all_retired {
-            RETIRED_TICKET.fetch_max(completed, Release);
-        }
-        drop(retired);
-        ticket
-    }
-}
-
-/// Submits an out-of-band background `COMPUTE` untile + `CopyTextureRegion` into `into`'s
-/// `D3D12_BARRIER_LAYOUT_COMMON` texture. Returns the untiled subresource indices, or `None`
-/// for clean CPU fallback when below threshold, when an earlier read has an active `DIRECT`
-/// write in flight, or when no sub-batch fits in the persistent ring.
-#[inline(never)]
-pub(crate) fn submit_background(bytes: &[u8], mips: Vec<Mip>, into: &Arc<Hosted>) -> Option<Vec<u32>> {
-    if BG_DEAD.load(Relaxed) || !into.common_layout() || !mips.iter().any(|m| m.texel_bytes() >= MIN_BYTES) {
-        return None;
-    }
-    if !into.try_begin_bg_submit() {
-        DIRECT_GATE_SKIPS.fetch_add(1, Relaxed);
-        return None;
-    }
-    let _guard = BgSubmitGuard(into);
-    let host = crate::host::host()?;
-    let handle = BG.get().and_then(Option::as_ref)?;
-    let total_mips = mips.len();
-    let chunks = chunk_packed_mips(mips, handle.ring_cap);
-    if chunks.is_empty() {
-        return None;
-    }
-    let texture = into.texture(crate::texevents::Maker::Thread)?;
-    let mut submitted_subs = Vec::with_capacity(total_mips);
-    let mut max_ticket = 0u64;
-    let mut last_completed = 0u64;
-    'chunks: for chunk in chunks {
-        if let Some(ticket) = handle.submit_chunk(
-            host,
-            bytes,
-            &chunk,
-            texture,
-            into,
-            &mut last_completed,
-        ) {
-            max_ticket = max_ticket.max(ticket);
-            submitted_subs.extend(chunk.mips.iter().map(|m| m.subresource));
-        } else if chunk.mips.len() > 1 {
-            // Combined chunk didn't fit in currently free ring space; try individual mips in order,
-            // skipping `< MIN_BYTES` sub-mips to CPU detile without aborting larger mips after them.
-            for single in chunk.mips {
-                let Some(one) = PackedMips::new(vec![single]) else { continue };
-                if one.mips.iter().map(Mip::texel_bytes).sum::<u64>() < MIN_BYTES {
-                    continue;
-                }
-                if let Some(ticket) = handle.submit_chunk(
-                    host,
-                    bytes,
-                    &one,
-                    texture,
-                    into,
-                    &mut last_completed,
-                ) {
-                    max_ticket = max_ticket.max(ticket);
-                    submitted_subs.extend(one.mips.iter().map(|m| m.subresource));
-                } else {
-                    RING_FALLBACKS.fetch_add(1, Relaxed);
-                    break 'chunks;
-                }
-            }
-        } else {
-            RING_FALLBACKS.fetch_add(1, Relaxed);
-            break 'chunks;
-        }
-    }
-    COMPLETED_TICKET.fetch_max(last_completed, Release);
-    if max_ticket == 0 {
-        return None;
-    }
-    SUBMITTED_TICKET.fetch_max(max_ticket, Release);
-    into.set_untile_ticket(max_ticket);
-    Some(submitted_subs)
-}
-
-pub(crate) struct Batch {
-    pipeline: &'static Pipeline,
-    pub(crate) upload: Arc<PooledUpload>,
-    upload_offset: u64,
-    pub(crate) staged: ID3D12Resource,
-    pub(crate) output: ID3D12Resource,
     packed: PackedMips,
 }
 
 impl Batch {
     #[inline(never)]
     pub(crate) fn prepare(bytes: &[u8], mips: Vec<Mip>) -> Option<Self> {
+        if !enabled() || mips.iter().any(|m| m.source.end > bytes.len()) {
+            return None;
+        }
         let packed = PackedMips::new(mips)?;
         let host = crate::host::host()?;
-        static PIPELINE: OnceLock<Option<Pipeline>> = OnceLock::new();
+        static PIPELINE: OnceLock<Option<Arc<Pipeline>>> = OnceLock::new();
         let pipeline = PIPELINE
             .get_or_init(|| match Pipeline::new(&host.device) {
-                Ok(pipeline) => Some(pipeline),
+                Ok(pipeline) => Some(Arc::new(pipeline)),
                 Err(error) => {
                     tracing::info!(%error, "streamed mip GPU untile unavailable");
                     None
                 }
             })
-            .as_ref()?;
+            .clone()?;
 
-        let staged = scratch(
-            host,
-            packed.upload_len,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_FLAG_NONE,
-        )?;
+        let direct = if crate::nvapi::cvv_asked()
+            && !host.card_mapped_supported()
+            && host.nr_adapter().is_some_and(|a| a.VendorId == 0x10de)
+            && crate::nvapi::cpu_visible_vidmem(&host.device).is_some_and(crate::nvapi::has_expanded_bar)
+        {
+            crate::nvapi::mapped_buffer(&host.device, &buffer_desc(packed.upload_len, D3D12_RESOURCE_FLAG_NONE))
+        } else {
+            None
+        };
+        let (staged, upload, at) = if let Some((staged, at)) = direct {
+            (staged, None, at)
+        } else {
+            let staged = scratch(
+                host,
+                packed.upload_len,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_FLAG_NONE,
+            )?;
+            let (upload, offset, at) = crate::texevents::upload_memory(packed.upload_len)?;
+            (staged, Some((upload, offset)), at)
+        };
         let output = scratch(
             host,
             packed.output_len,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         )?;
-        let (upload, upload_offset, at) = crate::texevents::upload_memory(packed.upload_len)?;
-        // SAFETY: upload_memory reserved upload_len writable bytes for us.
+        // SAFETY: Either mapping reserved upload_len writable bytes for us.
         unsafe { packed.fill_upload(at, bytes) };
         Some(Self {
             pipeline,
             upload,
-            upload_offset,
             staged,
             output,
             packed,
         })
     }
 
-    pub(crate) fn copies(
-        &self,
-    ) -> impl Iterator<Item = (u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> + '_ {
-        self.packed
-            .mips
-            .iter()
-            .map(|m| (m.subresource, m.footprint))
+    /// Subresources and their copy-ready layout in the batch output.
+    pub fn copies(&self) -> impl ExactSizeIterator<Item = (u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> + '_ {
+        self.packed.mips.iter().map(|m| (m.subresource, m.footprint))
     }
 
-    /// Records the copy and dispatch on the direct-list that owns the subsequent texture copies.
+    /// Record the dispatch and copies on a direct list. This changes compute bindings.
+    ///
+    /// # Safety
+    /// Record once on an open list from the host device. The destination must
+    /// match these footprints and be in COPY_DEST. Retain both the batch and
+    /// destination until the submission fence completes.
+    pub unsafe fn record_into(&self, list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource) {
+        // SAFETY: the caller keeps both resources alive, so the copy
+        // locations can borrow their COM pointers without taking references.
+        unsafe {
+            self.record(list);
+            for (subresource, footprint) in self.copies() {
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: subresource,
+                    },
+                };
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&self.output),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: footprint,
+                    },
+                };
+                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            }
+        }
+    }
+
+    /// Records the copy and dispatch on the direct list that owns the subsequent texture copies.
     #[inline(never)]
-    pub(crate) unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
+    unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
         // SAFETY: the list is recording and all buffers remain alive through its fence.
         unsafe {
             self.packed.record(
-                self.pipeline,
+                &self.pipeline,
                 list,
-                (self.upload.resource(), self.upload_offset),
+                self.upload.as_ref().map(|(buffer, at)| (buffer, *at)),
                 (&self.staged, &self.output),
             );
         }
@@ -1546,20 +469,25 @@ fn scratch(
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
     let pool = crate::hostmem::Pool::Upload;
-    crate::heaps::buffer(
-        &host.device,
-        crate::heaps::Kind::Card,
-        pool,
-        size,
-        state,
-        flags,
-    )
-    .or_else(|| {
-        let (heap, resource) =
-            committed_buffer(&host.device, size, D3D12_HEAP_TYPE_DEFAULT, state, flags).ok()?;
+    crate::heaps::buffer(&host.device, crate::heaps::Kind::Card, pool, size, state, flags).or_else(|| {
+        let (heap, resource) = committed_buffer(&host.device, size, D3D12_HEAP_TYPE_DEFAULT, state, flags).ok()?;
         crate::hostmem::committed(pool, &heap, &resource);
         Some(resource)
     })
+}
+
+fn buffer_desc(size: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: flags,
+        ..Default::default()
+    }
 }
 
 fn committed_buffer(
@@ -1573,34 +501,377 @@ fn committed_buffer(
         Type: kind,
         ..Default::default()
     };
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: size,
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: flags,
-        ..Default::default()
-    };
+    let desc = buffer_desc(size, flags);
     let mut resource = None;
     // SAFETY: the resource description is a buffer and the output pointer is live.
-    unsafe {
-        device.CreateCommittedResource(
-            &heap,
-            D3D12_HEAP_FLAG_NONE,
-            &desc,
-            state,
-            None,
-            &mut resource,
-        )
-    }?;
+    unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut resource) }?;
     Ok((heap, resource.ok_or_else(windows::core::Error::empty)?))
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+    use larp_formats::texture::Desc;
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory4};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows::core::Interface;
+
+    const FORMATS: &[(DXGI_FORMAT, u32, u32)] = &[
+        (DXGI_FORMAT_R8_UNORM, 1, 1),
+        (DXGI_FORMAT_R16_UNORM, 2, 1),
+        (DXGI_FORMAT_R8G8B8A8_UNORM, 4, 1),
+        (DXGI_FORMAT_R16G16B16A16_FLOAT, 8, 1),
+        (DXGI_FORMAT_R32G32B32A32_FLOAT, 16, 1),
+        (DXGI_FORMAT_BC1_UNORM, 8, 4),
+        (DXGI_FORMAT_BC2_UNORM, 16, 4),
+        (DXGI_FORMAT_BC3_UNORM, 16, 4),
+        (DXGI_FORMAT_BC4_UNORM, 8, 4),
+        (DXGI_FORMAT_BC5_UNORM, 16, 4),
+        (DXGI_FORMAT_BC6H_UF16, 16, 4),
+        (DXGI_FORMAT_BC7_UNORM, 16, 4),
+    ];
+
+    fn next(seed: &mut u32) -> u32 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 17;
+        *seed ^= *seed << 5;
+        *seed
+    }
+
+    fn hardware_device() -> ID3D12Device {
+        // SAFETY: factory and adapter methods fill owned COM references.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let mut i = 0;
+            while let Ok(adapter) = factory.EnumAdapters1(i) {
+                i += 1;
+                let desc = adapter.GetDesc1().unwrap();
+                let name = String::from_utf16_lossy(&desc.Description)
+                    .trim_end_matches('\0')
+                    .to_owned();
+                if desc.VendorId == 0x10de {
+                    println!("D3D12 adapter {name} ({:04x}:{:04x})", desc.VendorId, desc.DeviceId);
+                    let mut device = None;
+                    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+                    return device.unwrap();
+                }
+            }
+        }
+        panic!("requires a D3D12 NVIDIA adapter");
+    }
+
+    #[test]
+    #[ignore = "requires a native NVIDIA D3D12 adapter"]
+    fn sw4kb_bit_exact() {
+        compare_with_cpu(false);
+    }
+
+    #[test]
+    #[ignore = "requires LARP_CVV=1 and an NVIDIA adapter supporting CreateHeap2"]
+    fn nvapi_create_heap2_sw4kb_bit_exact() {
+        assert!(crate::nvapi::cvv_asked());
+        compare_with_cpu(true);
+    }
+
+    fn compare_with_cpu(cvv: bool) {
+        let device = hardware_device();
+        if cvv {
+            // On native GPU_UPLOAD drivers the CVV query can be unsupported.
+            // Exercise CreateHeap2 and the mapping directly in that case.
+            println!(
+                "NVAPI reported CVV bytes: {:?}",
+                crate::nvapi::cpu_visible_vidmem(&device)
+            );
+        }
+        let pipeline = Arc::new(Pipeline::new(&device).expect("cs_5_1 pipeline"));
+        // SAFETY: the device is live and the handles and resources are retained
+        // through each fence. The CPU only reads mapped output after completion.
+        unsafe {
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                .unwrap();
+            list.Close().unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            let mut seed = 0x94c4_af43;
+            let (mut surfaces, mut subresources, mut tails, mut compared) = (0u64, 0u64, 0u64, 0u64);
+            for &(format, element_bytes, block) in FORMATS {
+                // Tiny, odd, rectangular, and larger arrays. BC mip 0 is
+                // block-aligned, while later mips reach partial blocks.
+                for (width, height, depth) in [(1, 1, 1), (23, 67, 2), (271, 131, 3), (641, 259, 1)] {
+                    let width = (width + next(&mut seed) % 5).next_multiple_of(block);
+                    let height = (height + next(&mut seed) % 5).next_multiple_of(block);
+                    let levels = width.max(height).ilog2() + 1;
+                    let layout = Layout::new(&Desc {
+                        dimension: Dimension::Tex2d,
+                        width,
+                        height,
+                        depth,
+                        mips: levels,
+                        element_bytes,
+                        block,
+                        samples: 1,
+                        swizzle: Swizzle::SW_4KB_S,
+                    })
+                    .unwrap();
+                    let desc = D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: u64::from(width),
+                        Height: height,
+                        DepthOrArraySize: depth as u16,
+                        MipLevels: levels as u16,
+                        Format: format,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        ..Default::default()
+                    };
+                    let mut bytes = vec![0; layout.size as usize];
+                    for byte in &mut bytes {
+                        *byte = next(&mut seed) as u8;
+                    }
+                    let mut mips = Vec::new();
+                    for slice in 0..depth {
+                        for level in 0..levels {
+                            let subresource = slice * levels + level;
+                            let (mut footprint, mut rows, mut row_bytes, mut total) = Default::default();
+                            device.GetCopyableFootprints(
+                                &desc,
+                                subresource,
+                                1,
+                                0,
+                                Some(&mut footprint),
+                                Some(&mut rows),
+                                Some(&mut row_bytes),
+                                Some(&mut total),
+                            );
+                            assert_ne!(total, u64::MAX);
+                            let mip = Mip::plan(
+                                &layout,
+                                level,
+                                slice,
+                                0,
+                                bytes.len(),
+                                subresource,
+                                footprint,
+                                rows,
+                                row_bytes,
+                            )
+                            .expect("supported test subresource");
+                            tails += u64::from(layout.mips[level as usize].tail.is_some());
+                            mips.push(mip);
+                        }
+                    }
+                    let packed = PackedMips::new(mips).unwrap();
+                    // Match a release upload arena with earlier allocations before
+                    // this batch. A zero-offset copy would read the wrong bytes.
+                    const UPLOAD_OFFSET: u64 = 4096;
+                    let buffer =
+                        |size, heap, state, flags| committed_buffer(&device, size, heap, state, flags).unwrap().1;
+                    let (staged, upload) = if cvv {
+                        let (staged, at) = crate::nvapi::mapped_buffer(
+                            &device,
+                            &buffer_desc(packed.upload_len, D3D12_RESOURCE_FLAG_NONE),
+                        )
+                        .expect("NVAPI CVV mapped buffer");
+                        packed.fill_upload(at, &bytes);
+                        (staged, None)
+                    } else {
+                        let upload = buffer(
+                            UPLOAD_OFFSET + packed.upload_len,
+                            D3D12_HEAP_TYPE_UPLOAD,
+                            D3D12_RESOURCE_STATE_GENERIC_READ,
+                            D3D12_RESOURCE_FLAG_NONE,
+                        );
+                        let mut mapped = std::ptr::null_mut();
+                        upload.Map(0, Some(&D3D12_RANGE::default()), Some(&mut mapped)).unwrap();
+                        packed.fill_upload(mapped.cast::<u8>().add(UPLOAD_OFFSET as usize), &bytes);
+                        upload.Unmap(0, None);
+                        let staged = buffer(
+                            packed.upload_len,
+                            D3D12_HEAP_TYPE_DEFAULT,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_FLAG_NONE,
+                        );
+                        (staged, Some(upload))
+                    };
+                    let output = buffer(
+                        packed.output_len,
+                        D3D12_HEAP_TYPE_DEFAULT,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    );
+                    let texture_offset = packed.output_len.next_multiple_of(512);
+                    let readback_len = texture_offset + packed.output_len;
+                    let readback = buffer(
+                        readback_len,
+                        D3D12_HEAP_TYPE_READBACK,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_FLAG_NONE,
+                    );
+                    let mut mapped = std::ptr::null_mut();
+                    allocator.Reset().unwrap();
+                    list.Reset(&allocator, None).unwrap();
+                    let mut texture: Option<ID3D12Resource> = None;
+                    device
+                        .CreateCommittedResource(
+                            &D3D12_HEAP_PROPERTIES {
+                                Type: D3D12_HEAP_TYPE_DEFAULT,
+                                ..Default::default()
+                            },
+                            D3D12_HEAP_FLAG_NONE,
+                            &desc,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            None,
+                            &mut texture,
+                        )
+                        .unwrap();
+                    let texture = texture.unwrap();
+                    let batch = Batch {
+                        pipeline: pipeline.clone(),
+                        upload: upload.map(|buffer| (buffer, UPLOAD_OFFSET)),
+                        staged,
+                        output,
+                        packed,
+                    };
+                    batch.record_into(&list, &texture);
+                    list.ResourceBarrier(&[transition(
+                        &texture,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    let packed = &batch.packed;
+                    // Check both the entire padded output and the real texture copy.
+                    list.CopyBufferRegion(&readback, 0, &batch.output, 0, packed.output_len);
+                    for (subresource, mut footprint) in batch.copies() {
+                        footprint.Offset += texture_offset;
+                        let from = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&texture),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                SubresourceIndex: subresource,
+                            },
+                        };
+                        let to = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&readback),
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                PlacedFootprint: footprint,
+                            },
+                        };
+                        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                    }
+                    list.Close().unwrap();
+                    queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                    surfaces += 1;
+                    queue.Signal(&fence, surfaces).unwrap();
+                    fence.SetEventOnCompletion(surfaces, event).unwrap();
+                    assert_eq!(WaitForSingleObject(event, 30_000), WAIT_OBJECT_0);
+                    device.GetDeviceRemovedReason().unwrap();
+
+                    readback.Map(0, None, Some(&mut mapped)).unwrap();
+                    let actual = std::slice::from_raw_parts(mapped.cast::<u8>(), readback_len as usize);
+                    for mip in &packed.mips {
+                        let (level, slice) = (mip.subresource % levels, mip.subresource / levels);
+                        let start = mip.footprint.Offset as usize;
+                        let len = mip.output_len() as usize;
+                        let mut expected = vec![0; len];
+                        layout
+                            .detile(
+                                &bytes,
+                                level,
+                                slice,
+                                &mut expected,
+                                mip.constants.row_pitch as usize,
+                                len,
+                            )
+                            .unwrap();
+                        if let Some(first) = actual[start..start + len]
+                            .iter()
+                            .zip(&expected)
+                            .position(|(a, b)| a != b)
+                        {
+                            panic!(
+                                "{format:?} {width}x{height} slice {slice} mip {level} offset {first:#x}: GPU {:02x}, CPU {:02x}",
+                                actual[start + first],
+                                expected[first],
+                            );
+                        }
+                        let pitch = mip.constants.row_pitch as usize;
+                        let active = (mip.constants.width * mip.constants.element_bytes) as usize;
+                        let base = texture_offset as usize + start;
+                        for row in (0..len).step_by(pitch) {
+                            assert_eq!(
+                                &actual[base + row..base + row + active],
+                                &expected[row..row + active],
+                                "texture copy {format:?} mip {level} slice {slice} row {}",
+                                row / pitch,
+                            );
+                        }
+                        compared += len as u64;
+                        subresources += 1;
+                    }
+                    readback.Unmap(0, Some(&D3D12_RANGE::default()));
+                }
+            }
+            CloseHandle(event).unwrap();
+            assert!(tails > 0 && compared > 0);
+            println!(
+                "SW_4KB_S 100.0% equal: {} formats, {surfaces} surfaces, {subresources} subresources, {tails} mip tails, {compared} bytes",
+                FORMATS.len()
+            );
+        }
+    }
+
+    #[test]
+    fn partial_streamed_mip_requires_a_whole_tile_range_and_meets_threshold() {
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 512,
+            height: 512,
+            depth: 2,
+            mips: 3,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_4KB_S,
+        })
+        .unwrap();
+        let plan = |level: u32, extra: u64, short: usize| {
+            let mip = layout.mips[level as usize];
+            let (offset, size, ..) = address(&layout, level, 1).unwrap();
+            let row_bytes = mip.width * layout.desc.element_bytes;
+            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Width: mip.width,
+                    Height: mip.height,
+                    Depth: 1,
+                    RowPitch: row_bytes.next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT),
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                },
+                ..Default::default()
+            };
+            assert!(offset > 0);
+            Mip::new(
+                &layout,
+                level,
+                1,
+                offset + extra,
+                size as usize - short,
+                level + 3,
+                footprint,
+                mip.height,
+                u64::from(row_bytes),
+            )
+        };
+        let at_threshold = plan(1, 0, 0).expect("256 KiB fits");
+        assert_eq!(at_threshold.source, 0..MIN_BYTES as usize);
+        assert!(plan(1, 0, 1).is_none(), "one source byte missing");
+        assert!(plan(1, 1, 0).is_none(), "the read starts after the first tile");
+        assert!(plan(2, 0, 0).is_none(), "64 KiB stays on the CPU");
+    }
+}
